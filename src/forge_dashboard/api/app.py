@@ -38,6 +38,7 @@ from forge_dashboard.core.descriptors import ServiceDescriptor, describe
 from forge_dashboard.core.events import EventEnvelope
 from forge_dashboard.core.runtime import Runtime, StatePatch, StateSnapshot
 from forge_dashboard.core.service import ActionError, BoundAction, Service
+from forge_dashboard.write_broker import write_scope
 
 
 class Health(BaseModel):
@@ -175,12 +176,18 @@ def _mount_service(router: APIRouter, service: Service[Any, Any]) -> None:
 
 
 def _mount_action(router: APIRouter, base: str, service_id: str, bound: BoundAction) -> None:
-    async def invoke(request: BaseModel) -> BaseModel:
-        return await bound.call(request)
+    async def invoke(http_request: Request, request: BaseModel) -> BaseModel:
+        key = http_request.headers.get("Idempotency-Key")
+        if key is not None and (not key.strip() or len(key) > 128):
+            raise ActionError("Idempotency-Key must contain 1 to 128 characters", 422)
+        with write_scope(f"api:{key}" if key is not None else None):
+            return await bound.call(request)
+
+    invoke.__annotations__["request"] = bound.input_model
 
     router.add_api_route(
         f"{base}/actions/{bound.id}",
-        _typed_endpoint("request", bound.input_model, bound.output_model, invoke),
+        invoke,
         methods=["POST"],
         response_model=bound.output_model,
         operation_id=f"{service_id}_{bound.id.replace('-', '_')}",

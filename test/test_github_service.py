@@ -1319,6 +1319,14 @@ async def test_queries_and_writes_refuse_unknown_and_non_github_projects(
 # --- writes ---
 
 
+async def marker_for(harness: Harness, action: str) -> str:
+    row = await harness.runtime.db.fetch_one(
+        "SELECT intent FROM remote_write_audit WHERE action = ? AND phase = 'started'", (action,)
+    )
+    assert row is not None
+    return f"\n\n<!-- forge-dashboard-write:{row['intent']} -->"
+
+
 async def test_creating_an_issue_posts_title_body_and_labels(
     harness: Harness, hello: ProjectRecord, router: respx.MockRouter
 ) -> None:
@@ -1327,7 +1335,11 @@ async def test_creating_an_issue_posts_title_body_and_labels(
     issue = await harness.github.create_issue(
         CreateIssueInput(project_id="hello", title="Broken", body="It **breaks**", labels=["bug"])
     )
-    assert sent_json(create) == {"title": "Broken", "body": "It **breaks**", "labels": ["bug"]}
+    assert sent_json(create) == {
+        "title": "Broken",
+        "body": "It **breaks**" + await marker_for(harness, "create-issue"),
+        "labels": ["bug"],
+    }
     assert request_of(create).headers["authorization"] == f"Bearer {SECRET}"
     assert (issue.number, issue.labels) == (42, ["bug"])
     assert harness.github._tracked["hello"].due_at == 0.0  # the poll loop is asked to look again
@@ -1348,7 +1360,8 @@ async def test_commenting_posts_the_markdown_to_the_issue(
         },
     )
     comment = await harness.github.comment(CommentInput(project_id="hello", number=7, body="On it"))
-    assert sent_json(create) == {"body": "On it"} and (comment.id, comment.author) == (77, "octocat")
+    assert sent_json(create) == {"body": "On it" + await marker_for(harness, "comment")}
+    assert (comment.id, comment.author) == (77, "octocat")
 
 
 @pytest.mark.parametrize(
@@ -1391,6 +1404,7 @@ async def test_rerunning_failed_jobs_posts_to_the_run(
     harness: Harness, hello: ProjectRecord, router: respx.MockRouter
 ) -> None:
     harness.auth.auth = SIGNED_IN
+    router.get(f"{REPO_PATH}/actions/runs/101").respond(200, json=run_json(101, 1, conclusion="failure"))
     rerun = router.post(f"{REPO_PATH}/actions/runs/101/rerun-failed-jobs").respond(201, json={})
     done = await harness.github.rerun_failed_jobs(RunRef(project_id="hello", run_id=101))
     assert rerun.call_count == 1 and sent_json(rerun) == {} and done.ok
@@ -1406,7 +1420,13 @@ async def test_a_pull_request_defaults_to_the_repositorys_default_branch(
     pull = await harness.github.create_pull_request(
         CreatePullRequestInput(project_id="hello", head="feature-15", title="Add it", body="Why", draft=True)
     )
-    assert sent_json(create) == {"title": "Add it", "head": "feature-15", "base": "trunk", "body": "Why", "draft": True}
+    assert sent_json(create) == {
+        "title": "Add it",
+        "head": "feature-15",
+        "base": "trunk",
+        "body": "Why" + await marker_for(harness, "open-pull-request"),
+        "draft": True,
+    }
     assert (pull.number, pull.head_branch, pull.checks) == (15, "feature-15", None)
 
 

@@ -852,17 +852,21 @@ class ForksService(Service[ForksConfig, ForksState], ProjectListener):
                 detail += f": {_tail(landed.detail)}"
             return await self._finish(context, sync, ForkRunState.NEEDS_ATTENTION, detail)
         if sync.policy.auto_push and "origin" in await gitops.remotes(record.path):
-            lease = ["--force-with-lease"] if sync.policy.strategy == "rebase" else []
-            pushed = await context.run(
-                ["git", "-C", str(record.path), "push", *lease, "origin", run.target_branch],
-                record.path,
-                gitops.transport_env(),
-                timeout_s=600,
-            )
-            sync.run = await self._save(sync.run.model_copy(update={"pushed": pushed.ok}))
-            if not pushed.ok:
+            try:
+                failure = await self.runtime.writes.push(
+                    record.path,
+                    "origin",
+                    run.target_branch,
+                    approved=False,
+                    force_with_lease=sync.policy.strategy == "rebase",
+                    commit=result_sha,
+                )
+            except ActionError as error:
+                failure = error.message
+            sync.run = await self._save(sync.run.model_copy(update={"pushed": failure is None}))
+            if failure is not None:
                 await self._cleanup(sync, delete_branch=True)
-                return await self._finish(context, sync, ForkRunState.FAILED, "synced locally, but the push failed")
+                return await self._finish(context, sync, ForkRunState.FAILED, f"synced locally, but {failure}")
         await self._cleanup(sync, delete_branch=True)
         attempts = sync.run.agent_attempts
         how = f"agent resolved conflicts in {attempts} attempt(s)" if attempts else "no conflicts"

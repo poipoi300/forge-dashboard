@@ -26,6 +26,7 @@ from forge_dashboard.core.ui import ui
 from forge_dashboard.domain import scheduling
 from forge_dashboard.domain.scheduling import ManualSchedule, Schedule
 from forge_dashboard.services.jobs import JOB_STATUS_UI, JobsService, JobStatus, JobSummary
+from forge_dashboard.write_broker import write_scope
 
 if TYPE_CHECKING:
     from forge_dashboard.core.runtime import Runtime
@@ -225,7 +226,8 @@ class SchedulerService(Service[SchedulerConfig, SchedulerState]):
         status: JobStatus | None = JobStatus.QUEUED
         failure: str | None = None
         try:
-            result = await self.runtime.invoke(entry.target_service, entry.target_action, entry.payload)
+            with write_scope(f"schedule:{entry.id}:{entry.next_run_at}", automatic=True):
+                result = await self.runtime.invoke(entry.target_service, entry.target_action, entry.payload)
             job_id = result.job_id if isinstance(result, JobRef) else None
             if job_id is None:
                 status = JobStatus.SUCCEEDED

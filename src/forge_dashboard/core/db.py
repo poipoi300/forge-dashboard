@@ -138,6 +138,28 @@ MIGRATIONS: tuple[str, ...] = (
     );
     CREATE INDEX branch_runs_project ON branch_runs (project_id, kind, started_at);
     """,
+    """
+    CREATE TABLE remote_write_audit (
+        id INTEGER PRIMARY KEY AUTOINCREMENT,
+        intent TEXT NOT NULL,
+        fingerprint TEXT NOT NULL,
+        action TEXT NOT NULL,
+        destination TEXT NOT NULL,
+        target TEXT NOT NULL,
+        approval TEXT NOT NULL CHECK (approval IN ('explicit', 'policy', 'denied')),
+        phase TEXT NOT NULL CHECK (phase IN ('started', 'done', 'failed')),
+        ts REAL NOT NULL,
+        evidence TEXT,
+        receipt INTEGER,
+        failure TEXT
+    );
+    CREATE INDEX remote_write_intent ON remote_write_audit (intent, id);
+    CREATE TABLE remote_push_plans (
+        intent TEXT PRIMARY KEY,
+        fingerprint TEXT NOT NULL,
+        done INTEGER NOT NULL DEFAULT 0
+    );
+    """,
 )
 
 

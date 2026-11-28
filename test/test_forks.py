@@ -25,6 +25,7 @@ from forge_dashboard.domain.forks import ForkPolicy, ForkRun, ForkRunState
 from forge_dashboard.domain.harness import HarnessConfig
 from forge_dashboard.domain.scheduling import IntervalSchedule
 from forge_dashboard.services.agents import AgentsConfig, AgentsService
+from forge_dashboard.services.automation import AutomationConfig, AutomationService, RepoAutomationPolicy
 from forge_dashboard.services.checks import ChecksService
 from forge_dashboard.services.discovery import DiscoveryService, PathInput
 from forge_dashboard.services.forks import (
@@ -133,7 +134,20 @@ async def _forks_runtime(data_paths: DataPaths, tmp_path: Path, harness: Harness
     checks = ChecksService(runtime, projects, git_service, jobs, scheduler)
     agents = AgentsService(runtime, projects, jobs, checks)
     forks = ForksService(runtime, projects, git_service, jobs, scheduler, checks, agents)
-    runtime.register([jobs, scheduler, manifests, projects, git_service, checks, agents, forks, discovery])
+    runtime.register(
+        [
+            jobs,
+            scheduler,
+            manifests,
+            projects,
+            git_service,
+            checks,
+            agents,
+            forks,
+            AutomationService(runtime),
+            discovery,
+        ]
+    )
     await runtime.open()
     await runtime.db.kv_put("config", "discovery", {"roots": [str(tmp_path / "none")]})
     await runtime.db.kv_put("config", "agents", AgentsConfig(harness=harness).model_dump(mode="json"))
@@ -710,14 +724,43 @@ async def test_auto_push_and_schedules(
 ) -> None:
     forks, projects, discovery, jobs, scheduler = forks_env
     repos = build_fork(tmp_path, git, conflict=False)
+    # Keep the fetch remote local, and use a local SSH stand-in for the GitHub push destination.
+    script = tmp_path / "ssh.py"
+    script.write_text(
+        "import os, sys\n"
+        f"os.execlp('git', 'git', sys.argv[-1].split()[0].removeprefix('git-'), {str(repos.origin_bare)!r})\n",
+        encoding="utf-8",
+    )
+    git(repos.checkout, "config", "core.sshCommand", f'"{PYTHON}" "{script.as_posix()}"')
+    git(repos.checkout, "config", "ssh.variant", "simple")
+    git(repos.checkout, "remote", "set-url", "--push", "origin", "git@github.com:maintainer/forked.git")
+    settings = forks.runtime.services["automation"]
+    assert isinstance(settings, AutomationService)
+    await settings.update_config(
+        AutomationConfig(
+            repositories=(
+                RepoAutomationPolicy(
+                    repo="maintainer/forked",
+                    owner="maintainer",
+                    enabled=True,
+                    automatic_actions=("push",),
+                    provider_route="codex",
+                ),
+            )
+        )
+    )
     await discovery.add_project(PathInput(path=str(repos.checkout)))
     policy = ForkPolicy(auto_push=True, schedule=IntervalSchedule(every_s=3600))
     await forks.set_policy(PolicyInput(project_id="forked", policy=policy))
     entry = scheduler.entry("forks:forked")
     assert entry is not None and entry.target_action == "sync" and entry.next_run_at is not None
-    status, _summary = await _sync(forks, jobs)
-    assert status is JobStatus.SUCCEEDED
+    status, summary = await _sync(forks, jobs)
+    assert status is JobStatus.SUCCEEDED, summary
     assert git(repos.origin_bare, "rev-parse", "main") == git(repos.checkout, "rev-parse", "HEAD")
+    audited = await forks.runtime.db.fetch_one(
+        "SELECT destination, approval FROM remote_write_audit WHERE phase = 'done'"
+    )
+    assert audited is not None and tuple(audited) == ("maintainer/forked", "policy")
     fork = projects.summary("forked").fork
     assert fork is not None and fork.next_sync_at == entry.next_run_at
     await forks.set_policy(PolicyInput(project_id="forked", policy=ForkPolicy()))

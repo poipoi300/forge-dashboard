@@ -8,10 +8,17 @@ handled by the rules in `facts.py` instead of failing validation.
 
 from __future__ import annotations
 
+import re
 from datetime import datetime
 from typing import Literal
 
-from pydantic import BaseModel, ConfigDict, Field
+from pydantic import BaseModel, ConfigDict, Field, field_validator
+
+_WRITE_MARKER = re.compile(r"\n\n<!-- forge-dashboard-write:[0-9a-f]{64} -->\s*$")
+
+
+def _display_body(value: str | None) -> str | None:
+    return None if value is None else _WRITE_MARKER.sub("", value)
 
 
 class Payload(BaseModel):
@@ -66,6 +73,7 @@ class IssuePayload(Payload):
     created_at: datetime
     updated_at: datetime
     pull_request: dict[str, object] | None = None
+    _strip_marker = field_validator("body", mode="after")(_display_body)
 
     @property
     def is_pull_request(self) -> bool:
@@ -82,6 +90,7 @@ class CommentPayload(Payload):
     body: str | None = None
     html_url: str
     created_at: datetime
+    _strip_marker = field_validator("body", mode="after")(_display_body)
 
 
 class BranchRefPayload(Payload):

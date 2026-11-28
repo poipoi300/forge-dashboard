@@ -14,6 +14,7 @@ from __future__ import annotations
 
 import json
 import math
+import re
 import time
 from collections.abc import Callable, Mapping
 from dataclasses import dataclass
@@ -219,6 +220,8 @@ class GitHubClient:
         Raises:
             UnauthorizedError: when unauthenticated; GitHub's GraphQL API requires a token.
         """
+        if re.match(r"\s*(?:\{|query\b)", query) is None:
+            raise ValueError("only GraphQL queries are supported")
         if not self.auth.authenticated:
             raise UnauthorizedError("GitHub's GraphQL API needs a token", 401)
         self._guard_budget(GRAPHQL, essential)
@@ -238,7 +241,9 @@ class GitHubClient:
 
     async def _write(self, method: str, path: str, body: Mapping[str, JsonValue]) -> JsonValue:
         self._guard_budget(CORE, essential=True)
-        response = await self._send(method, self._url(path, None), json=body)
+        response = await self._send(method, self._url(path, None), json=body, follow_redirects=False)
+        if response.is_redirect:
+            raise GitHubError("GitHub redirected the write. Update the project's remote first.", response.status_code)
         self._raise_for_status(response)
         return self._payload(response)
 
@@ -254,11 +259,21 @@ class GitHubClient:
         return str(httpx.URL(f"{self.base_url}{path}", params=sorted((params or {}).items())))
 
     async def _send(
-        self, method: str, url: str, *, headers: Mapping[str, str] | None = None, json: object = None
+        self,
+        method: str,
+        url: str,
+        *,
+        headers: Mapping[str, str] | None = None,
+        json: object = None,
+        follow_redirects: bool = True,
     ) -> httpx.Response:
         try:
             response = await self._http.request(
-                method, url, headers={**self.auth.headers(), **(headers or {})}, json=json
+                method,
+                url,
+                headers={**self.auth.headers(), **(headers or {})},
+                json=json,
+                follow_redirects=follow_redirects,
             )
         except httpx.TransportError as error:
             raise UnavailableError(f"could not reach GitHub ({type(error).__name__})") from error

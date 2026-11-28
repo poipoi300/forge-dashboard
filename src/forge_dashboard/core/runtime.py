@@ -17,6 +17,7 @@ from forge_dashboard.core.db import Database
 from forge_dashboard.core.events import Event, EventBus, EventEnvelope
 from forge_dashboard.core.paths import DataPaths
 from forge_dashboard.core.service import ActionError, BoundAction, Service
+from forge_dashboard.write_broker import WriteBroker
 
 STATE_FLUSH_S = 0.05
 STATE_QUEUE_LIMIT = 500
@@ -115,6 +116,7 @@ class Runtime:
         self.services: dict[str, Service[Any, Any]] = {}
         self._actions: dict[tuple[str, str], BoundAction] = {}
         self.dashboard_url: str | None = None
+        self.writes = WriteBroker(self)
 
     @property
     def db(self) -> Database:

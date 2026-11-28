@@ -40,6 +40,7 @@ from forge_dashboard.process import tree
 from forge_dashboard.services.checks import ChecksService
 from forge_dashboard.services.jobs import JobContext, JobOutcome, JobsService, JobStatus
 from forge_dashboard.services.projects import ProjectListener, ProjectRecord, ProjectsService
+from forge_dashboard.write_broker import write_scope
 
 if TYPE_CHECKING:
     from forge_dashboard.core.runtime import Runtime
@@ -742,16 +743,23 @@ class AgentsService(Service[AgentsConfig, AgentsState], ProjectListener):
     async def open_pr(self, request: OpenPrInput) -> BranchRun:
         """Push the branch to origin and open a pull request (both are writes to GitHub)."""
         run = await self.branch_work.get(request.run_id)
+        if run.state is BranchRunState.PR_OPENED:
+            return run
         if run.state is not BranchRunState.READY:
             raise ActionError(f"run is {run.state.value}, not ready", status=409)
         if self._pulls is None:
             raise ActionError("GitHub is not connected", status=409)
         record = self._projects.record(run.project_id)
-        await gitops.run(record.path, "push", "-u", "--", "origin", run.branch, timeout_s=300)
         body = request.body or f"{run.summary or ''}\n\n```\n{run.diffstat}\n```\n\nOpened from the forge dashboard."
-        url = await self._pulls.open_pull_request(
-            record.id, run.branch, run.base_branch, request.title or run.title, body
-        )
+        with write_scope(f"branch-run:{run.id}"):
+            failure = await self.runtime.writes.push(
+                record.path, "origin", run.branch, approved=True, set_upstream=True
+            )
+            if failure is not None:
+                raise ActionError(failure, 502)
+            url = await self._pulls.open_pull_request(
+                record.id, run.branch, run.base_branch, request.title or run.title, body
+            )
         opened = await self.branch_work.save(run.model_copy(update={"state": BranchRunState.PR_OPENED, "pr_url": url}))
         await self._branch_changed(opened)
         return opened

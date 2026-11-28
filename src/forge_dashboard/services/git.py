@@ -207,7 +207,7 @@ class CommitObserved(Event):
         return self.committed_at
 
 
-GitWrite = Literal["fetch", "pull", "push"]
+GitWrite = Literal["fetch", "pull"]
 
 
 class GitService(Service[GitConfig, GitState], ProjectListener):
@@ -551,9 +551,25 @@ class GitService(Service[GitConfig, GitState], ProjectListener):
             raise ActionError("detached HEAD: name the branch to push", status=409)
         remote = await gitops.require_remote(record.path, request.remote)
         await gitops.require_local_branch(record.path, branch)
-        upstream = ["-u"] if branch == current.head and current.upstream is None else []
-        return await self._write_job(
-            record, "push", f"git push {remote} {branch}", ["push", *upstream, "--", remote, branch]
+        commit = await gitops.verified_commit(record.path, f"refs/heads/{branch}")
+        set_upstream = branch == current.head and current.upstream is None
+
+        async def work(context: JobContext) -> JobOutcome:
+            context.log(f"pushing {branch} to {remote}")
+            failure = await self.runtime.writes.push(
+                record.path, remote, branch, approved=True, set_upstream=set_upstream, commit=commit
+            )
+            await self.refresh(record)
+            if failure is not None:
+                return JobOutcome(status=JobStatus.FAILED, summary=failure)
+            return JobOutcome(summary="git push done")
+
+        return await self._jobs.submit(
+            kind="git.push",
+            title=f"git push {remote} {branch}",
+            work=work,
+            project_id=record.id,
+            resources=[f"repo:{record.id}"],
         )
 
     @action(title="Create branch")

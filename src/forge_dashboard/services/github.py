@@ -16,7 +16,7 @@ import contextlib
 import time
 from collections.abc import Iterator
 from dataclasses import dataclass
-from typing import TYPE_CHECKING, ClassVar, override
+from typing import TYPE_CHECKING, ClassVar, Literal, override
 
 from keyring.errors import KeyringError
 from pydantic import BaseModel, Field, JsonValue
@@ -640,7 +640,13 @@ class GitHubService(Service[GitHubConfig, GitHubState], ProjectListener):
         return await self._api(), slug
 
     async def _writer(self, project_id: str) -> tuple[GitHubClient, str]:
-        api, slug = await self._reader(project_id)
+        tracked = self._tracked.get(project_id)
+        if tracked is None:
+            raise ActionError(f"no project {project_id!r}", status=404)
+        slug = await origin_github_slug(tracked.record.path)
+        if slug is None:
+            raise ActionError(f"{project_id} is not on GitHub: its origin remote is not a github.com repository", 409)
+        api = await self._api()
         if not api.auth.authenticated:
             raise ActionError(
                 "GitHub writes need a token: set GH_TOKEN, sign in with gh or git, or save a token here", status=409
@@ -807,10 +813,17 @@ class GitHubService(Service[GitHubConfig, GitHubState], ProjectListener):
     async def create_issue(self, request: CreateIssueInput) -> GitHubIssue:
         """Open a new issue."""
         api, slug = await self._writer(request.project_id)
-        path = f"/repos/{slug}/issues"
         body: dict[str, JsonValue] = {"title": request.title, "body": request.body, "labels": [*request.labels]}
         with self._github_errors():
-            created = validate_payload(path, IssuePayload, await api.post(path, body))
+            created = await self.runtime.writes.github(
+                api,
+                slug,
+                "create-issue",
+                body,
+                lambda value: validate_payload("/issues", IssuePayload, value),
+                approved=True,
+                project_id=request.project_id,
+            )
         self._wake(request.project_id)
         return GitHubIssue.from_payload(created)
 
@@ -818,26 +831,44 @@ class GitHubService(Service[GitHubConfig, GitHubState], ProjectListener):
     async def comment(self, request: CommentInput) -> GitHubComment:
         """Add a comment to an issue or pull request."""
         api, slug = await self._writer(request.project_id)
-        path = f"/repos/{slug}/issues/{request.number}/comments"
         with self._github_errors():
-            created = validate_payload(path, CommentPayload, await api.post(path, {"body": request.body}))
+            created = await self.runtime.writes.github(
+                api,
+                slug,
+                "comment",
+                {"body": request.body},
+                lambda value: validate_payload("/comments", CommentPayload, value),
+                approved=True,
+                number=request.number,
+                project_id=request.project_id,
+            )
         return GitHubComment.from_payload(created)
 
     @action(title="Close issue", confirm=True)
     async def close_issue(self, request: CloseIssueInput) -> GitHubIssue:
         """Close an issue as completed or not planned."""
-        return await self._set_issue_state(request, {"state": "closed", "state_reason": request.reason})
+        return await self._set_issue_state(request, "close-issue", {"state": "closed", "state_reason": request.reason})
 
     @action(title="Reopen issue")
     async def reopen_issue(self, request: IssueRef) -> GitHubIssue:
         """Reopen a closed issue."""
-        return await self._set_issue_state(request, {"state": "open", "state_reason": "reopened"})
+        return await self._set_issue_state(request, "reopen-issue", {"state": "open", "state_reason": "reopened"})
 
-    async def _set_issue_state(self, request: IssueRef, changes: dict[str, JsonValue]) -> GitHubIssue:
+    async def _set_issue_state(
+        self, request: IssueRef, action: Literal["close-issue", "reopen-issue"], changes: dict[str, JsonValue]
+    ) -> GitHubIssue:
         api, slug = await self._writer(request.project_id)
-        path = f"/repos/{slug}/issues/{request.number}"
         with self._github_errors():
-            updated = validate_payload(path, IssuePayload, await api.patch(path, changes))
+            updated = await self.runtime.writes.github(
+                api,
+                slug,
+                action,
+                changes,
+                lambda value: validate_payload("/issues", IssuePayload, value),
+                approved=True,
+                number=request.number,
+                project_id=request.project_id,
+            )
         self._wake(request.project_id)
         return GitHubIssue.from_payload(updated)
 
@@ -845,9 +876,17 @@ class GitHubService(Service[GitHubConfig, GitHubState], ProjectListener):
     async def set_labels(self, request: SetLabelsInput) -> GitHubLabels:
         """Replace every label on an issue or pull request."""
         api, slug = await self._writer(request.project_id)
-        path = f"/repos/{slug}/issues/{request.number}/labels"
         with self._github_errors():
-            applied = validate_list(path, LabelPayload, await api.put(path, {"labels": [*request.labels]}))
+            applied = await self.runtime.writes.github(
+                api,
+                slug,
+                "set-labels",
+                {"labels": [*request.labels]},
+                lambda value: validate_list("/labels", LabelPayload, value),
+                approved=True,
+                number=request.number,
+                project_id=request.project_id,
+            )
         self._wake(request.project_id)
         return GitHubLabels(number=request.number, labels=[label.name for label in applied])
 
@@ -856,7 +895,16 @@ class GitHubService(Service[GitHubConfig, GitHubState], ProjectListener):
         """Re-run only the failed jobs of a workflow run."""
         api, slug = await self._writer(request.project_id)
         with self._github_errors():
-            await api.post(f"/repos/{slug}/actions/runs/{request.run_id}/rerun-failed-jobs", {})
+            await self.runtime.writes.github(
+                api,
+                slug,
+                "rerun-failed-jobs",
+                {},
+                lambda _: None,
+                approved=True,
+                number=request.run_id,
+                project_id=request.project_id,
+            )
         self._wake(request.project_id)
         return Done(message=f"re-running the failed jobs of run {request.run_id}")
 
@@ -873,7 +921,15 @@ class GitHubService(Service[GitHubConfig, GitHubState], ProjectListener):
                 "body": request.body,
                 "draft": request.draft,
             }
-            created = validate_payload("/pulls", PullPayload, await api.post(f"/repos/{slug}/pulls", body))
+            created = await self.runtime.writes.github(
+                api,
+                slug,
+                "open-pull-request",
+                body,
+                lambda value: validate_payload("/pulls", PullPayload, value),
+                approved=True,
+                project_id=request.project_id,
+            )
         self._wake(request.project_id)
         return GitHubPull.from_payload(created, None)
 
