@@ -1,6 +1,7 @@
 import { afterEach, beforeEach, describe, expect, spyOn, test } from "bun:test";
 import { act, screen } from "@testing-library/react";
 import * as reactDomClient from "react-dom/client";
+import * as preferences from "@/app/preferences";
 import { startClock } from "@/lib/time";
 import { installHarness, mockApi, settle } from "./harness";
 
@@ -29,6 +30,7 @@ describe("the application entry point", () => {
   const roots: reactDomClient.Root[] = [];
   const restores: (() => void)[] = [];
   const intervalDelays: number[] = [];
+  const preferenceStops: (() => void)[] = [];
 
   beforeEach(() => {
     FakeWebSocket.instances = [];
@@ -47,9 +49,16 @@ describe("the application entry point", () => {
       roots.push(root);
       return root;
     });
+    const realApplyPreferences = preferences.applyPreferences;
+    const apply = spyOn(preferences, "applyPreferences").mockImplementation(() => {
+      const stop = realApplyPreferences();
+      preferenceStops.push(stop);
+      return stop;
+    });
     restores.push(
       () => interval.mockRestore(),
       () => create.mockRestore(),
+      () => apply.mockRestore(),
     );
   });
 
@@ -57,7 +66,9 @@ describe("the application entry point", () => {
     await act(async () => {
       for (const root of roots.splice(0)) root.unmount();
     });
-    // main.tsx discards the stop function, so release the shared clock timer the same way a caller would.
+    // main.tsx discards its stop functions, so release the shared clock timer and the
+    // preference subscription here; a leaked subscription rewrites data-theme in later test files.
+    for (const stop of preferenceStops.splice(0)) stop();
     for (const restore of restores.splice(0)) restore();
     startClock()();
     globalThis.WebSocket = realWebSocket;
