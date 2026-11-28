@@ -4,6 +4,7 @@ $ErrorActionPreference = "Stop"
 if ($args -ccontains "--check") {
     if (-not (Get-Command uv -ErrorAction SilentlyContinue)) {
         [Console]::Error.WriteLine("uv is required to run dashboard preflight.")
+        [Console]::Error.WriteLine("Install it with your package manager; on Arch, add the uv package to your arcus module.")
         exit 1
     }
     & uv --directory $PSScriptRoot run --no-sync -m forge_dashboard.runner @args

@@ -148,7 +148,10 @@ def test_bash_check_forwards_preflight_failure_without_installing_tools(tmp_path
         check=False,
     )
     assert result.returncode == 1
-    assert result.stderr.strip() == "uv is required to run dashboard preflight."
+    assert result.stderr.splitlines() == [
+        "uv is required to run dashboard preflight.",
+        "Install it with your package manager; on Arch, add the uv package to your arcus module.",
+    ]
 
 
 def _status(state: ServiceState, **fields: object) -> ServiceStatus:
