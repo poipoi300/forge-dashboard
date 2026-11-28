@@ -6,13 +6,13 @@ to their section.
 
 ## Repository and gates
 
-- **Two-language push gate.** `tools/coverage_gate.sh` stays byte-identical
-  to forge's (standards check 5 compares it), but it only knows Python. The
-  push hook `tests-and-diff-coverage` therefore runs
-  `tools/stack_coverage_gate.sh`, which runs pytest under coverage.py and
-  `bun test --coverage`, rewrites Bun's LCOV paths to repo-relative forward
-  slashes, and feeds both reports to one diff-cover call so the 90% bar
-  spans both languages.
+- **Pinned forge standards.** The dashboard consumes forge's published hooks,
+  reusable `gates.yml` workflow, and linked AGENTS.md working rules at the
+  commit recorded in `forge.project.toml`. Local hooks run Python and
+  TypeScript format, lint, and type checks. Forge's push-stage coverage hook
+  takes `--python --bun --bun-dir web` and enforces 90% changed-line coverage
+  across both languages. CI runs both hook stages on Linux, macOS, and Windows
+  and merges their coverage reports.
 - **Frontend hooks run whole-project.** `biome` and `tsc` use
   `pass_filenames: false` and run from `web/` through `bun run --cwd web`, so
   the hook entry needs no PATH tricks for `node_modules/.bin` on Windows.

@@ -535,23 +535,22 @@ directories next to the forge repo that follow the same layout, such as
 
 ## 16. Engineering practices (forge)
 
-- **AGENTS.md** derives from forge's. Rewrite the project-specific sections:
-  intro, "What makes the forge dashboard special?", glossary, ways to hurt
-  yourself, commands, where code lives. Keep these working-rule sections
-  verbatim: "A note from the maintainer", "Verifying", "Commits", "Taste".
-  `CLAUDE.md` contains only `@AGENTS.md`.
-- Copy `tools/repo_hygiene.py` and `tools/coverage_gate.sh` verbatim. Any
-  extra gate script goes in `tools/` under its own name. List each place you
-  had to diverge from a forge template artifact in your final report.
-- `.pre-commit-config.yaml` uses only local `language: system` hooks. It
-  keeps forge's base hooks and adds `biome` and `tsc` for the frontend.
+- **AGENTS.md** keeps the project-specific intro, special traits, glossary,
+  ways to hurt yourself, commands, and code map. Under "Working rules from
+  forge", link "A note from the maintainer", "Verifying", "Commits", and
+  "Taste" at the pinned forge commit. `CLAUDE.md` contains only `@AGENTS.md`.
+- `.pre-commit-config.yaml` references every hook published at the pinned
+  forge commit and adds local `language: system` hooks for `ruff-format`,
+  `ruff-check`, `mypy`, `biome`, and `tsc`.
   - Commit-stage gates must run in seconds.
-  - The push stage has the single hook `tests-and-diff-coverage`: pytest and
-    bun tests under coverage, with ≥90% changed-line coverage across both
-    languages through diff-cover (Cobertura and LCOV).
-- `.github/workflows/ci.yml` re-runs every CI-enforced gate.
-- A gate registry module (`src/forge_dashboard/gates.py`) has tests that
-  mirror both configs, as in forge.
+  - Push-stage gates run Gitleaks, OSV-Scanner, Semgrep, and
+    `tests-and-diff-coverage`. Forge's coverage hook runs pytest and Bun
+    tests and requires 90% changed-line coverage across both languages.
+- `.github/workflows/ci.yml` calls forge's reusable `gates.yml` with Bun and
+  scanners enabled. It runs both hook stages on Linux, macOS, and Windows.
+- The hook repository, CI workflow, working-rule links, and the manifest's
+  `[forge].template_revision` pin the same forge commit. Tests keep the gate
+  registry (`src/forge_dashboard/gates.py`) in sync with the configs.
 - Python 3.12 with forge's ruff selection and strict mypy. Run everything
   through `uv`.
 - TypeScript: strict tsconfig, Biome, Bun.

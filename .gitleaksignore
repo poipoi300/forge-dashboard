@@ -1,0 +1,2 @@
+# RFC 6455 section 1.2 example Sec-WebSocket-Key handshake test vector in historical test commit.
+8c283c0207514cd202135533eb6d09c7839ceec0:test/test_api_access.py:generic-api-key:251

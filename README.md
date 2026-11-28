@@ -130,19 +130,20 @@ example: a dev service, two pinned metrics, and three custom actions.
 ```sh
 uv sync --group dev
 bun install --cwd web
-uv run pre-commit install --install-hooks -t pre-commit -t pre-push
+uv run --locked pre-commit install --install-hooks -t pre-commit -t pre-push
 ```
 
 | Task | Command |
 |---|---|
 | Python tests | `uv run pytest -q` |
 | Frontend tests | `bun test` (in `web/`) |
-| Commit-stage gates | `uv run pre-commit run --all-files` |
-| Push gate | `bash tools/stack_coverage_gate.sh` (no remote: `DIFF_COVER_COMPARE_BRANCH=<root commit>`) |
+| Commit-stage gates | `uv run --locked pre-commit run --hook-stage pre-commit --all-files` |
+| Push-stage gates | `uv run --locked pre-commit run --hook-stage pre-push --all-files` (requires Gitleaks, OSV-Scanner, and Semgrep on PATH) |
+| Coverage gate | `uv run --locked pre-commit run tests-and-diff-coverage --hook-stage pre-push --all-files` (requires a clean tree and `origin/main`; set `DIFF_COVER_COMPARE_BRANCH` for another base) |
 | Regenerate API types and fixtures | `bun run gen:api` (in `web/`) |
 | Live agent tests (spend tokens) | `FORGE_DASHBOARD_LIVE_AGENT=1 uv run pytest -m live` |
 
-[`AGENTS.md`](AGENTS.md) holds the working rules,
+[`AGENTS.md`](AGENTS.md) links the pinned forge working rules,
 [`docs/SPEC.md`](docs/SPEC.md) the specification, and
 [`docs/ARCHITECTURE.md`](docs/ARCHITECTURE.md) every decision the spec left
 open.

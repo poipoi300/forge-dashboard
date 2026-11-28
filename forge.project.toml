@@ -207,3 +207,6 @@ params = { type = "object", required = ["path"], properties = { path = { type = 
 
 [launch]
 primary_service = "dashboard"
+
+[forge]
+template_revision = "361ab791b99ee0db5aad66bcdeea8667320a2d4d"

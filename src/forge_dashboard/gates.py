@@ -34,22 +34,26 @@ class Gate:
 
 
 DETERMINISTIC_GATES: tuple[Gate, ...] = (
-    Gate("trailing-whitespace", GateStage.COMMIT, ci_enforced=False),
-    Gate("end-of-file-fixer", GateStage.COMMIT, ci_enforced=False),
-    Gate("check-merge-conflict", GateStage.COMMIT, ci_enforced=False),
-    Gate("check-case-conflict", GateStage.COMMIT, ci_enforced=False),
-    Gate("check-added-large-files", GateStage.COMMIT, ci_enforced=False),
-    Gate("check-yaml", GateStage.COMMIT, ci_enforced=False),
-    Gate("check-toml", GateStage.COMMIT, ci_enforced=False),
-    Gate("check-json", GateStage.COMMIT, ci_enforced=False),
-    Gate("debug-statements", GateStage.COMMIT, ci_enforced=False),
-    Gate("detect-private-key", GateStage.COMMIT, ci_enforced=False),
+    Gate("trailing-whitespace", GateStage.COMMIT, ci_enforced=True),
+    Gate("end-of-file-fixer", GateStage.COMMIT, ci_enforced=True),
+    Gate("check-merge-conflict", GateStage.COMMIT, ci_enforced=True),
+    Gate("check-case-conflict", GateStage.COMMIT, ci_enforced=True),
+    Gate("check-added-large-files", GateStage.COMMIT, ci_enforced=True),
+    Gate("check-yaml", GateStage.COMMIT, ci_enforced=True),
+    Gate("check-toml", GateStage.COMMIT, ci_enforced=True),
+    Gate("check-json", GateStage.COMMIT, ci_enforced=True),
+    Gate("debug-statements", GateStage.COMMIT, ci_enforced=True),
+    Gate("detect-private-key", GateStage.COMMIT, ci_enforced=True),
+    Gate("no-todo", GateStage.COMMIT, ci_enforced=True),
+    Gate("gitleaks", GateStage.PUSH, ci_enforced=True),
+    Gate("osv-scanner", GateStage.PUSH, ci_enforced=True),
+    Gate("semgrep", GateStage.PUSH, ci_enforced=True),
+    Gate("tests-and-diff-coverage", GateStage.PUSH, ci_enforced=True),
     Gate("ruff-format", GateStage.COMMIT, ci_enforced=True),
     Gate("ruff-check", GateStage.COMMIT, ci_enforced=True),
     Gate("mypy", GateStage.COMMIT, ci_enforced=True),
     Gate("biome", GateStage.COMMIT, ci_enforced=True),
     Gate("tsc", GateStage.COMMIT, ci_enforced=True),
-    Gate("tests-and-diff-coverage", GateStage.PUSH, ci_enforced=True),
 )
 
 

@@ -7,10 +7,9 @@ close each project is to V1, and what needs the maintainer's attention. One
 click runs gates, launches a project, syncs a fork, brings a repo up to
 forge's standards, or delegates work to an agent.
 
-This file is the contributor instructions for coding agents. CLAUDE.md imports
-it. It derives from forge's AGENTS.md: the project-specific sections are
-rewritten for the dashboard, and the working rules travel unchanged, because
-the dashboard's own standards check compares them against forge's live text.
+These are the dashboard's contributor instructions. CLAUDE.md imports this
+file. The dashboard pins forge's working rules, hooks, and reusable CI
+workflow to the same revision recorded in its manifest.
 
 ## What makes the forge dashboard special?
 
@@ -40,26 +39,13 @@ The overview is for scanning dozens of projects at once: dense, precise, and
 quiet. Status is never color alone. Gates and refreshes stay fast so the page
 never lies about freshness.
 
-## A note from the maintainer
-
-I like broad, general solutions — but never at the cost of design,
-performance, or flexibility. Write structure, not quick fixes. Never implement
-"for simplicity" or "defensively"; handle what the spec requires and fail
-loudly otherwise. Use the existing, correct tool instead of hand-rolling one.
-Never assume data shape or content — verify. No fragile systems: no reliance
-on undefined ordering, and every field is identifiable at every point in the
-program.
-
-Treat the rest of this document as good defaults, not hard rules. If a rule
-here fights the task in front of you, say so loudly and get sign-off before
-breaking it.
-
 ## A small glossary
 
 - **you** — the agent reading this file and changing the repo.
 - **maintainer** — the human directing the work. That's who you're talking to.
-- **forge repo** — the standards source, read live: its AGENTS.md, gate
-  configs, and `tools/`. Never copy its content into dashboard code.
+- **forge repo** — the standards source. Projects pin its working rules,
+  published hooks, and reusable gate workflow. The dashboard reads forge
+  at runtime when checking project standards.
 - **project** — a directory the dashboard tracks. *Managed* projects carry
   `forge.project.toml`; *unmanifested* ones are forge-like repos without one;
   the forge repo itself is the *standards source*.
@@ -114,15 +100,15 @@ Python runs through `uv`; the frontend through Bun from `web/`. Never invoke
 | Types | `uv run mypy .` · `bun run --cwd web tsc --noEmit -p .` |
 | Regenerate API types and web fixtures | `bun run --cwd web gen:api` (writes `web/openapi.json`, `web/test/fixtures/services.json`, `web/src/api/schema.d.ts`; tests fail when they are stale) |
 | Regenerate manifest schema | `uv run forge-dashboard manifest schema > schema/forge.project.schema.json` |
-| All commit-stage gates | `uv run pre-commit run --all-files` |
-| Push-stage gate | `bash tools/stack_coverage_gate.sh` (needs `origin/main`; locally override with `DIFF_COVER_COMPARE_BRANCH=<root commit>`) |
+| Install both hook stages | `uv run --locked pre-commit install --install-hooks -t pre-commit -t pre-push` |
+| All commit-stage gates | `uv run --locked pre-commit run --hook-stage pre-commit --all-files` |
+| All push-stage gates | `uv run --locked pre-commit run --hook-stage pre-push --all-files` (requires Gitleaks, OSV-Scanner, and Semgrep on PATH) |
+| Coverage gate | `uv run --locked pre-commit run tests-and-diff-coverage --hook-stage pre-push --all-files` (requires a clean tree and `origin/main`; set `DIFF_COVER_COMPARE_BRANCH` for another base) |
 
-Fast gates block commits: hygiene, `ruff format`, `ruff check`,
-`mypy --strict`, `biome`, `tsc`. Slow gates block pushes: pytest and
-`bun test` under coverage plus diff-cover requiring **≥90% coverage on changed
-lines** across both languages. CI re-runs everything on push/PR, so bypassing
-hooks locally never lands unchecked code. Write code that passes on the first
-run instead of iterating against the gates.
+Commit hooks run forge's hygiene checks and the dashboard's format, lint,
+and type checks. Push hooks run security scans, pytest and Bun tests under
+coverage, and diff-cover with a 90% changed-line threshold across both
+languages. Forge's reusable workflow runs both stages in CI.
 
 ## Where code lives
 
@@ -150,40 +136,14 @@ run instead of iterating against the gates.
 - `scripts/` — this repo's own manifest metrics and custom action (not
   template material).
 - `schema/forge.project.schema.json` — generated manifest schema.
-- `tools/` — gate scripts. `repo_hygiene.py` and `coverage_gate.sh` are
-  verbatim from forge; `stack_coverage_gate.sh` extends the push gate to both
-  languages.
+- `.pre-commit-config.yaml` — pinned forge hooks and local language hooks.
+- `.github/workflows/ci.yml` — caller for forge's reusable gate workflow.
 - `test/` — pytest suite, including fixture repos and the fake harness.
 - `docs/` — the spec, the manifest contract, and `ARCHITECTURE.md`.
 
-## Verifying
+## Working rules from forge
 
-- A task is done when the gates pass, not when the edit is written. Run the
-  relevant commands and report their real output — never declare success from
-  the diff.
-- Smallest proof first: the tests you touched, then the commit-stage gates.
-- Bug fixes ship with the regression test that would have caught them.
-- Test names state the behavior pinned, not the function called.
-
-## Commits
-
-- Small, complete increments: each commit passes all commit-stage gates and
-  contains one coherent change with its tests. No WIP commits, no giant final
-  commit.
-- Imperative mood, capitalized subject, ≤50 chars, no trailing punctuation.
-  Body only when it adds what the subject can't: wrap at 72, blank line after
-  the subject, explain why rather than what.
-
-## Taste
-
-- Guard clauses first; handle edge cases early and exit.
-- Abstract only when there is churn, or when one logical change would
-  otherwise require edits in multiple files. Premature abstraction is a
-  defect.
-- Prefer renaming to explaining. Comments carry constraints the code can't
-  say — invariants, external contracts, non-obvious "why". Never narrate the
-  change you just made or reference the session that produced it.
-- Types exhaustive but non-restrictive: `Iterable` over `list` for
-  parameters, Python 3.12+ syntax.
-- No `try/except` that swallows errors, no dead config knobs, no
-  commented-out code, no debug statements.
+- [A note from the maintainer](https://github.com/poipoi300/forge/blob/361ab791b99ee0db5aad66bcdeea8667320a2d4d/AGENTS.md#a-note-from-the-maintainer)
+- [Verifying](https://github.com/poipoi300/forge/blob/361ab791b99ee0db5aad66bcdeea8667320a2d4d/AGENTS.md#verifying)
+- [Commits](https://github.com/poipoi300/forge/blob/361ab791b99ee0db5aad66bcdeea8667320a2d4d/AGENTS.md#commits)
+- [Taste](https://github.com/poipoi300/forge/blob/361ab791b99ee0db5aad66bcdeea8667320a2d4d/AGENTS.md#taste)
