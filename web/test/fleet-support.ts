@@ -178,6 +178,8 @@ export function makeStep(
     index,
     name: stem,
     ok: true,
+    exit_reason: null,
+    skip_reason: null,
     exit_code: 0,
     timed_out: false,
     started_at: NOW_SECONDS - 3600,
@@ -200,9 +202,12 @@ export function makeForgeRun(
   return {
     name,
     root: "C:/runs/eval-1",
+    run_id: null,
+    exit_reason: null,
+    run_manifest_problem: null,
     steps,
     unreadable: [],
-    total_duration_s: steps.reduce((total, step) => total + step.duration_s, 0),
+    total_duration_s: steps.reduce((total, step) => total + (step.duration_s ?? 0), 0),
     last_activity: NOW_SECONDS - 1800,
     ...overrides,
   };

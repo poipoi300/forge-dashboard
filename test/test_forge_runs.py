@@ -28,7 +28,7 @@ from forge_dashboard.services.forge_runs import (
     StepRef,
     locate_run_roots,
     read_output_lines,
-    run_project_dirs,
+    run_meta_dirs,
     scan_runs,
     summarize_command,
     workspace_root,
@@ -39,6 +39,8 @@ from forge_dashboard.services.projects import ProjectsService
 
 ORIGIN = datetime(2026, 9, 5, 7, 0, tzinfo=UTC)
 PROMPT = "# Anime hair brawler\n\nI want to make a small 3D action game in the browser. " * 40
+FIRST_REPEAT = "4728d111-639a-48d1-ac1b-91029db77c5c"
+SECOND_REPEAT = "9b318c36-f3bc-4b05-85a2-c0cf872fb2ce"
 
 
 def epoch(minutes: float) -> float:
@@ -85,6 +87,72 @@ def write_step(
     if stderr is not None:
         (meta / f"{stem}.stderr.txt").write_bytes(stderr)
     return stem
+
+
+def write_repeat(runs_root: Path, run_id: str, reason: str, minutes: float, *, complete: bool = True) -> None:
+    """Write Forge's version 1 run and step manifests for one project repeat."""
+    project = "alpha"
+    repeat_dir = runs_root / project / run_id
+    meta = repeat_dir / "meta"
+    meta.mkdir(parents=True)
+    started_at = (ORIGIN + timedelta(minutes=minutes)).isoformat()
+    usage = dict.fromkeys(("tokens", "cost_usd", "quota_percent"))
+    base = {"run_id": run_id, "project": project, "harness": "astra"}
+    initial = {
+        **base,
+        "step_index": 0,
+        "step_name": "initial",
+        "prompt_file": "prompts/alpha.md",
+        "skip_reason": None,
+        "command": None if reason == "harness_error" else ["fake-harness"],
+        "workspace": None if reason == "harness_error" else str(repeat_dir / "step-00-initial"),
+        "starting_head": None,
+        "started_at": started_at,
+        "duration_s": 3.0,
+        "exit_reason": reason,
+        "exit_code": 0 if reason == "gate_fail" else None,
+        "stdout_log": "step-00-initial.stdout.txt",
+        "stderr_log": "step-00-initial.stderr.txt",
+        "telemetry": {**usage, "coverage": dict.fromkeys(usage, False)},
+        "attempted": True,
+        "timed_out": reason == "timeout",
+    }
+    skipped = {
+        **initial,
+        **dict.fromkeys(
+            ("command", "workspace", "started_at", "duration_s", "exit_reason", "exit_code", "stdout_log", "stderr_log")
+        ),
+        "step_index": 1,
+        "step_name": "follow-up-1",
+        "prompt_file": "prompts/alpha_follow-up_1.md",
+        "skip_reason": "prior_step_failed",
+        "attempted": False,
+        "timed_out": False,
+    }
+    (meta / "step-00-initial.json").write_text(json.dumps(initial), encoding="utf-8")
+    (meta / "step-00-initial.telemetry.json").write_text(json.dumps({"exit_reason": reason}), encoding="utf-8")
+    (meta / "step-00-initial.stdout.txt").write_text(f"{reason} output\n", encoding="utf-8")
+    (meta / "step-00-initial.stderr.txt").write_text(f"{reason} stderr\n", encoding="utf-8")
+    if complete:
+        (meta / "step-01-follow-up-1.json").write_text(json.dumps(skipped), encoding="utf-8")
+        (meta / "run.json").write_text(
+            json.dumps(
+                {
+                    **base,
+                    "schema_version": 1,
+                    "started_at": started_at,
+                    "duration_s": 5.0,
+                    "through_step": None,
+                    "exit_reason": reason,
+                    "attempted_steps": 1,
+                    "skipped_steps": 1,
+                    "coverage": dict.fromkeys(usage, 0),
+                    "cost_usd_per_attempted_task": None,
+                    "steps": [initial, skipped],
+                }
+            ),
+            encoding="utf-8",
+        )
 
 
 class Stack(NamedTuple):
@@ -191,6 +259,100 @@ def test_a_forge_toml_that_cannot_place_runs_says_why(tmp_path: Path, text: str 
 # --- finding runs ---
 
 
+async def test_legacy_and_new_repeats_keep_their_own_outcomes_and_step_outputs(stack: Stack, runs_root: Path) -> None:
+    stem = write_step(runs_root, "alpha", 0, "initial", stdout=b"legacy output\n")
+    write_repeat(runs_root, FIRST_REPEAT, "gate_fail", 20)
+    write_repeat(runs_root, SECOND_REPEAT, "harness_error", 40)
+
+    state = await stack.runs.refresh(NoInput())
+    assert [run.name for run in state.runs] == ["alpha"] * 3
+    assert [root.projects for root in state.roots] == [3]
+    assert [(run.run_id, run.exit_reason) for run in state.runs] == [
+        (SECOND_REPEAT, "harness_error"),
+        (FIRST_REPEAT, "gate_fail"),
+        (None, None),
+    ]
+    error, gate, legacy = state.runs
+    assert (gate.total_duration_s, gate.last_activity) == (5.0, epoch(20) + 5)
+    for run in (error, gate):
+        assert not run.unreadable
+        attempted, skipped = run.steps
+        assert attempted.exit_reason == run.exit_reason and not attempted.ok
+        assert skipped.skip_reason == "prior_step_failed" and skipped.started_at is None
+        assert skipped.duration_s is None and skipped.stdout_bytes is None and skipped.workspace is None
+    assert gate.steps[0].exit_code == 0 and legacy.steps[0].ok
+    for run, expected in zip(state.runs, ("harness_error", "gate_fail", "legacy"), strict=True):
+        ref = StepRef(root=run.root, project=run.name, run_id=run.run_id, step=stem)
+        manifest = await stack.runs.step_manifest(ref)
+        assert (manifest.run_id, manifest.exit_reason) == (run.run_id, run.exit_reason)
+        output = await stack.runs.step_output(StepOutputRequest(**ref.model_dump()))
+        assert output.lines == [f"{expected} output"]
+
+
+def test_a_repeat_is_discovered_beside_forge_before_run_json_is_written(forge_repo: Path, sibling_root: Path) -> None:
+    write_repeat(sibling_root, FIRST_REPEAT, "timeout", 20, complete=False)
+    # A step workspace in a legacy project may contain its own meta folder.
+    write_step(sibling_root / "alpha", "step-00-initial", 0, "initial")
+    state = scan_runs(forge_repo, [])
+    [run] = state.runs
+    assert (run.root, run.run_id, run.exit_reason) == (str(sibling_root), FIRST_REPEAT, None)
+    [step] = run.steps
+    assert step.exit_reason == "timeout" and step.timed_out
+    assert (run.total_duration_s, run.last_activity) == (3.0, epoch(20) + 3)
+
+
+def test_an_unreadable_run_manifest_leaves_its_steps_available(runs_root: Path) -> None:
+    write_repeat(runs_root, FIRST_REPEAT, "gate_fail", 20)
+    (runs_root / "alpha" / FIRST_REPEAT / "meta" / "run.json").write_text("{}", encoding="utf-8")
+    [run] = scan_runs(None, [str(runs_root)]).runs
+    assert run.exit_reason is None and run.run_manifest_problem == "schema_version: Field required"
+    assert len(run.steps) == 2 and run.steps[0].exit_reason == "gate_fail"
+
+
+def test_telemetry_alone_does_not_publish_a_run_and_unreadable_steps_have_no_elapsed_time(runs_root: Path) -> None:
+    write_repeat(runs_root, FIRST_REPEAT, "gate_fail", 20, complete=False)
+    step = runs_root / "alpha" / FIRST_REPEAT / "meta" / "step-00-initial.json"
+    step.unlink()
+    assert not scan_runs(None, [str(runs_root)]).runs
+
+    step.write_text("{}", encoding="utf-8")
+    [run] = scan_runs(None, [str(runs_root)]).runs
+    assert run.total_duration_s is None and run.last_activity is None
+    assert [record.stem for record in run.unreadable] == [step.stem]
+
+
+@pytest.mark.parametrize(
+    ("field", "value", "problem"),
+    [
+        ("run_id", SECOND_REPEAT, "Run ID does not match its directory"),
+        ("duration_s", -1, "duration_s:"),
+        ("duration_s", "1e999", "duration_s:"),
+    ],
+)
+def test_an_invalid_run_summary_cannot_override_its_steps(
+    runs_root: Path, field: str, value: str | int, problem: str
+) -> None:
+    write_repeat(runs_root, FIRST_REPEAT, "gate_fail", 20)
+    summary = runs_root / "alpha" / FIRST_REPEAT / "meta" / "run.json"
+    raw = json.loads(summary.read_bytes())
+    raw[field] = value
+    summary.write_text(json.dumps(raw), encoding="utf-8")
+    [run] = scan_runs(None, [str(runs_root)]).runs
+    assert run.run_manifest_problem is not None and problem in run.run_manifest_problem
+    assert run.exit_reason is None and run.total_duration_s == 3.0
+
+
+def test_a_cyclic_repeat_metadata_link_does_not_hide_other_runs(runs_root: Path) -> None:
+    write_repeat(runs_root, FIRST_REPEAT, "gate_fail", 20)
+    cyclic_meta = runs_root / "alpha" / SECOND_REPEAT / "meta"
+    cyclic_meta.parent.mkdir()
+    try:
+        cyclic_meta.symlink_to(cyclic_meta, target_is_directory=True)
+    except OSError:
+        pytest.skip("this account may not create symbolic links")
+    assert [run.run_id for run in scan_runs(None, [str(runs_root)]).runs] == [FIRST_REPEAT]
+
+
 async def test_runs_are_found_under_forge_tomls_root_and_in_sibling_directories(
     stack: Stack, populated: dict[str, str], runs_root: Path, sibling_root: Path
 ) -> None:
@@ -247,6 +409,7 @@ async def test_a_step_without_captured_files_reports_them_as_absent_not_empty(st
 async def test_state_never_carries_prompt_text(stack: Stack, populated: dict[str, str]) -> None:
     state = await stack.runs.refresh(NoInput())
     step = state.runs[0].steps[0]
+    assert step.command is not None
     assert step.command.startswith("claude --model gpt-6-astra(high) -p <") and "chars>" in step.command
     assert "Anime hair brawler" not in state.model_dump_json()
 
@@ -328,7 +491,7 @@ def test_a_folder_that_cannot_be_listed_holds_no_runs_and_does_not_hide_the_othe
         return original(self, pattern, case_sensitive=case_sensitive)
 
     monkeypatch.setattr(Path, "glob", deny_locked)
-    assert [directory.name for directory in run_project_dirs(sibling_root)] == ["readable"]
+    assert [(meta.parent.name, run_id) for meta, run_id in run_meta_dirs(sibling_root)] == [("readable", None)]
 
 
 # --- the command digest ---
@@ -359,7 +522,8 @@ async def test_step_manifest_returns_the_whole_manifest_with_the_prompt(
     assert isinstance(manifest, StepManifest)
     assert (manifest.project, manifest.step_index, manifest.step_name) == ("alpha", 1, "follow-up-1")
     assert (manifest.exit_code, manifest.timed_out, manifest.ok) == (None, True, False)
-    assert manifest.command[4] == PROMPT and manifest.started_at == ORIGIN + timedelta(minutes=20)
+    assert manifest.command is not None and manifest.command[4] == PROMPT
+    assert manifest.started_at == ORIGIN + timedelta(minutes=20)
 
 
 async def test_step_manifest_of_an_unreadable_file_is_a_clear_error(stack: Stack, runs_root: Path) -> None:
@@ -478,6 +642,37 @@ async def test_a_link_inside_meta_that_leads_outside_the_root_is_refused(
         pytest.skip("this account may not create symbolic links")
     with pytest.raises(ActionError, match="leaves the run root") as raised:
         await stack.runs.step_output(StepOutputRequest(root=root, project="alpha", step="step-09-linked"))
+    assert raised.value.status == 400
+
+
+@pytest.mark.parametrize("run_id", ["../alpha", "step-00-initial"])
+async def test_repeat_ids_cannot_select_arbitrary_project_directories(
+    secured: tuple[Stack, str, str], run_id: str
+) -> None:
+    stack, root, stem = secured
+    with pytest.raises(ActionError, match="invalid run id") as raised:
+        await stack.runs.step_manifest(StepRef(root=root, project="alpha", run_id=run_id, step=stem))
+    assert raised.value.status == 400
+
+
+async def test_repeat_output_cannot_follow_a_link_into_another_repeat(stack: Stack, runs_root: Path) -> None:
+    write_repeat(runs_root, FIRST_REPEAT, "gate_fail", 20)
+    write_repeat(runs_root, SECOND_REPEAT, "harness_error", 40)
+    filename = "step-00-initial.stdout.txt"
+    first = runs_root / "alpha" / FIRST_REPEAT / "meta" / filename
+    first.unlink()
+    try:
+        first.symlink_to(runs_root / "alpha" / SECOND_REPEAT / "meta" / filename)
+    except OSError:
+        pytest.skip("this account may not create symbolic links")
+    state = await stack.runs.refresh(NoInput())
+    run = next(run for run in state.runs if run.run_id == FIRST_REPEAT)
+    step = run.steps[0]
+    assert step.stdout_bytes is None
+    with pytest.raises(ActionError, match="leaves the run root") as raised:
+        await stack.runs.step_output(
+            StepOutputRequest(root=run.root, project=run.name, run_id=run.run_id, step=step.stem)
+        )
     assert raised.value.status == 400
 
 

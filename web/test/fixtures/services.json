@@ -31335,7 +31335,7 @@
           "title": "Extra Roots",
           "type": "array",
           "x-ui": {
-            "help": "Folders laid out like forge's workspace root: <root>/<project>/meta/step-*.json.",
+            "help": "Forge workspace roots with <project>/<run_id>/meta or legacy <project>/meta folders.",
             "widget": "path-dir"
           }
         }
@@ -31346,7 +31346,7 @@
     "state_schema": {
       "$defs": {
         "ForgeRun": {
-          "description": "One project's trajectory under a run root.",
+          "description": "One legacy trajectory or one identified repeat under a run root.",
           "properties": {
             "name": {
               "title": "Name",
@@ -31359,6 +31359,52 @@
                 "format": "path"
               }
             },
+            "run_id": {
+              "anyOf": [
+                {
+                  "type": "string"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "default": null,
+              "title": "Run Id",
+              "x-ui": {
+                "format": "code"
+              }
+            },
+            "exit_reason": {
+              "anyOf": [
+                {
+                  "enum": [
+                    "ok",
+                    "timeout",
+                    "crash",
+                    "gate_fail",
+                    "harness_error"
+                  ],
+                  "type": "string"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "default": null,
+              "title": "Exit Reason"
+            },
+            "run_manifest_problem": {
+              "anyOf": [
+                {
+                  "type": "string"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "default": null,
+              "title": "Run Manifest Problem"
+            },
             "steps": {
               "items": {
                 "$ref": "#/$defs/StepSummary"
@@ -31369,9 +31415,9 @@
                 "columns": [
                   "index",
                   "name",
-                  "ok",
+                  "exit_reason",
+                  "skip_reason",
                   "exit_code",
-                  "timed_out",
                   "started_at",
                   "duration_s",
                   "harness"
@@ -31393,9 +31439,16 @@
               }
             },
             "total_duration_s": {
-              "default": 0.0,
+              "anyOf": [
+                {
+                  "type": "number"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "default": null,
               "title": "Total Duration S",
-              "type": "number",
               "x-ui": {
                 "format": "duration",
                 "short_label": "total"
@@ -31513,6 +31566,41 @@
                 }
               }
             },
+            "exit_reason": {
+              "anyOf": [
+                {
+                  "enum": [
+                    "ok",
+                    "timeout",
+                    "crash",
+                    "gate_fail",
+                    "harness_error"
+                  ],
+                  "type": "string"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "default": null,
+              "title": "Exit Reason"
+            },
+            "skip_reason": {
+              "anyOf": [
+                {
+                  "enum": [
+                    "prior_step_failed",
+                    "through_step"
+                  ],
+                  "type": "string"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "default": null,
+              "title": "Skip Reason"
+            },
             "exit_code": {
               "anyOf": [
                 {
@@ -31542,15 +31630,29 @@
               }
             },
             "started_at": {
+              "anyOf": [
+                {
+                  "type": "number"
+                },
+                {
+                  "type": "null"
+                }
+              ],
               "title": "Started At",
-              "type": "number",
               "x-ui": {
                 "format": "relative-time"
               }
             },
             "duration_s": {
+              "anyOf": [
+                {
+                  "type": "number"
+                },
+                {
+                  "type": "null"
+                }
+              ],
               "title": "Duration S",
-              "type": "number",
               "x-ui": {
                 "format": "duration",
                 "short_label": "duration"
@@ -31561,16 +31663,30 @@
               "type": "string"
             },
             "command": {
+              "anyOf": [
+                {
+                  "type": "string"
+                },
+                {
+                  "type": "null"
+                }
+              ],
               "title": "Command",
-              "type": "string",
               "x-ui": {
                 "format": "code",
                 "help": "argv[0] and flags; the prompt is elided."
               }
             },
             "workspace": {
+              "anyOf": [
+                {
+                  "type": "string"
+                },
+                {
+                  "type": "null"
+                }
+              ],
               "title": "Workspace",
-              "type": "string",
               "x-ui": {
                 "format": "path"
               }
@@ -31707,6 +31823,8 @@
           "x-ui": {
             "columns": [
               "name",
+              "run_id",
+              "exit_reason",
               "root",
               "total_duration_s",
               "last_activity"
@@ -31746,7 +31864,7 @@
         "output_schema": {
           "$defs": {
             "ForgeRun": {
-              "description": "One project's trajectory under a run root.",
+              "description": "One legacy trajectory or one identified repeat under a run root.",
               "properties": {
                 "name": {
                   "title": "Name",
@@ -31759,6 +31877,52 @@
                     "format": "path"
                   }
                 },
+                "run_id": {
+                  "anyOf": [
+                    {
+                      "type": "string"
+                    },
+                    {
+                      "type": "null"
+                    }
+                  ],
+                  "default": null,
+                  "title": "Run Id",
+                  "x-ui": {
+                    "format": "code"
+                  }
+                },
+                "exit_reason": {
+                  "anyOf": [
+                    {
+                      "enum": [
+                        "ok",
+                        "timeout",
+                        "crash",
+                        "gate_fail",
+                        "harness_error"
+                      ],
+                      "type": "string"
+                    },
+                    {
+                      "type": "null"
+                    }
+                  ],
+                  "default": null,
+                  "title": "Exit Reason"
+                },
+                "run_manifest_problem": {
+                  "anyOf": [
+                    {
+                      "type": "string"
+                    },
+                    {
+                      "type": "null"
+                    }
+                  ],
+                  "default": null,
+                  "title": "Run Manifest Problem"
+                },
                 "steps": {
                   "items": {
                     "$ref": "#/$defs/StepSummary"
@@ -31769,9 +31933,9 @@
                     "columns": [
                       "index",
                       "name",
-                      "ok",
+                      "exit_reason",
+                      "skip_reason",
                       "exit_code",
-                      "timed_out",
                       "started_at",
                       "duration_s",
                       "harness"
@@ -31793,9 +31957,16 @@
                   }
                 },
                 "total_duration_s": {
-                  "default": 0.0,
+                  "anyOf": [
+                    {
+                      "type": "number"
+                    },
+                    {
+                      "type": "null"
+                    }
+                  ],
+                  "default": null,
                   "title": "Total Duration S",
-                  "type": "number",
                   "x-ui": {
                     "format": "duration",
                     "short_label": "total"
@@ -31913,6 +32084,41 @@
                     }
                   }
                 },
+                "exit_reason": {
+                  "anyOf": [
+                    {
+                      "enum": [
+                        "ok",
+                        "timeout",
+                        "crash",
+                        "gate_fail",
+                        "harness_error"
+                      ],
+                      "type": "string"
+                    },
+                    {
+                      "type": "null"
+                    }
+                  ],
+                  "default": null,
+                  "title": "Exit Reason"
+                },
+                "skip_reason": {
+                  "anyOf": [
+                    {
+                      "enum": [
+                        "prior_step_failed",
+                        "through_step"
+                      ],
+                      "type": "string"
+                    },
+                    {
+                      "type": "null"
+                    }
+                  ],
+                  "default": null,
+                  "title": "Skip Reason"
+                },
                 "exit_code": {
                   "anyOf": [
                     {
@@ -31942,15 +32148,29 @@
                   }
                 },
                 "started_at": {
+                  "anyOf": [
+                    {
+                      "type": "number"
+                    },
+                    {
+                      "type": "null"
+                    }
+                  ],
                   "title": "Started At",
-                  "type": "number",
                   "x-ui": {
                     "format": "relative-time"
                   }
                 },
                 "duration_s": {
+                  "anyOf": [
+                    {
+                      "type": "number"
+                    },
+                    {
+                      "type": "null"
+                    }
+                  ],
                   "title": "Duration S",
-                  "type": "number",
                   "x-ui": {
                     "format": "duration",
                     "short_label": "duration"
@@ -31961,16 +32181,30 @@
                   "type": "string"
                 },
                 "command": {
+                  "anyOf": [
+                    {
+                      "type": "string"
+                    },
+                    {
+                      "type": "null"
+                    }
+                  ],
                   "title": "Command",
-                  "type": "string",
                   "x-ui": {
                     "format": "code",
                     "help": "argv[0] and flags; the prompt is elided."
                   }
                 },
                 "workspace": {
+                  "anyOf": [
+                    {
+                      "type": "string"
+                    },
+                    {
+                      "type": "null"
+                    }
+                  ],
                   "title": "Workspace",
-                  "type": "string",
                   "x-ui": {
                     "format": "path"
                   }
@@ -32107,6 +32341,8 @@
               "x-ui": {
                 "columns": [
                   "name",
+                  "run_id",
+                  "exit_reason",
                   "root",
                   "total_duration_s",
                   "last_activity"
@@ -32158,6 +32394,22 @@
                 "hidden": true
               }
             },
+            "run_id": {
+              "anyOf": [
+                {
+                  "type": "string"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "default": null,
+              "title": "Run Id",
+              "x-ui": {
+                "help": "Omit for a legacy run.",
+                "hidden": true
+              }
+            },
             "step": {
               "title": "Step",
               "type": "string",
@@ -32176,11 +32428,23 @@
           "type": "object"
         },
         "output_schema": {
-          "description": "One step's manifest exactly as forge's runner wrote it (`StepResult`).",
+          "description": "Step details from Forge's legacy and version 1 run layouts.",
           "properties": {
             "project": {
               "title": "Project",
               "type": "string"
+            },
+            "run_id": {
+              "anyOf": [
+                {
+                  "type": "string"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "default": null,
+              "title": "Run Id"
             },
             "step_index": {
               "title": "Step Index",
@@ -32202,33 +32466,96 @@
               "type": "string"
             },
             "command": {
-              "items": {
-                "type": "string"
-              },
+              "anyOf": [
+                {
+                  "items": {
+                    "type": "string"
+                  },
+                  "type": "array"
+                },
+                {
+                  "type": "null"
+                }
+              ],
               "title": "Command",
-              "type": "array",
               "x-ui": {
                 "help": "The full argv, prompt text included."
               }
             },
             "workspace": {
+              "anyOf": [
+                {
+                  "type": "string"
+                },
+                {
+                  "type": "null"
+                }
+              ],
               "title": "Workspace",
-              "type": "string",
               "x-ui": {
                 "format": "path"
               }
             },
             "started_at": {
-              "format": "date-time",
-              "title": "Started At",
-              "type": "string"
+              "anyOf": [
+                {
+                  "format": "date-time",
+                  "type": "string"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "title": "Started At"
             },
             "duration_s": {
+              "anyOf": [
+                {
+                  "type": "number"
+                },
+                {
+                  "type": "null"
+                }
+              ],
               "title": "Duration S",
-              "type": "number",
               "x-ui": {
                 "format": "duration"
               }
+            },
+            "exit_reason": {
+              "anyOf": [
+                {
+                  "enum": [
+                    "ok",
+                    "timeout",
+                    "crash",
+                    "gate_fail",
+                    "harness_error"
+                  ],
+                  "type": "string"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "default": null,
+              "title": "Exit Reason"
+            },
+            "skip_reason": {
+              "anyOf": [
+                {
+                  "enum": [
+                    "prior_step_failed",
+                    "through_step"
+                  ],
+                  "type": "string"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "default": null,
+              "title": "Skip Reason"
             },
             "exit_code": {
               "anyOf": [
@@ -32297,6 +32624,22 @@
               "title": "Project",
               "type": "string",
               "x-ui": {
+                "hidden": true
+              }
+            },
+            "run_id": {
+              "anyOf": [
+                {
+                  "type": "string"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "default": null,
+              "title": "Run Id",
+              "x-ui": {
+                "help": "Omit for a legacy run.",
                 "hidden": true
               }
             },

@@ -136,6 +136,7 @@ describe("RunsPage list", () => {
       forge_runs: makeForgeRunsState([
         makeForgeRun("alpha", [makeStep("01", 1)], {
           root: "C:/Users/me/runs/eval-1",
+          run_manifest_problem: "Invalid JSON",
           unreadable: [
             { stem: "02", problem: "invalid JSON" },
             { stem: "03", problem: "missing exit code" },
@@ -149,6 +150,7 @@ describe("RunsPage list", () => {
     expect(
       alpha.getByText("2 step records could not be read: invalid JSON; missing exit code"),
     ).toBeTruthy();
+    expect(alpha.getByText("Run outcome could not be read. Invalid JSON")).toBeTruthy();
     expect(alpha.getByText("~/runs/eval-1")).toBeTruthy();
     expect(within(runCard("beta")).queryByText(/could not be read/)).toBeNull();
     expect(within(runCard("beta")).getByText("C:/runs/eval-2")).toBeTruthy();
@@ -166,6 +168,18 @@ describe("RunsPage list", () => {
     expect(await screen.findAllByText("shared")).toHaveLength(2);
     expect(screen.getByText("C:/runs/one")).toBeTruthy();
     expect(screen.getByText("C:/runs/two")).toBeTruthy();
+  });
+
+  test("omits elapsed time when the run has no measured duration", async () => {
+    mockApi();
+    renderWithProviders(<RunsPage />);
+    seedStream({
+      forge_runs: makeForgeRunsState([
+        makeForgeRun("unreadable", [], { total_duration_s: null, last_activity: null }),
+      ]),
+    });
+    await screen.findByText("unreadable");
+    expect(within(runCard("unreadable")).getByText("0/0 steps ok")).toBeTruthy();
   });
 
   test("re-reads the run folders on request", async () => {
@@ -194,6 +208,60 @@ describe("RunsPage step output", () => {
       ]),
     });
   }
+
+  test("shows each repeat's outcome and opens its own copy of the same step", async () => {
+    const gateRun = "4728d111-639a-48d1-ac1b-91029db77c5c";
+    const errorRun = "9b318c36-f3bc-4b05-85a2-c0cf872fb2ce";
+    const stem = "step-00-initial";
+    const api = mockApi().action(STEP_OUTPUT, ({ run_id, which }) =>
+      makeStepOutput([`${run_id ?? "legacy"} ${which} output`], which),
+    );
+    const { user } = renderWithProviders(<RunsPage />);
+    seedStream({
+      forge_runs: makeForgeRunsState([
+        makeForgeRun("alpha", [makeStep(stem, 0, { name: "Initial" })]),
+        makeForgeRun(
+          "alpha",
+          [
+            makeStep(stem, 0, { name: "Initial", ok: false, exit_reason: "gate_fail" }),
+            makeStep("step-01-follow-up-1", 1, {
+              name: "Follow-up",
+              ok: false,
+              skip_reason: "prior_step_failed",
+              duration_s: null,
+            }),
+          ],
+          { run_id: gateRun, exit_reason: "gate_fail" },
+        ),
+        makeForgeRun(
+          "alpha",
+          [makeStep(stem, 0, { name: "Initial", ok: false, exit_reason: "harness_error" })],
+          { run_id: errorRun, exit_reason: "harness_error" },
+        ),
+      ]),
+    });
+
+    expect(await screen.findAllByText("alpha")).toHaveLength(3);
+    const fixtures = [
+      ["Legacy run", "ok", "legacy"],
+      [gateRun, "gate failed", gateRun],
+      [errorRun, "harness error", errorRun],
+    ] as const;
+    for (const [identity, outcome, output] of fixtures) {
+      const card = runCard(identity);
+      expect(card.querySelector("header")?.textContent).toContain(outcome);
+      const button = stepButton(card, "Initial");
+      await user.click(button);
+      expect(await screen.findByText(`${output} stdout output`)).toBeTruthy();
+      expect(screen.getAllByRole("button", { current: true })).toEqual([button]);
+      await user.click(screen.getByRole("radio", { name: "stderr" }));
+      expect(await screen.findByText(`${output} stderr output`)).toBeTruthy();
+    }
+    const skipped = stepButton(runCard(gateRun), "Follow-up");
+    expect(within(skipped).getByText("skipped")).toBeTruthy();
+    expect(skipped.hasAttribute("disabled")).toBe(true);
+    expect(api.sent(STEP_OUTPUT)).toHaveLength(6);
+  });
 
   test("loads the captured stdout of the clicked step", async () => {
     const api = mockApi().action(STEP_OUTPUT, makeStepOutput(["building…", "done"]));

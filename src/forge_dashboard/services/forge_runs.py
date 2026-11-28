@@ -1,11 +1,10 @@
 """forge's agent runs: per-project step trajectories with their stdout and stderr.
 
-forge's runner (see `src/forge/runner.py` in the forge repo) writes, for every
-agent invocation, `<workspace_root>/<project>/meta/step-NN-<name>.json` plus
-`.stdout.txt` and `.stderr.txt` next to it. `workspace_root` is read live from
-the forge repo's `forge.toml`. Directories beside the forge repo that follow
-the same layout, and any configured extra roots, are shown too, so a run kept
-elsewhere (`Tests/forge-runs/hair-brawler/meta/`) needs no setup.
+Forge writes step manifests and logs in `<workspace_root>/<project>/<run_id>/meta`,
+and writes `run.json` there once the run ends. Earlier versions put the step
+files in `<workspace_root>/<project>/meta`. The workspace root is read live
+from Forge's `forge.toml`. Sibling directories and configured extra roots
+with either layout are also shown.
 
 State carries summaries only: a step's command is cut to a one-line digest
 because it embeds the whole prompt. The query actions return the full
@@ -18,11 +17,12 @@ from __future__ import annotations
 import asyncio
 import time
 import tomllib
-from collections.abc import Iterable, Sequence
+from collections.abc import Iterable, Iterator, Sequence
 from dataclasses import dataclass
 from datetime import datetime
 from pathlib import Path
 from typing import TYPE_CHECKING, Literal, override
+from uuid import UUID
 
 from pydantic import BaseModel, Field, ValidationError, field_validator
 
@@ -38,12 +38,15 @@ if TYPE_CHECKING:
 FORGE_CONFIG_FILENAME = "forge.toml"
 META_DIRECTORY = "meta"
 STEP_MANIFEST_GLOB = "step-*.json"
+RUN_MANIFEST_FILENAME = "run.json"
 LONGEST_ARGUMENT_CHARS = 48
 LONGEST_COMMAND_CHARS = 200
 MAX_OUTPUT_LINES = 5000
 
 RunRootOrigin = Literal["forge-toml", "configured", "sibling"]
 OutputStream = Literal["stdout", "stderr"]
+ExitReason = Literal["ok", "timeout", "crash", "gate_fail", "harness_error"]
+SkipReason = Literal["prior_step_failed", "through_step"]
 _ORIGIN_ORDER: dict[RunRootOrigin, int] = {"forge-toml": 0, "configured": 1, "sibling": 2}
 
 OK_UI = ui(format="badge", enum_labels={"true": "ok", "false": "failed"}, tones={"true": "good", "false": "bad"})
@@ -61,22 +64,29 @@ ORIGIN_UI = ui(
 
 
 class StepManifest(BaseModel):
-    """One step's manifest exactly as forge's runner wrote it (`StepResult`)."""
+    """Step details from Forge's legacy and version 1 run layouts."""
 
     project: str
+    run_id: str | None = None
     step_index: int
     step_name: str
     prompt_file: str = Field(json_schema_extra=ui(format="path"))
     harness: str
-    command: list[str] = Field(json_schema_extra=ui(help="The full argv, prompt text included."))
-    workspace: str = Field(json_schema_extra=ui(format="path"))
-    started_at: datetime
-    duration_s: float = Field(json_schema_extra=ui(format="duration"))
+    command: list[str] | None = Field(json_schema_extra=ui(help="The full argv, prompt text included."))
+    workspace: str | None = Field(json_schema_extra=ui(format="path"))
+    started_at: datetime | None
+    duration_s: float | None = Field(json_schema_extra=ui(format="duration"))
+    exit_reason: ExitReason | None = None
+    skip_reason: SkipReason | None = None
     exit_code: int | None
     timed_out: bool = Field(json_schema_extra=TIMED_OUT_UI)
 
     @property
     def ok(self) -> bool:
+        if self.skip_reason is not None:
+            return False
+        if self.exit_reason is not None:
+            return self.exit_reason == "ok"
         return self.exit_code == 0 and not self.timed_out
 
 
@@ -99,13 +109,15 @@ class StepSummary(BaseModel):
     index: int
     name: str
     ok: bool = Field(json_schema_extra=OK_UI)
+    exit_reason: ExitReason | None = None
+    skip_reason: SkipReason | None = None
     exit_code: int | None = None
     timed_out: bool = Field(json_schema_extra=TIMED_OUT_UI)
-    started_at: float = Field(json_schema_extra=ui(format="relative-time"))
-    duration_s: float = Field(json_schema_extra=ui(format="duration", short_label="duration"))
+    started_at: float | None = Field(json_schema_extra=ui(format="relative-time"))
+    duration_s: float | None = Field(json_schema_extra=ui(format="duration", short_label="duration"))
     harness: str
-    command: str = Field(json_schema_extra=ui(format="code", help="argv[0] and flags; the prompt is elided."))
-    workspace: str = Field(json_schema_extra=ui(format="path"))
+    command: str | None = Field(json_schema_extra=ui(format="code", help="argv[0] and flags; the prompt is elided."))
+    workspace: str | None = Field(json_schema_extra=ui(format="path"))
     workspace_exists: bool = Field(json_schema_extra=ui(help="Whether the workspace folder is still on disk."))
     stdout_bytes: int | None = Field(None, json_schema_extra=ui(format="bytes", help="Unset when there is no file."))
     stderr_bytes: int | None = Field(None, json_schema_extra=ui(format="bytes", help="Unset when there is no file."))
@@ -116,22 +128,35 @@ class UnreadableStep(BaseModel):
     problem: str
 
 
+class RunManifest(BaseModel):
+    """The outcome and elapsed wall time written after the final step."""
+
+    schema_version: Literal[1]
+    run_id: str
+    started_at: datetime
+    duration_s: float = Field(ge=0, allow_inf_nan=False)
+    exit_reason: ExitReason
+
+
 class ForgeRun(BaseModel):
-    """One project's trajectory under a run root."""
+    """One legacy trajectory or one identified repeat under a run root."""
 
     name: str
     root: str = Field(json_schema_extra=ui(format="path"))
+    run_id: str | None = Field(None, json_schema_extra=ui(format="code"))
+    exit_reason: ExitReason | None = None
+    run_manifest_problem: str | None = None
     steps: list[StepSummary] = Field(
         default_factory=list,
         json_schema_extra=ui(
-            columns=["index", "name", "ok", "exit_code", "timed_out", "started_at", "duration_s", "harness"]
+            columns=["index", "name", "exit_reason", "skip_reason", "exit_code", "started_at", "duration_s", "harness"]
         ),
     )
     unreadable: list[UnreadableStep] = Field(
         default_factory=list,
         json_schema_extra=ui(columns=["stem", "problem"], help="Manifests that are not valid step manifests."),
     )
-    total_duration_s: float = Field(0.0, json_schema_extra=ui(format="duration", short_label="total"))
+    total_duration_s: float | None = Field(None, json_schema_extra=ui(format="duration", short_label="total"))
     last_activity: float | None = Field(None, json_schema_extra=ui(format="relative-time", short_label="last step"))
 
 
@@ -149,7 +174,8 @@ class ForgeRunsConfig(BaseModel):
     extra_roots: list[str] = Field(
         default_factory=list,
         json_schema_extra=ui(
-            widget="path-dir", help="Folders laid out like forge's workspace root: <root>/<project>/meta/step-*.json."
+            widget="path-dir",
+            help="Forge workspace roots with <project>/<run_id>/meta or legacy <project>/meta folders.",
         ),
     )
 
@@ -167,7 +193,8 @@ class ForgeRunsState(BaseModel):
     notice: str | None = Field(None, json_schema_extra=ui(help="Why forge's own workspace root is not being read."))
     roots: list[RunRoot] = Field(default_factory=list, json_schema_extra=ui(columns=["path", "origin", "projects"]))
     runs: list[ForgeRun] = Field(
-        default_factory=list, json_schema_extra=ui(columns=["name", "root", "total_duration_s", "last_activity"])
+        default_factory=list,
+        json_schema_extra=ui(columns=["name", "run_id", "exit_reason", "root", "total_duration_s", "last_activity"]),
     )
     refreshed_at: float | None = Field(None, json_schema_extra=ui(format="relative-time"))
 
@@ -175,6 +202,7 @@ class ForgeRunsState(BaseModel):
 class StepRef(BaseModel):
     root: str = Field(json_schema_extra=ui(hidden=True, help="A run root listed in the state."))
     project: str = Field(json_schema_extra=ui(hidden=True))
+    run_id: str | None = Field(None, json_schema_extra=ui(hidden=True, help="Omit for a legacy run."))
     step: str = Field(json_schema_extra=ui(hidden=True, help="The step's file stem, e.g. step-00-initial."))
 
 
@@ -221,23 +249,47 @@ def workspace_root(forge_repo: Path) -> Path:
     return (forge_repo / configured).resolve()
 
 
-def _holds_step_manifests(project_dir: Path) -> bool:
+def _step_manifest_paths(meta: Path) -> Iterator[Path]:
+    # Forge puts any harness telemetry report beside the step manifest.
+    return (path for path in meta.glob(STEP_MANIFEST_GLOB) if not path.name.endswith(".telemetry.json"))
+
+
+def _holds_run_records(meta: Path, boundary: Path, *, repeat: bool) -> bool:
     try:
-        return any((project_dir / META_DIRECTORY).glob(STEP_MANIFEST_GLOB))
-    except (NotADirectoryError, PermissionError):
+        resolved = _resolve_inside(meta, boundary)
+        return (repeat and (resolved / RUN_MANIFEST_FILENAME).is_file()) or next(
+            _step_manifest_paths(resolved), None
+        ) is not None
+    except (ActionError, NotADirectoryError, PermissionError):
         return False
 
 
-def run_project_dirs(root: Path) -> list[Path]:
-    """The children of `root` laid out like a forge run: `<project>/meta/step-*.json`, by name.
-
-    A folder this process cannot list holds no runs it could show.
-    """
+def _child_dirs(directory: Path) -> Iterator[Path]:
     try:
-        children = sorted(root.iterdir(), key=lambda child: child.name)
+        yield from (child for child in directory.iterdir() if child.is_dir())
     except (FileNotFoundError, NotADirectoryError, PermissionError):
-        return []
-    return [child for child in children if _holds_step_manifests(child)]
+        return
+
+
+def _is_run_id(name: str) -> bool:
+    try:
+        return str(UUID(name)) == name
+    except ValueError:
+        return False
+
+
+def run_meta_dirs(root: Path) -> Iterator[tuple[Path, str | None]]:
+    """Find legacy runs and UUID-named repeats, including repeats still writing steps."""
+    for project in _child_dirs(root):
+        legacy_meta = project / META_DIRECTORY
+        if _holds_run_records(legacy_meta, root, repeat=False):
+            yield legacy_meta, None
+        for repeat_dir in _child_dirs(project):
+            if not _is_run_id(repeat_dir.name):
+                continue
+            meta = repeat_dir / META_DIRECTORY
+            if _holds_run_records(meta, repeat_dir, repeat=True):
+                yield meta, repeat_dir.name
 
 
 def sibling_run_roots(forge_repo: Path) -> list[Path]:
@@ -247,7 +299,7 @@ def sibling_run_roots(forge_repo: Path) -> list[Path]:
         (
             resolved
             for sibling in forge_repo.parent.iterdir()
-            if (resolved := sibling.resolve()) != own and run_project_dirs(resolved)
+            if (resolved := sibling.resolve()) != own and next(run_meta_dirs(resolved), None) is not None
         ),
         key=str,
     )
@@ -283,10 +335,27 @@ def locate_run_roots(forge_repo: Path | None, extra_roots: Iterable[str]) -> Run
     return RunRootLocation(roots, notice)
 
 
-def _file_size(path: Path) -> int | None:
+def _resolve_inside(path: Path, boundary: Path) -> Path:
     try:
-        return path.stat().st_size
-    except FileNotFoundError:
+        target = path.resolve()
+    except RuntimeError as error:
+        raise ActionError("could not resolve run path", status=400) from error
+    if not target.is_relative_to(boundary):
+        raise ActionError("path leaves the run root", status=400)
+    return target
+
+
+def _checked_file(path: Path, boundary: Path) -> Path:
+    target = _resolve_inside(path, boundary)
+    if not target.is_file():
+        raise ActionError(f"no such file: {target.name}", status=404)
+    return target
+
+
+def _file_size(path: Path, boundary: Path) -> int | None:
+    try:
+        return _checked_file(path, boundary).stat().st_size
+    except (ActionError, FileNotFoundError):
         return None
 
 
@@ -296,45 +365,78 @@ def _validation_problem(error: ValidationError) -> str:
     return f"{location}: {first['msg']}" if location else str(first["msg"])
 
 
-def _summarize_step(manifest: StepManifest, stem: str, meta: Path) -> StepSummary:
+def _read_manifest[Manifest: BaseModel](path: Path, boundary: Path, model: type[Manifest]) -> Manifest:
+    return model.model_validate_json(_checked_file(path, boundary).read_bytes())
+
+
+def _manifest_problem(error: ActionError | OSError | ValidationError) -> str:
+    return _validation_problem(error) if isinstance(error, ValidationError) else str(error)
+
+
+def _summarize_step(manifest: StepManifest, stem: str, meta: Path, boundary: Path) -> StepSummary:
     return StepSummary(
         stem=stem,
         index=manifest.step_index,
         name=manifest.step_name,
         ok=manifest.ok,
+        exit_reason=manifest.exit_reason,
+        skip_reason=manifest.skip_reason,
         exit_code=manifest.exit_code,
         timed_out=manifest.timed_out,
-        started_at=manifest.started_at.timestamp(),
+        started_at=manifest.started_at.timestamp() if manifest.started_at is not None else None,
         duration_s=manifest.duration_s,
         harness=manifest.harness,
-        command=summarize_command(manifest.command),
+        command=summarize_command(manifest.command) if manifest.command is not None else None,
         workspace=manifest.workspace,
-        workspace_exists=Path(manifest.workspace).is_dir(),
-        stdout_bytes=_file_size(meta / f"{stem}.stdout.txt"),
-        stderr_bytes=_file_size(meta / f"{stem}.stderr.txt"),
+        workspace_exists=manifest.workspace is not None and Path(manifest.workspace).is_dir(),
+        stdout_bytes=_file_size(meta / f"{stem}.stdout.txt", boundary),
+        stderr_bytes=_file_size(meta / f"{stem}.stderr.txt", boundary),
     )
 
 
-def read_run(root: Path, project_dir: Path) -> ForgeRun:
-    """Every step manifest of one project, in run order: step index, then start time, then file name."""
-    meta = project_dir / META_DIRECTORY
+def read_run(root: Path, meta: Path, run_id: str | None) -> ForgeRun:
+    """Read one run's step files and its final outcome, if present."""
+    boundary = meta.parent if run_id is not None else root
     steps: list[StepSummary] = []
     unreadable: list[UnreadableStep] = []
-    for manifest_path in sorted(meta.glob(STEP_MANIFEST_GLOB)):
+    for manifest_path in sorted(_step_manifest_paths(meta)):
         try:
-            manifest = StepManifest.model_validate_json(manifest_path.read_bytes())
-        except ValidationError as error:
-            unreadable.append(UnreadableStep(stem=manifest_path.stem, problem=_validation_problem(error)))
+            manifest = _read_manifest(manifest_path, boundary, StepManifest)
+        except (ActionError, OSError, ValidationError) as error:
+            unreadable.append(UnreadableStep(stem=manifest_path.stem, problem=_manifest_problem(error)))
             continue
-        steps.append(_summarize_step(manifest, manifest_path.stem, meta))
-    steps.sort(key=lambda step: (step.index, step.started_at, step.stem))
+        steps.append(_summarize_step(manifest, manifest_path.stem, meta, boundary))
+    steps.sort(key=lambda step: (step.index, step.started_at is None, step.started_at or 0.0, step.stem))
+    summary = None
+    problem = None
+    run_file = meta / RUN_MANIFEST_FILENAME
+    if run_id is not None and (run_file.exists() or run_file.is_symlink()):
+        try:
+            candidate = _read_manifest(run_file, boundary, RunManifest)
+            if candidate.run_id == run_id:
+                summary = candidate
+            else:
+                problem = "Run ID does not match its directory."
+        except (ActionError, OSError, ValidationError) as error:
+            problem = _manifest_problem(error)
+    durations = [step.duration_s for step in steps if step.duration_s is not None]
+    total_duration = sum(durations) if durations else None
+    last_activity = max(
+        (step.started_at + (step.duration_s or 0.0) for step in steps if step.started_at is not None), default=None
+    )
+    if summary is not None:
+        total_duration = summary.duration_s
+        last_activity = summary.started_at.timestamp() + summary.duration_s
     return ForgeRun(
-        name=project_dir.name,
+        name=(meta.parent if run_id is None else meta.parent.parent).name,
         root=str(root),
+        run_id=run_id,
+        exit_reason=summary.exit_reason if summary is not None else None,
+        run_manifest_problem=problem,
         steps=steps,
         unreadable=unreadable,
-        total_duration_s=sum(step.duration_s for step in steps),
-        last_activity=max((step.started_at + step.duration_s for step in steps), default=None),
+        total_duration_s=total_duration,
+        last_activity=last_activity,
     )
 
 
@@ -344,11 +446,13 @@ def scan_runs(forge_repo: Path | None, extra_roots: Iterable[str]) -> ForgeRunsS
     roots: list[RunRoot] = []
     runs: list[ForgeRun] = []
     for root, origin in location.roots.items():
-        found = [read_run(root, project_dir) for project_dir in run_project_dirs(root)]
+        found = [read_run(root, meta, run_id) for meta, run_id in run_meta_dirs(root)]
         runs.extend(found)
         roots.append(RunRoot(path=str(root), origin=origin, exists=root.is_dir(), projects=len(found)))
     roots.sort(key=lambda root: (_ORIGIN_ORDER[root.origin], root.path))
-    runs.sort(key=lambda run: (run.last_activity is None, -(run.last_activity or 0.0), run.root, run.name))
+    runs.sort(
+        key=lambda run: (run.last_activity is None, -(run.last_activity or 0.0), run.root, run.name, run.run_id or "")
+    )
     return ForgeRunsState(
         forge_repo=str(forge_repo) if forge_repo is not None else None,
         notice=location.notice,
@@ -428,15 +532,16 @@ class ForgeRunsService(Service[ForgeRunsConfig, ForgeRunsState], ProjectListener
         return resolved
 
     def _meta_file(self, request: StepRef, suffix: str) -> Path:
-        """`<root>/<project>/meta/<step><suffix>`, which must exist and lie inside the run root."""
+        """Resolve the step file within its legacy root or identified repeat."""
         base = self._run_root(request.root)
-        meta = base / _component(request.project, "project") / META_DIRECTORY
-        target = (meta / f"{_component(request.step, 'step')}{suffix}").resolve()
-        if not target.is_relative_to(base):
-            raise ActionError("path leaves the run root", status=400)
-        if not target.is_file():
-            raise ActionError(f"no such file: {target.name}", status=404)
-        return target
+        run_dir = base / _component(request.project, "project")
+        boundary = base
+        if request.run_id is not None:
+            if not _is_run_id(request.run_id):
+                raise ActionError(f"invalid run id {request.run_id!r}", status=400)
+            run_dir /= request.run_id
+            boundary = run_dir
+        return _checked_file(run_dir / META_DIRECTORY / f"{_component(request.step, 'step')}{suffix}", boundary)
 
     @action(title="Refresh runs")
     async def refresh(self, _request: NoInput) -> ForgeRunsState:

@@ -4663,22 +4663,25 @@ export interface components {
         };
         /**
          * ForgeRun
-         * @description One project's trajectory under a run root.
+         * @description One legacy trajectory or one identified repeat under a run root.
          */
         ForgeRun: {
             /** Name */
             name: string;
             /** Root */
             root: string;
+            /** Run Id */
+            run_id: string | null;
+            /** Exit Reason */
+            exit_reason: ("ok" | "timeout" | "crash" | "gate_fail" | "harness_error") | null;
+            /** Run Manifest Problem */
+            run_manifest_problem: string | null;
             /** Steps */
             steps: components["schemas"]["StepSummary"][];
             /** Unreadable */
             unreadable: components["schemas"]["UnreadableStep"][];
-            /**
-             * Total Duration S
-             * @default 0
-             */
-            total_duration_s: number;
+            /** Total Duration S */
+            total_duration_s: number | null;
             /** Last Activity */
             last_activity: number | null;
         };
@@ -7482,11 +7485,13 @@ export interface components {
         };
         /**
          * StepManifest
-         * @description One step's manifest exactly as forge's runner wrote it (`StepResult`).
+         * @description Step details from Forge's legacy and version 1 run layouts.
          */
         StepManifest: {
             /** Project */
             project: string;
+            /** Run Id */
+            run_id: string | null;
             /** Step Index */
             step_index: number;
             /** Step Name */
@@ -7496,16 +7501,17 @@ export interface components {
             /** Harness */
             harness: string;
             /** Command */
-            command: string[];
+            command: string[] | null;
             /** Workspace */
-            workspace: string;
-            /**
-             * Started At
-             * Format: date-time
-             */
-            started_at: string;
+            workspace: string | null;
+            /** Started At */
+            started_at: string | null;
             /** Duration S */
-            duration_s: number;
+            duration_s: number | null;
+            /** Exit Reason */
+            exit_reason: ("ok" | "timeout" | "crash" | "gate_fail" | "harness_error") | null;
+            /** Skip Reason */
+            skip_reason: ("prior_step_failed" | "through_step") | null;
             /** Exit Code */
             exit_code: number | null;
             /** Timed Out */
@@ -7533,6 +7539,8 @@ export interface components {
             root: string;
             /** Project */
             project: string;
+            /** Run Id */
+            run_id?: string | null;
             /** Step */
             step: string;
             /**
@@ -7558,6 +7566,8 @@ export interface components {
             root: string;
             /** Project */
             project: string;
+            /** Run Id */
+            run_id?: string | null;
             /** Step */
             step: string;
         };
@@ -7571,20 +7581,24 @@ export interface components {
             name: string;
             /** Ok */
             ok: boolean;
+            /** Exit Reason */
+            exit_reason: ("ok" | "timeout" | "crash" | "gate_fail" | "harness_error") | null;
+            /** Skip Reason */
+            skip_reason: ("prior_step_failed" | "through_step") | null;
             /** Exit Code */
             exit_code: number | null;
             /** Timed Out */
             timed_out: boolean;
             /** Started At */
-            started_at: number;
+            started_at: number | null;
             /** Duration S */
-            duration_s: number;
+            duration_s: number | null;
             /** Harness */
             harness: string;
             /** Command */
-            command: string;
+            command: string | null;
             /** Workspace */
-            workspace: string;
+            workspace: string | null;
             /** Workspace Exists */
             workspace_exists: boolean;
             /** Stdout Bytes */
