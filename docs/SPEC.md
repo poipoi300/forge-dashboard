@@ -419,7 +419,13 @@ commits since.
   then Bring up to standards is offered.
 - **Delegate issue:** the harness implements a GitHub issue on a worktree
   branch and runs the checks, then the diff is presented. "Open PR" is an
-  explicit button that pushes the branch and creates the PR.
+  explicit button that pushes the branch and creates the PR. Delegation requires
+  Linux with a working Bubblewrap installation. The default agent requires
+  `FORGE_DELEGATE_ANTHROPIC_API_KEY` in the dashboard environment and sends the
+  task and command results to the Anthropic Messages API. A custom harness and
+  all repository commands run offline with a fresh home and no host credentials.
+  Use system tools and dependencies available from the worktree. Delegation
+  disables Git hooks and filters for its branch operations.
 - **Built-ins:**
   - run checks;
   - run all commit gates (`pre-commit run --all-files`);

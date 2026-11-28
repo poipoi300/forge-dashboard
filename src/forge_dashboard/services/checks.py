@@ -15,7 +15,9 @@ import shutil
 import sqlite3
 import sys
 import time
+from contextlib import nullcontext
 from pathlib import Path
+from tempfile import TemporaryDirectory
 from typing import TYPE_CHECKING, Annotated, ClassVar, Literal, override
 
 import yaml
@@ -28,10 +30,11 @@ from forge_dashboard.core.tasks import BackgroundTasks
 from forge_dashboard.core.ui import ui
 from forge_dashboard.domain.commands import render_command
 from forge_dashboard.domain.coverage import CoverageReport, combined_coverage
-from forge_dashboard.domain.junit import JUnitError, JUnitReport, read_junit
+from forge_dashboard.domain.junit import JUnitError, JUnitReport, parse_junit, read_junit
 from forge_dashboard.domain.scheduling import IntervalSchedule, ManualSchedule
 from forge_dashboard.domain.summary import CheckFacts
 from forge_dashboard.manifest.models import Check
+from forge_dashboard.process.sandbox import WORKSPACE, Sandbox
 from forge_dashboard.services.discovery import ChangeKind
 from forge_dashboard.services.git import GitService
 from forge_dashboard.services.jobs import JobContext, JobOutcome, JobsService, JobStatus
@@ -461,12 +464,13 @@ class ChecksService(Service[ChecksConfig, ChecksState], ProjectListener):
         on_head: bool,
         sha: str | None,
         dirty: bool,
+        sandbox: Sandbox | None = None,
     ) -> list[tuple[Check, Outcome]]:
         """Run checks with `root` as the project root (the repo or a worktree); used by syncs and bring-ups too."""
         results: list[tuple[Check, Outcome]] = []
         for index, check in enumerate(checks):
             context.progress(index / len(checks), check.label)
-            outcome = await self._run_one(context, record, check, root, record_results, on_head, sha, dirty)
+            outcome = await self._run_one(context, record, check, root, record_results, on_head, sha, dirty, sandbox)
             results.append((check, outcome))
         return results
 
@@ -480,27 +484,43 @@ class ChecksService(Service[ChecksConfig, ChecksState], ProjectListener):
         on_head: bool,
         sha: str | None,
         dirty: bool,
+        sandbox: Sandbox | None,
     ) -> Outcome:
-        report_path = self.runtime.paths.jobs / f"{context.job_id}-{check.id}.junit.xml"
-        command = render_command(
-            argv=check.argv,
-            cwd=check.cwd,
-            env=check.env,
-            project_root=root,
-            project_id=record.id,
-            dashboard_url=self.runtime.dashboard_url,
-            values={"report_path": str(report_path)},
-        )
         context.log(f"── {check.label} ({check.id})")
         started = time.time()
-        result = await context.run(command.argv, command.cwd, command.env, timeout_s=check.timeout_s)
-        duration = time.time() - started
         report: JUnitReport | None = None
-        if check.report == "junit":
-            try:
-                report = read_junit(report_path)
-            except JUnitError as error:
-                context.log(f"junit: {error}")
+        temporary = TemporaryDirectory(dir=root, prefix=".forge-report-") if sandbox else nullcontext(None)
+        with temporary as directory:
+            relative = f"{Path(directory).name}/junit.xml" if directory else ""
+            report_path = (
+                WORKSPACE / relative if sandbox else self.runtime.paths.jobs / f"{context.job_id}-{check.id}.junit.xml"
+            )
+            command = render_command(
+                argv=check.argv,
+                cwd=check.cwd,
+                env=check.env,
+                project_root=WORKSPACE if sandbox else root,
+                project_id=record.id,
+                dashboard_url=None if sandbox else self.runtime.dashboard_url,
+                values={"report_path": str(report_path)},
+            )
+            if sandbox:
+                argv = sandbox.command(root, command.argv, cwd=command.cwd, env=command.env)
+                result = await context.run(argv, Path("/"), echo=False, timeout_s=check.timeout_s)
+            else:
+                result = await context.run(command.argv, command.cwd, command.env, timeout_s=check.timeout_s)
+            duration = time.time() - started
+            if check.report == "junit":
+                try:
+                    if sandbox:
+                        text = await sandbox.read_worktree_file(root, relative, max_bytes=2_000_000)
+                        if text is None:
+                            raise JUnitError("the check did not write a readable report within 2 MB")
+                        report = parse_junit(text)
+                    else:
+                        report = read_junit(report_path)
+                except JUnitError as error:
+                    context.log(f"junit: {error}")
         outcome: Outcome
         if result.timed_out:
             outcome = "timeout"

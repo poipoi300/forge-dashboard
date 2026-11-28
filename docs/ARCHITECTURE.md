@@ -69,6 +69,15 @@ to their section.
   authentication uses the harness's own configuration. This limits inherited
   environment variables only. Delegation briefs quote GitHub issue text as
   untrusted input.
+- **Issue delegation requires Bubblewrap and Linux user namespaces.** Each
+  repository command runs offline in a separate namespace with a private home
+  and temporary directory. The delegated worktree is the only writable host
+  mount. The sandbox hides the linked Git directory, host home and host sockets.
+  The built-in agent sends model requests through the dashboard to the Anthropic
+  Messages API using `FORGE_DELEGATE_ANTHROPIC_API_KEY`. Repository subprocesses
+  never receive that key. A custom harness runs entirely inside the offline
+  sandbox with the same filesystem limits. Git disables hooks and content
+  filters for the delegated checkout, commit, branch review, landing and push.
 - **A start is active immediately.** `Supervisor.start` moves the service to
   `starting` before its task first runs, so a dependent waiting for readiness
   never mistakes a just-started provider for a stopped one.

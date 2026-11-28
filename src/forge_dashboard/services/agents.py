@@ -22,6 +22,7 @@ import time
 import uuid
 from collections.abc import Awaitable, Callable
 from contextlib import AbstractAsyncContextManager
+from dataclasses import dataclass
 from pathlib import Path
 from typing import TYPE_CHECKING, ClassVar, Literal, Protocol, override
 
@@ -37,6 +38,8 @@ from forge_dashboard.domain import claude_sessions, harness
 from forge_dashboard.domain.claude_sessions import ClaudeProcess, ClaudeSession
 from forge_dashboard.domain.harness import HarnessConfig, RunKind, RunKinds, RunResult
 from forge_dashboard.process import tree
+from forge_dashboard.process.delegate_model import DelegateModel
+from forge_dashboard.process.sandbox import PROMPT, Sandbox
 from forge_dashboard.services.checks import ChecksService
 from forge_dashboard.services.jobs import JobContext, JobOutcome, JobsService, JobStatus
 from forge_dashboard.services.projects import ProjectListener, ProjectRecord, ProjectsService
@@ -49,6 +52,13 @@ INSIGHT_REFRESH_S = 30
 TRANSCRIPT_BATCH_S = 0.2
 
 AgentOutcomeName = Literal["succeeded", "failed", "cancelled", "timeout", "harness-missing"]
+
+
+@dataclass(frozen=True)
+class Delegation:
+    sandbox: Sandbox
+    harness: HarnessConfig
+    model: DelegateModel | None
 
 
 class IssueBrief(BaseModel):
@@ -379,31 +389,60 @@ class AgentsService(Service[AgentsConfig, AgentsState], ProjectListener):
             raise ActionError(f"agent runs happen only in dashboard worktrees; refused {cwd}", status=409)
 
     async def run_agent(
-        self, context: JobContext, *, kind: RunKind, project_id: str | None, prompt: str, cwd: Path
+        self,
+        context: JobContext,
+        *,
+        kind: RunKind,
+        project_id: str | None,
+        prompt: str,
+        cwd: Path,
+        delegation: Delegation | None = None,
     ) -> AgentRun:
         """Run the harness in a dashboard worktree, holding the agent slot, and record everything."""
         self._check_isolated(cwd)
+        if kind == "delegate" and delegation is None:
+            raise ActionError("Issue delegation requires Bubblewrap", status=409)
         settings = getattr(self.config.kinds, kind)
         run_id = f"{time.strftime('%Y%m%d-%H%M%S')}-{uuid.uuid4().hex[:6]}"
         transcript_path = self.runtime.paths.transcripts / f"{run_id}.jsonl"
         prompt_path = self.runtime.paths.transcripts / f"{run_id}.prompt.md"
         transcript_path.parent.mkdir(parents=True, exist_ok=True)
         prompt_path.write_text(prompt, encoding="utf-8")
-        argv = harness.render_argv(self.config.harness, settings, prompt, str(prompt_path))
-        stdin = harness.render_stdin(self.config.harness, prompt, str(prompt_path))
+        model = delegation.model if delegation else None
+
+        async def start(on_line: Callable[[str], None]) -> tree.CompletedRun:
+            if delegation is None:
+                argv = harness.render_argv(self.config.harness, settings, prompt, str(prompt_path))
+                stdin = harness.render_stdin(self.config.harness, prompt, str(prompt_path))
+                return await tree.stream(
+                    argv, cwd, tree.minimal_env(), on_line, timeout_s=settings.timeout_s, stdin=stdin
+                )
+            if model is not None:
+                return await model.run(delegation.sandbox, cwd, prompt, on_line, timeout_s=settings.timeout_s)
+            argv = harness.render_argv(delegation.harness, settings, prompt, str(PROMPT))
+            stdin = harness.render_stdin(delegation.harness, prompt, str(PROMPT))
+            executable = Path(tree.resolve_executable(argv[0])).resolve()
+            mounts = {prompt_path: PROMPT}
+            if not executable.is_relative_to("/usr"):
+                mounts[executable] = Path("/run/forge-harness")
+            command = delegation.sandbox.command(
+                cwd, [str(mounts.get(executable, executable)), *argv[1:]], read_only=mounts
+            )
+            return await tree.stream(command, Path("/"), {}, on_line, timeout_s=settings.timeout_s, stdin=stdin)
+
         record = AgentRunRecord(
             id=run_id,
             job_id=context.job_id,
             kind=kind,
             project_id=project_id,
             started_at=time.time(),
-            model=settings.model,
+            model=model.model if model else settings.model,
             transcript_path=str(transcript_path),
         )
         async with context.hold("agent"):
             await self._insert_run(record)
             context.log(f"agent: {kind.replace('_', ' ')} run {run_id} in {cwd}")
-            outcome = await self._stream(context, record, argv, stdin, cwd, transcript_path, settings.timeout_s)
+            outcome = await self._stream(context, record, transcript_path, start)
         await self._close_run(outcome, record)
         return outcome
 
@@ -411,11 +450,8 @@ class AgentsService(Service[AgentsConfig, AgentsState], ProjectListener):
         self,
         context: JobContext,
         record: AgentRunRecord,
-        argv: list[str],
-        stdin: bytes | None,
-        cwd: Path,
         transcript_path: Path,
-        timeout_s: int,
+        start: Callable[[Callable[[str], None]], Awaitable[tree.CompletedRun]],
     ) -> AgentRun:
         result: RunResult | None = None
         pending: list[dict[str, JsonValue]] = []
@@ -454,7 +490,7 @@ class AgentsService(Service[AgentsConfig, AgentsState], ProjectListener):
                     loop.call_later(TRANSCRIPT_BATCH_S, flush)
 
             try:
-                completed = await tree.stream(argv, cwd, tree.minimal_env(), on_line, timeout_s=timeout_s, stdin=stdin)
+                completed = await start(on_line)
             except tree.ExecutableNotFoundError as error:
                 context.log(f"agent: {error}")
                 return AgentRun(run_id=record.id, outcome="harness-missing")
@@ -528,11 +564,13 @@ class AgentsService(Service[AgentsConfig, AgentsState], ProjectListener):
         title: str,
         branch_prefix: str,
         prompt_for: Callable[[Path], Awaitable[str]],
-        run_kind: RunKind,
+        delegation: Delegation | None = None,
     ) -> JobRef:
         """Worktree branch, agent edits, project checks, then a diff waiting for review."""
         if not record.is_git:
             raise ActionError(f"{record.path} is not a git repository", status=409)
+        if kind == "delegate" and delegation is None:
+            raise ActionError("Issue delegation requires Bubblewrap", status=409)
 
         async def work(context: JobContext) -> JobOutcome:
             run, worktree = await self.branch_work.start(
@@ -548,10 +586,11 @@ class AgentsService(Service[AgentsConfig, AgentsState], ProjectListener):
                 await self._branch_changed(run)
                 agent = await self.run_agent(
                     context,
-                    kind=run_kind,
+                    kind="delegate" if kind == "delegate" else "update_deps",
                     project_id=record.id,
                     prompt=await prompt_for(worktree.path),
                     cwd=worktree.path,
+                    delegation=delegation,
                 )
                 run = run.model_copy(update={"agent_run_ids": [agent.run_id], "agent_attempts": 1})
                 if agent.outcome != "succeeded":
@@ -560,8 +599,11 @@ class AgentsService(Service[AgentsConfig, AgentsState], ProjectListener):
                     )
                     await self._branch_changed(run)
                     return JobOutcome(status=JobStatus.FAILED, summary=f"agent {agent.outcome}")
+                git_env = await gitops.without_project_code(worktree.path) if delegation else None
                 await worktrees.commit_all(
-                    worktree.path, f"{title}\n\nWritten by an agent run ({agent.run_id}) from the forge dashboard."
+                    worktree.path,
+                    f"{title}\n\nWritten by an agent run ({agent.run_id}) from the forge dashboard.",
+                    git_env=git_env,
                 )
                 checks = record.manifest.checks if record.manifest is not None else []
                 results = await self._checks.run_checks_in(
@@ -573,6 +615,7 @@ class AgentsService(Service[AgentsConfig, AgentsState], ProjectListener):
                     on_head=True,
                     sha=None,
                     dirty=False,
+                    sandbox=delegation.sandbox if delegation else None,
                 )
                 run = run.model_copy(
                     update={"checks": [CheckOutcomeBrief(check_id=c.id, label=c.label, outcome=o) for c, o in results]}
@@ -604,12 +647,23 @@ class AgentsService(Service[AgentsConfig, AgentsState], ProjectListener):
         record = self._projects.record(request.project_id)
         if self._issues is None:
             raise ActionError("GitHub is not connected", status=409)
+        sandbox = await Sandbox.require()
+        config = self.config.harness
+        settings = self.config.kinds.delegate
+        model = None
+        if config == HarnessConfig():
+            defaults = RunKinds().delegate
+            tool_settings = {"permission_mode", "allowed_tools", "disallowed_tools"}
+            if settings.model_dump(include=tool_settings) != defaults.model_dump(include=tool_settings):
+                raise ActionError(
+                    "Custom issue tool and permission settings require an offline custom harness", status=409
+                )
+            model = DelegateModel.require(model=settings.model, max_turns=settings.max_turns)
+        delegation = Delegation(sandbox, config, model)
         issue = await self._issues.issue_brief(record.id, request.issue_number)
 
         async def prompt(worktree: Path) -> str:
-            agents_md = (
-                (worktree / "AGENTS.md").read_text(encoding="utf-8") if (worktree / "AGENTS.md").is_file() else ""
-            )
+            agents_md = await sandbox.read_worktree_file(worktree, "AGENTS.md", max_bytes=200_000)
             issue_text = f"{issue.title}\n\n{issue.body or '(no description)'}"
             quoted = "\n".join(f"> {line}" if line else ">" for line in issue_text.splitlines())
             return "\n\n".join(
@@ -633,9 +687,9 @@ class AgentsService(Service[AgentsConfig, AgentsState], ProjectListener):
             record=record,
             kind="delegate",
             title=f"Issue #{issue.number}: {issue.title}",
-            branch_prefix=f"forge-issue/{issue.number}",
+            branch_prefix=f"{gitops.DELEGATED_BRANCH_PREFIX}{issue.number}",
             prompt_for=prompt,
-            run_kind="delegate",
+            delegation=delegation,
         )
 
     @action(title="Update dependencies", long_running=True, confirm=True)
@@ -662,7 +716,6 @@ class AgentsService(Service[AgentsConfig, AgentsState], ProjectListener):
             title="Update dependencies",
             branch_prefix="forge-deps",
             prompt_for=prompt,
-            run_kind="update_deps",
         )
 
     @action(title="Agent runs", query=True)

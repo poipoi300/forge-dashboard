@@ -92,6 +92,7 @@ class _PushPlan:
     sha: str
     lease_ref: str | None
     fetch_mappings: tuple[str, ...]
+    untrusted: bool
 
     def intent(self, url: str) -> _Intent:
         slug = parse_github_slug(url)
@@ -276,6 +277,7 @@ class WriteBroker:
             sha,
             f"refs/remotes/{remote}/{branch}" if force_with_lease else None,
             tuple(fetch.stdout.splitlines()),
+            branch.startswith(gitops.DELEGATED_BRANCH_PREFIX),
         )
         destinations = [(url, plan.intent(url)) for url in targets]
         # Check the whole fan-out before dispatching to the first repository.
@@ -317,7 +319,12 @@ class WriteBroker:
     ) -> None:
         checkout, ref, sha = plan.checkout, plan.ref, plan.sha
         alias = f"forge-write-{uuid.uuid4().hex}"
-        env = tree.minimal_env({**gitops.transport_env(), "FORGE_PUSH_URL": url})
+        env = (
+            await gitops.without_project_code(checkout, transport=True)
+            if plan.untrusted
+            else tree.minimal_env(gitops.transport_env())
+        )
+        env["FORGE_PUSH_URL"] = url
         if url.lower().startswith(("http://", "https://")):
             _transport_setting(env, f"http.{url}.followRedirects", "false")
         config = [
@@ -427,6 +434,9 @@ def _transport_setting(env: dict[str, str], key: str, value: str) -> None:
 
 @asynccontextmanager
 async def _pre_push_hook(plan: _PushPlan, env: dict[str, str]) -> AsyncIterator[dict[str, str]]:
+    if plan.untrusted:
+        yield env
+        return
     hook_location = await gitops.run(
         plan.checkout, "rev-parse", "--path-format=absolute", "--git-path", "hooks/pre-push", env=env
     )

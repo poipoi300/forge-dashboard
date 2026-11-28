@@ -354,6 +354,7 @@ async def run(
     *,
     timeout_s: float | None = None,
     stdin: bytes | None = None,
+    output_limit: int | None = None,
 ) -> CompletedRun:
     """Run a command to completion with separate stdout and stderr.
 
@@ -365,7 +366,7 @@ async def run(
     """
     started = time.monotonic()
     owned = await spawn(argv, cwd, env, stdin=stdin, merge_stderr=False)
-    communicate = asyncio.ensure_future(_read_both(owned.process))
+    communicate = asyncio.ensure_future(_read_both(owned.process, output_limit))
     timed_out = False
     try:
         stdout, stderr = await asyncio.wait_for(asyncio.shield(communicate), timeout=timeout_s)
@@ -387,9 +388,18 @@ async def run(
     )
 
 
-async def _read_both(process: asyncio.subprocess.Process) -> tuple[bytes, bytes]:
+async def _read_both(process: asyncio.subprocess.Process, limit: int | None) -> tuple[bytes, bytes]:
     async def drain(stream: asyncio.StreamReader | None) -> bytes:
-        return await stream.read() if stream is not None else b""
+        if stream is None:
+            return b""
+        if limit is None:
+            return await stream.read()
+        captured = bytearray()
+        while chunk := await stream.read(65536):
+            captured.extend(chunk[: limit + 1 - len(captured)])
+        if len(captured) > limit:
+            return bytes(captured[:limit]) + b"\n[output truncated]\n"
+        return bytes(captured)
 
     stdout, stderr = await asyncio.gather(drain(process.stdout), drain(process.stderr))
     return stdout, stderr

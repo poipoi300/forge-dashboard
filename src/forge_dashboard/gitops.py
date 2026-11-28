@@ -29,6 +29,7 @@ NON_INTERACTIVE = {
     "LC_ALL": "C",
 }
 CONFIG = ("-c", "core.quotepath=off", "-c", "color.ui=never", "-c", "advice.detachedHead=false")
+DELEGATED_BRANCH_PREFIX = "forge-issue/"
 MAX_DIFF_BYTES = 2_000_000
 
 
@@ -75,14 +76,48 @@ async def output(repo: Path, *args: str, timeout_s: float = 60) -> str:
     return (await run(repo, *args, timeout_s=timeout_s)).stdout
 
 
+async def without_project_code(repo: Path, *, transport: bool = False) -> dict[str, str]:
+    """Git environment for handling an untrusted branch without starting hooks or content filters."""
+    env = tree.minimal_env(transport_env() if transport else None)
+    # Attributes can select any filter configured on this machine, including one in the user's Git config.
+    filters = await run(
+        repo,
+        "config",
+        "-z",
+        "--name-only",
+        "--get-regexp",
+        r"^filter\..*\.(clean|smudge|process|required)$",
+        env=env,
+        check=False,
+    )
+    if filters.exit_code not in (0, 1):
+        raise GitError(f"could not enumerate Git filters: {failure_reason(filters)}")
+    config = {key: "false" if key.endswith(".required") else "" for key in filters.stdout.split("\0") if key}
+    config.update(
+        {
+            "core.hooksPath": os.devnull,
+            "core.fsmonitor": "false",
+            "commit.gpgsign": "false",
+            "submodule.recurse": "false",
+            "push.recurseSubmodules": "no",
+            "maintenance.auto": "false",
+        }
+    )
+    for index, (key, value) in enumerate(config.items()):
+        env[f"GIT_CONFIG_KEY_{index}"] = key
+        env[f"GIT_CONFIG_VALUE_{index}"] = value
+    env["GIT_CONFIG_COUNT"] = str(len(config))
+    return env
+
+
 async def is_repo(path: Path) -> bool:
     result = await run(path, "rev-parse", "--is-inside-work-tree", check=False)
     return result.ok and result.stdout.strip() == "true"
 
 
-async def status(repo: Path) -> gitparse.Status:
-    raw = await output(repo, "status", "--porcelain=v2", "--branch", "-z", "--untracked-files=all")
-    return gitparse.parse_status_v2(raw)
+async def status(repo: Path, *, env: Mapping[str, str] | None = None) -> gitparse.Status:
+    result = await run(repo, "status", "--porcelain=v2", "--branch", "-z", "--untracked-files=all", env=env)
+    return gitparse.parse_status_v2(result.stdout)
 
 
 async def head_sha(repo: Path) -> str | None:
@@ -201,9 +236,9 @@ async def merge_tree(repo: Path, ours: str, theirs: str) -> gitparse.MergeTreeRe
     return gitparse.parse_merge_tree(result.stdout, result.exit_code or 0)
 
 
-async def diff(repo: Path, *args: str) -> str:
+async def diff(repo: Path, *args: str, env: Mapping[str, str] | None = None) -> str:
     """A unified diff (exit 1 from `--no-index` means "differs", not failure), truncated past a size cap."""
-    result = await run(repo, "diff", "--no-color", "--no-ext-diff", *args, check=False)
+    result = await run(repo, "diff", "--no-color", "--no-ext-diff", *args, env=env, check=False)
     if result.exit_code not in (0, 1):
         raise GitError(f"git diff failed: {result.stderr.strip()}")
     text = result.stdout

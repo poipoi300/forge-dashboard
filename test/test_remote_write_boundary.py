@@ -10,6 +10,7 @@ import pytest
 _SRC = Path(__file__).resolve().parents[1] / "src" / "forge_dashboard"
 _BROKER = Path("write_broker.py")
 _CLIENT = Path("github/client.py")
+_MODEL_CLIENT = Path("process/delegate_model.py")
 _REMOTE_GIT = {"push", "send-pack"}
 _HTTP_MUTATIONS = {"post", "put", "patch", "delete", "mutate", "_write"}
 _HTTP_VERBS = {"POST", "PUT", "PATCH", "DELETE"}
@@ -74,11 +75,24 @@ def _direct_write(node: ast.AST, path: Path) -> bool:
 
 
 def _violations(source: str, path: Path) -> list[int]:
+    nodes = list(ast.walk(ast.parse(source)))
+    # The built-in model transport can POST only to its fixed inference endpoint.
+    model_requests = {
+        node.func
+        for node in nodes
+        if path == _MODEL_CLIENT
+        and isinstance(node, ast.Call)
+        and isinstance(node.func, ast.Attribute)
+        and node.func.attr == "post"
+        and node.args
+        and isinstance(node.args[0], ast.Constant)
+        and node.args[0].value == "https://api.anthropic.com/v1/messages"
+    }
     return sorted(
         {
             node.lineno
-            for node in ast.walk(ast.parse(source))
-            if isinstance(node, ast.expr) and _direct_write(node, path)
+            for node in nodes
+            if isinstance(node, ast.expr) and node not in model_requests and _direct_write(node, path)
         }
     )
 
@@ -91,6 +105,15 @@ def test_dashboard_source_has_no_unbrokered_remote_writes() -> None:
         for line in _violations(path.read_text(encoding="utf-8"), relative)
     ]
     assert not found, f"remote writes outside the broker: {', '.join(found)}"
+
+
+def test_model_transport_exception_only_allows_the_fixed_messages_endpoint() -> None:
+    source = (
+        'client.post("https://api.anthropic.com/v1/messages", json=payload)\n'
+        'client.post("https://api.github.com/repos/o/r/issues", json=payload)\n'
+        "client.post(destination, json=payload)\n"
+    )
+    assert _violations(source, _MODEL_CLIENT) == [2, 3]
 
 
 @pytest.mark.parametrize(

@@ -126,7 +126,8 @@ class BranchWork:
         base_sha = (await gitops.output(repo, "rev-parse", f"refs/heads/{base_branch}")).strip()
         branch = await unique_branch(repo, f"{branch_prefix}/{worktrees.timestamp()}")
         path = worktrees.worktree_path(self._worktree_root, project_id, branch)
-        worktree = await worktrees.create(repo, path, base=base_sha, branch=branch)
+        git_env = await gitops.without_project_code(repo) if kind == "delegate" else None
+        worktree = await worktrees.create(repo, path, base=base_sha, branch=branch, env=git_env)
         try:
             now = time.time()
             run = BranchRun(
@@ -149,7 +150,7 @@ class BranchWork:
             )
             run = await self.save(run.model_copy(update={"id": run_id}))
         except BaseException:
-            await worktrees.remove(worktree, delete_branch=True)
+            await worktrees.remove(worktree, delete_branch=True, env=git_env)
             raise
         return run, worktree
 
@@ -188,9 +189,7 @@ class BranchWork:
         if current.state is not BranchRunState.RUNNING:
             return
         if remove:
-            await worktrees.remove(
-                worktrees.Worktree(repo=repo, path=Path(current.worktree), branch=current.branch), delete_branch=True
-            )
+            await self._remove(current, repo)
         ended = await self.save(current.model_copy(update={"state": state, "error": error}))
         if on_change is not None:
             await on_change(ended)
@@ -246,9 +245,12 @@ class BranchWork:
 
         `empty_error` replaces the default message of a run that produced no changes.
         """
-        stat = await gitops.output(repo, "diff", "--stat", f"{run.base_sha}...{run.branch}")
-        names = await gitops.output(repo, "diff", "--name-only", f"{run.base_sha}...{run.branch}")
-        files = len([line for line in names.splitlines() if line])
+        revision = f"{run.base_sha}...{run.branch}"
+        git_env = await gitops.without_project_code(repo) if run.kind == "delegate" else None
+        diff_flags = ["--no-ext-diff", "--no-textconv"] if git_env is not None else []
+        stat = await gitops.run(repo, "diff", *diff_flags, "--stat", revision, env=git_env)
+        names = await gitops.run(repo, "diff", *diff_flags, "--name-only", "-z", revision, env=git_env)
+        files = names.stdout.count("\0")
         state = BranchRunState.FAILED if error is not None or files == 0 else BranchRunState.READY
         if files == 0 and error is None:
             error = empty_error or "the run produced no changes"
@@ -259,12 +261,16 @@ class BranchWork:
                     "summary": summary,
                     "error": error,
                     "files_changed": files,
-                    "diffstat": stat.strip(),
+                    "diffstat": stat.stdout.strip(),
                 }
             )
         )
 
     async def diff(self, run: BranchRun, repo: Path) -> str:
+        if run.kind == "delegate":
+            return await gitops.diff(
+                repo, "--no-textconv", f"{run.base_sha}...{run.branch}", env=await gitops.without_project_code(repo)
+            )
         return await gitops.diff(repo, f"{run.base_sha}...{run.branch}")
 
     async def merge(self, run: BranchRun, repo: Path) -> BranchRun:
@@ -278,7 +284,7 @@ class BranchWork:
         if run.state is not BranchRunState.READY:
             raise ActionError(f"run is {run.state.value}, not ready to merge", status=409)
         tip = (await gitops.output(repo, "rev-parse", f"refs/heads/{run.branch}")).strip()
-        result = await landing.land(repo, run.base_branch, tip)
+        result = await landing.land(repo, run.base_branch, tip, untrusted=run.kind == "delegate")
         if result.outcome == "dirty":
             raise ActionError(
                 f"{run.base_branch} is checked out with local changes at {result.checkout}; "
@@ -296,9 +302,7 @@ class BranchWork:
                 "discard and rerun",
                 status=409,
             )
-        await worktrees.remove(
-            worktrees.Worktree(repo=repo, path=Path(run.worktree), branch=run.branch), delete_branch=True
-        )
+        await self._remove(run, repo)
         return await self.save(run.model_copy(update={"state": BranchRunState.MERGED}))
 
     async def discard(self, run: BranchRun, repo: Path) -> BranchRun:
@@ -308,7 +312,11 @@ class BranchWork:
             raise ActionError("the run is still running; cancel its job first", status=409)
         if run.state in (BranchRunState.MERGED, BranchRunState.DISCARDED):
             raise ActionError(f"run is already {run.state.value}", status=409)
-        await worktrees.remove(
-            worktrees.Worktree(repo=repo, path=Path(run.worktree), branch=run.branch), delete_branch=True
-        )
+        await self._remove(run, repo)
         return await self.save(run.model_copy(update={"state": BranchRunState.DISCARDED}))
+
+    async def _remove(self, run: BranchRun, repo: Path) -> None:
+        git_env = await gitops.without_project_code(repo) if run.kind == "delegate" else None
+        await worktrees.remove(
+            worktrees.Worktree(repo=repo, path=Path(run.worktree), branch=run.branch), delete_branch=True, env=git_env
+        )

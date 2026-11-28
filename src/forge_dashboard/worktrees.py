@@ -11,7 +11,7 @@ import asyncio
 import shutil
 import stat
 import time
-from collections.abc import AsyncIterator, Callable, Iterable
+from collections.abc import AsyncIterator, Callable, Iterable, Mapping
 from contextlib import asynccontextmanager
 from dataclasses import dataclass
 from pathlib import Path
@@ -43,18 +43,29 @@ def describe_failure(error: Exception) -> str:
     return error.message if isinstance(error, ActionError) else f"{type(error).__name__}: {error}"
 
 
-async def create(repo: Path, path: Path, *, base: str, branch: str | None) -> Worktree:
+async def create(
+    repo: Path, path: Path, *, base: str, branch: str | None, env: Mapping[str, str] | None = None
+) -> Worktree:
     """Add a worktree at `path` checked out at `base`, on a new `branch` or detached when None.
 
     Raises:
         gitops.GitError: when git refuses (branch exists, base unknown, path taken).
     """
     path.parent.mkdir(parents=True, exist_ok=True)
+    # A linked checkout can select different filters through includeIf.gitdir or config.worktree.
+    checkout = ["--no-checkout"] if env is not None else []
     if branch is None:
-        await gitops.run(repo, "worktree", "add", "--detach", str(path), base)
+        await gitops.run(repo, "worktree", "add", *checkout, "--detach", str(path), base, env=env)
     else:
-        await gitops.run(repo, "worktree", "add", "-b", branch, str(path), base)
-    return Worktree(repo=repo, path=path, branch=branch)
+        await gitops.run(repo, "worktree", "add", *checkout, "-b", branch, str(path), base, env=env)
+    worktree = Worktree(repo=repo, path=path, branch=branch)
+    if env is not None:
+        try:
+            await gitops.run(path, "reset", "--hard", base, env=await gitops.without_project_code(path))
+        except BaseException:
+            await remove(worktree, delete_branch=True, env=env)
+            raise
+    return worktree
 
 
 def _make_writable_and_retry(function: Callable[..., Any], path: str, _error: BaseException) -> None:
@@ -63,14 +74,14 @@ def _make_writable_and_retry(function: Callable[..., Any], path: str, _error: Ba
     function(path)
 
 
-async def remove(worktree: Worktree, *, delete_branch: bool) -> None:
+async def remove(worktree: Worktree, *, delete_branch: bool, env: Mapping[str, str] | None = None) -> None:
     """Remove the worktree (and its branch when asked); a directory git already lost track of is deleted too."""
-    await gitops.run(worktree.repo, "worktree", "remove", "--force", str(worktree.path), check=False)
+    await gitops.run(worktree.repo, "worktree", "remove", "--force", str(worktree.path), env=env, check=False)
     if worktree.path.exists():
         await asyncio.to_thread(shutil.rmtree, worktree.path, onexc=_make_writable_and_retry)
-    await gitops.run(worktree.repo, "worktree", "prune", check=False)
+    await gitops.run(worktree.repo, "worktree", "prune", env=env, check=False)
     if delete_branch and worktree.branch is not None:
-        await gitops.run(worktree.repo, "branch", "-D", worktree.branch, check=False)
+        await gitops.run(worktree.repo, "branch", "-D", worktree.branch, env=env, check=False)
 
 
 async def reconcile(root: Path, referenced: Iterable[Path], *, untouched_since: float) -> list[Path]:
@@ -107,9 +118,11 @@ async def _discard_stray(directory: Path) -> None:
         await asyncio.to_thread(shutil.rmtree, directory, onexc=_make_writable_and_retry)
         return
     branch = await gitops.run(directory, "symbolic-ref", "--quiet", "--short", "HEAD", check=False)
+    repo = Path(common.stdout.strip())
     await remove(
-        Worktree(repo=Path(common.stdout.strip()), path=directory, branch=branch.stdout.strip() or None),
+        Worktree(repo=repo, path=directory, branch=branch.stdout.strip() or None),
         delete_branch=True,
+        env=await gitops.without_project_code(repo),
     )
 
 
@@ -138,7 +151,7 @@ async def identity_env(repo: Path) -> dict[str, str]:
     }
 
 
-async def commit_all(path: Path, message: str) -> str | None:
+async def commit_all(path: Path, message: str, *, git_env: Mapping[str, str] | None = None) -> str | None:
     """Stage everything in a dashboard worktree and commit, running the project's own commit hooks.
 
     Hook fixers (formatters) may rewrite files and fail the first attempt; their
@@ -153,10 +166,12 @@ async def commit_all(path: Path, message: str) -> str | None:
     Raises:
         gitops.GitError: when the commit fails twice.
     """
-    env = tree.minimal_env()
+    env = tree.minimal_env() if git_env is None else dict(git_env)
     await gitops.run(path, "add", "-A", env=env)
     merging = (await gitops.run(path, "rev-parse", "--verify", "-q", "MERGE_HEAD", env=env, check=False)).ok
-    nothing_staged = (await gitops.run(path, "diff", "--cached", "--quiet", env=env, check=False)).exit_code == 0
+    diff_flags = ["--no-ext-diff", "--no-textconv"] if git_env is not None else []
+    staged = await gitops.run(path, "diff", "--cached", "--quiet", *diff_flags, env=env, check=False)
+    nothing_staged = staged.exit_code == 0
     if nothing_staged and not merging:
         return None
     env.update(await identity_env(path))
