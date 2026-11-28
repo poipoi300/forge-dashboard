@@ -3,6 +3,8 @@ name = "forge-dashboard"
 version = "0.1.0"
 description = "Local control room for every project created with forge"
 readme = "README.md"
+license = "MIT"
+license-files = ["LICENSE"]
 requires-python = ">=3.12"
 dependencies = [
     "aiosqlite>=0.22.1",
@@ -14,6 +16,7 @@ dependencies = [
     "jsonpatch>=1.33",
     "jsonschema>=4.25",
     "keyring>=25.6",
+    "markdown-it-py>=4.2",
     "platformdirs>=4.3",
     "pre-commit>=4.0",
     "psutil>=7.0",
