@@ -66,10 +66,13 @@ export async function request<T>(
   method: "GET" | "POST" | "PUT",
   path: string,
   body?: unknown,
+  idempotencyKey?: string,
 ): Promise<T> {
-  const init: RequestInit = { method, headers: { Accept: "application/json" } };
+  const headers: Record<string, string> = { Accept: "application/json" };
+  if (idempotencyKey !== undefined) headers["Idempotency-Key"] = idempotencyKey;
+  const init: RequestInit = { method, headers };
   if (body !== undefined) {
-    init.headers = { ...init.headers, "Content-Type": "application/json" };
+    headers["Content-Type"] = "application/json";
     init.body = JSON.stringify(body);
   }
   const response = await fetch(path, init);
@@ -91,8 +94,18 @@ export function call<P extends ActionPath>(
 }
 
 /** Call an action known only at runtime (manifest actions, schema-built dialogs). */
-export function callDynamic(service: string, action: string, input: unknown): Promise<unknown> {
-  return request<unknown>("POST", `/api/services/${service}/actions/${action}`, input);
+export function callDynamic(
+  service: string,
+  action: string,
+  input: unknown,
+  idempotencyKey?: string,
+): Promise<unknown> {
+  return request<unknown>(
+    "POST",
+    `/api/services/${service}/actions/${action}`,
+    input,
+    idempotencyKey,
+  );
 }
 
 export function getConfig(service: string): Promise<Record<string, unknown>> {

@@ -1,4 +1,4 @@
-import { describe, expect, test } from "bun:test";
+import { describe, expect, spyOn, test } from "bun:test";
 import { screen, waitFor, within } from "@testing-library/react";
 import { ActionButton } from "@/schema/ActionButton";
 import {
@@ -69,6 +69,7 @@ describe("ActionButton", () => {
 
   test("announces a started job with a link to it", async () => {
     mockApi().action(SLOWLY, { job_id: "job-7", kind: "gallery", title: "Counting" });
+    const fetch = spyOn(globalThis, "fetch");
     const { user, location } = renderWithProviders(
       <ActionButton service="gallery" action="count-slowly" />,
     );
@@ -76,6 +77,9 @@ describe("ActionButton", () => {
     expect(await screen.findByText("Started: Counting")).toBeTruthy();
     await user.click(await screen.findByRole("button", { name: "View job" }));
     expect(location()).toBe("/jobs/job-7");
+    const job = fetch.mock.calls.find(([path]) => path === SLOWLY);
+    expect(new Headers(job?.[1]?.headers).get("Idempotency-Key")).toBeTruthy();
+    fetch.mockRestore();
   });
 
   test("opens a dialog for inputs and sends the edited values", async () => {
@@ -89,6 +93,38 @@ describe("ActionButton", () => {
     await waitFor(() => expect(api.sent(ECHO)).toHaveLength(1));
     expect(api.sent(ECHO)[0]).toEqual({ message: "hello", times: 1, shout: true });
     await waitFor(() => expect(screen.queryByRole("dialog")).toBeNull());
+  });
+
+  test("reuses an intent on retry and gives a new submission its own key", async () => {
+    let attempts = 0;
+    mockApi().action(ECHO, () => {
+      if (++attempts === 1) throw new MockApiError(503, "try again");
+      return { echoed: [] };
+    });
+    const fetch = spyOn(globalThis, "fetch");
+    const { user } = renderWithProviders(<ActionButton service="gallery" action="echo" />);
+    const open = () => user.click(button("Echo"));
+    const submit = async () =>
+      user.click(within(await screen.findByRole("dialog")).getByRole("button", { name: "Echo" }));
+
+    await screen.findByRole("button", { name: "Echo" });
+    await open();
+    await submit();
+    await screen.findByRole("alert");
+    await submit();
+    await waitFor(() => expect(screen.queryByRole("dialog")).toBeNull());
+    await open();
+    await submit();
+    await waitFor(() => expect(screen.queryByRole("dialog")).toBeNull());
+
+    const keys = fetch.mock.calls
+      .filter(([path]) => path === ECHO)
+      .map(([, init]) => new Headers(init?.headers).get("Idempotency-Key"));
+    expect(keys).toHaveLength(3);
+    expect(keys[0]).toBeTruthy();
+    expect(keys[1]).toBe(keys[0]);
+    expect(keys[2]).not.toBe(keys[0]);
+    fetch.mockRestore();
   });
 
   test("starts the dialog from editable defaults and skips fields the caller fixed", async () => {

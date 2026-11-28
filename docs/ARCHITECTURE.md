@@ -155,9 +155,23 @@ to their section.
   and the provider for automated calls. Automation defaults to off. When
   enabled, only selected actions are eligible to run without approval.
   `AutomationService.policy_for_project` reads the current origin for issue
-  and scheduling work. The write broker must use `policy_for_repo` with the
-  actual write target, including the push destination when it differs from
-  the origin's fetch URL. The manifest has no automation policy fields.
+  and scheduling work. The manifest has no automation policy fields.
+- **Remote writes go through the write broker.** Explicit dashboard actions
+  supply approval. Automatic fork pushes require both the fork's auto-push
+  setting and permission to push to every effective push URL. GitHub actions
+  use the repository named by the live origin. The broker journals
+  `started` before dispatch and `done` or `failed` afterward in the
+  `remote_write_audit` SQLite table. Entries store intent hashes, destinations,
+  refs or resource identifiers, and failure types. Credentials and request
+  bodies stay out of the audit.
+- **Retries check the remote.** Push recovery checks the exact commit and
+  branch against the push URL. GitHub issue, comment, and pull request
+  creation carries a hidden intent marker so recovery can find the created
+  resource even if the dashboard stopped before saving its receipt. Clients
+  can supply an `Idempotency-Key` action header and reuse it across retries.
+  The journal rejects reuse of a key with a changed destination or payload.
+  The action dialog reuses the key while retrying an unchanged form and
+  creates a fresh key for a new submission.
 
 ## Projects, launch, and logs
 

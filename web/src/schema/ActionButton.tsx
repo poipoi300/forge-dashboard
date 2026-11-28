@@ -4,7 +4,7 @@
 // trigger actions the same way and a dialog outlives the menu that opened it.
 import { type QueryClient, useQueryClient } from "@tanstack/react-query";
 import { Loader2 } from "lucide-react";
-import { type ReactNode, useState } from "react";
+import { type ReactNode, useRef, useState } from "react";
 import { toast } from "sonner";
 import { useLocation } from "wouter";
 import { create } from "zustand";
@@ -97,12 +97,17 @@ function initialInput(
   };
 }
 
+function newIntent(): string {
+  return crypto.getRandomValues(new Uint32Array(4)).join("-");
+}
+
 async function execute(
   request: ActionRequest,
   descriptor: ActionDescriptor,
   payload: unknown,
   queryClient: QueryClient,
   navigate: (path: string) => void,
+  intent: string,
 ): Promise<void> {
   const schema = asSchema(descriptor.input_schema);
   const key = busyKey(request);
@@ -113,6 +118,7 @@ async function execute(
       request.service,
       request.action,
       bindContext(schema, schema, payload, request.context ?? {}),
+      descriptor.query ? undefined : intent,
     );
     if (descriptor.long_running && isJobRef(output)) {
       const jobId = output.job_id;
@@ -154,12 +160,17 @@ export function useActionRunner(): (request: ActionRequest) => void {
       open({ request, descriptor });
       return;
     }
-    execute(request, descriptor, initialInput(request, descriptor), queryClient, navigate).catch(
-      (failure: unknown) => {
-        const message = failure instanceof ApiError ? failure.detail : String(failure);
-        toast.error(`${descriptor.title} failed`, { description: message });
-      },
-    );
+    execute(
+      request,
+      descriptor,
+      initialInput(request, descriptor),
+      queryClient,
+      navigate,
+      newIntent(),
+    ).catch((failure: unknown) => {
+      const message = failure instanceof ApiError ? failure.detail : String(failure);
+      toast.error(`${descriptor.title} failed`, { description: message });
+    });
   };
 }
 
@@ -175,6 +186,7 @@ function ActionDialog({ pending }: { pending: Pending }) {
   const [typed, setTyped] = useState("");
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState<string | null>(null);
+  const attempt = useRef<{ value: unknown; key: string } | null>(null);
   const expected = request.confirmText ?? request.context?.projectId ?? "confirm";
   const confirmBlocked = descriptor.danger && typed !== expected;
 
@@ -182,7 +194,10 @@ function ActionDialog({ pending }: { pending: Pending }) {
     setBusy(true);
     setError(null);
     try {
-      await execute(request, descriptor, value, queryClient, navigate);
+      if (attempt.current === null || attempt.current.value !== value) {
+        attempt.current = { value, key: newIntent() };
+      }
+      await execute(request, descriptor, value, queryClient, navigate, attempt.current.key);
       close();
     } catch (failure) {
       setError(failure instanceof ApiError ? failure.detail : String(failure));
