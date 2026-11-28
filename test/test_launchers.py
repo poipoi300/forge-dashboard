@@ -63,7 +63,7 @@ def test_missing_tool_fails_before_installing_or_running(
     (bin_dir / present).symlink_to(launcher_env[f"STUB_{present.upper()}"])
 
     result = subprocess.run(
-        [str(RUN_SH), "--check"],
+        [str(RUN_SH), "--only", "service name"],
         env=launcher_env,
         stdin=subprocess.DEVNULL,
         capture_output=True,

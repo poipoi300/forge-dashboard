@@ -2,6 +2,16 @@
 # Check for uv and Bun, then launch the TUI runner. Put --install-tools first
 # to opt into downloading missing tools. Runner arguments follow (try --help).
 set -euo pipefail
+for argument in "$@"; do
+  if [[ "$argument" == "--check" ]]; then
+    if ! command -v uv >/dev/null 2>&1; then
+      printf '%s\n' 'uv is required to run dashboard preflight.' >&2
+      printf '%s\n' 'Install it with your package manager; on Arch, add the uv package to your arcus module.' >&2
+      exit 1
+    fi
+    exec uv --directory "$(dirname "$0")" run --no-sync -m forge_dashboard.runner "$@"
+  fi
+done
 cd "$(dirname "$0")"
 
 install_tools=false
