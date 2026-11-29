@@ -453,6 +453,8 @@ async def test_delegated_model_tools_and_checks_are_offline_and_git_hooks_are_di
     respx_mock: MockRouter,
     tmp_path: Path,
 ) -> None:
+    if sys.platform != "linux":
+        pytest.skip("the Bubblewrap isolation probe uses Linux sockets")
     agents, _projects, discovery, jobs, _github, _runtime = agents_env
     host_secret = tmp_path / "host-secret"
     host_secret.write_text("private fixture data")
