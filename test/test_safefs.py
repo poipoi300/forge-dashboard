@@ -1,6 +1,7 @@
 """Symlink-refusing file access: what is refused, what is skipped, and that no descriptor is ever left open."""
 
 import os
+import sys
 from collections.abc import Callable
 from pathlib import Path
 
@@ -155,8 +156,9 @@ def test_worktree_symlinks_reports_committed_symlinks_inside_real_venv_and_node_
     assert safefs.worktree_symlinks(wt) == [".venv/python", "node_modules/pkg/index.js"]
 
 
-@pytest.mark.skipif(not hasattr(os, "mkfifo"), reason="FIFOs are POSIX-only")
 def test_a_fifo_returns_none_on_read_and_raises_without_blocking_on_write(tmp_path: Path) -> None:
+    if sys.platform == "win32":
+        pytest.skip("FIFOs are POSIX-only")
     fifo = tmp_path / "pipe"
     os.mkfifo(fifo)
     assert read_text(fifo) is None
