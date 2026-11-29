@@ -7,6 +7,7 @@ always carries either a manifest or the issues that prevented one.
 
 from __future__ import annotations
 
+import os
 import re
 import tomllib
 from collections.abc import Iterable, Mapping
@@ -17,6 +18,7 @@ from pydantic import BaseModel, ValidationError
 
 from forge_dashboard.manifest.locator import concrete_path, key_lines, line_for
 from forge_dashboard.manifest.models import MANIFEST_FILENAME, ManifestRuleViolation, ProjectManifest
+from forge_dashboard.safefs import SymlinkRefused, read_text
 
 _TOML_POSITION = re.compile(r"\(at line (?P<line>\d+), column (?P<column>\d+)\)")
 _VALUE_ERROR_PREFIX = "Value error, "
@@ -102,22 +104,30 @@ def parse_manifest_text(text: str, path: str = MANIFEST_FILENAME) -> ManifestLoa
 
 def manifest_path(target: Path) -> Path:
     """Accept either a manifest file or the directory that holds one."""
+    if target.name == MANIFEST_FILENAME:
+        return target
     return target / MANIFEST_FILENAME if target.is_dir() else target
 
 
+def _unloadable(path: Path, message: str) -> ManifestLoad:
+    return ManifestLoad(path=str(path), manifest=None, issues=[ManifestIssue(location="", line=None, message=message)])
+
+
 def load_manifest(target: Path) -> ManifestLoad:
-    """Read and validate a manifest file, or the manifest inside a directory."""
+    """Read and validate a manifest file, or the manifest inside a directory.
+
+    A symlinked manifest is refused: its bytes would come from outside the
+    repository the manifest describes.
+    """
     path = manifest_path(target)
     try:
-        text = path.read_text(encoding="utf-8")
-    except FileNotFoundError:
-        return ManifestLoad(
-            path=str(path), manifest=None, issues=[ManifestIssue(location="", line=None, message="file not found")]
-        )
+        text = read_text(path)
+    except SymlinkRefused:
+        return _unloadable(path, "symlink refused")
     except UnicodeDecodeError as error:
-        return ManifestLoad(
-            path=str(path),
-            manifest=None,
-            issues=[ManifestIssue(location="", line=None, message=f"not UTF-8: {error.reason}")],
-        )
+        return _unloadable(path, f"not UTF-8: {error.reason}")
+    except OSError as error:
+        return _unloadable(path, f"cannot be read: {error.strerror or error}")
+    if text is None:
+        return _unloadable(path, "file not found" if not os.path.lexists(path) else "not a regular file")
     return parse_manifest_text(text, str(path))

@@ -11,9 +11,13 @@ compliance and the project's checks again, and a diff for one-click merge.
 from __future__ import annotations
 
 import asyncio
+import os
 import shutil
+import stat
 import sys
 import time
+from collections.abc import Callable
+from dataclasses import dataclass
 from datetime import UTC, datetime
 from pathlib import Path
 from typing import TYPE_CHECKING, ClassVar, override
@@ -30,9 +34,10 @@ from forge_dashboard.core.ui import ui
 from forge_dashboard.domain import standards as rules
 from forge_dashboard.domain.standards import ComplianceReport, ForgeSource
 from forge_dashboard.domain.summary import StandardsFacts
-from forge_dashboard.manifest import load_manifest
+from forge_dashboard.manifest import load_manifest, parse_manifest_text
 from forge_dashboard.manifest.models import MANIFEST_FILENAME
 from forge_dashboard.manifest.schema import manifest_json_schema_text
+from forge_dashboard.safefs import SymlinkRefused, read_text, worktree_symlinks, write_text
 from forge_dashboard.services.agents import AgentsService, base_branch_of
 from forge_dashboard.services.checks import ChecksService
 from forge_dashboard.services.discovery import ChangeKind
@@ -95,6 +100,25 @@ class StandardsAligned(Event):
 
     def dedupe_key(self) -> str:
         return f"standards:{self.project_id}:{self.passing}/{self.total}:{int(time.time() // 3600)}"
+
+
+@dataclass(frozen=True, slots=True)
+class DeterministicFixes:
+    changed: list[str]
+    refused: list[str]  # symlinked paths, left untouched: they need a manual fix
+
+
+def _is_symlinked(worktree: Path, name: str) -> bool:
+    """Whether the worktree-root file `name` is a symlink, dangling ones included."""
+    return (worktree / name).is_symlink()
+
+
+def _snapshot(path: Path) -> str | None:
+    """The file's text, or None when it is absent, not a regular file or not UTF-8; refuses a symlink."""
+    try:
+        return read_text(path)
+    except UnicodeDecodeError:
+        return None
 
 
 def _hooks_python(repo: Path) -> list[str]:
@@ -371,46 +395,96 @@ class StandardsService(Service[StandardsConfig, StandardsState], ProjectListener
 
     # --- deterministic fixes ---
 
-    async def apply_deterministic(self, worktree: Path, forge: ForgeSource, revision: str | None) -> list[str]:
-        """Fix what needs no judgment; returns what changed."""
+    async def apply_deterministic(self, worktree: Path, forge: ForgeSource, revision: str | None) -> DeterministicFixes:
+        """Fix what needs no judgment. A repository's symlink would carry a read or write out of the worktree: refused.
+
+        Files that exist but are not regular UTF-8 files (a directory, binary bytes) are left alone.
+        """
+        refused = [name for name in rules.PROTECTED_FILES if _is_symlinked(worktree, name)]
         changed: list[str] = []
-        claude = worktree / "CLAUDE.md"
-        if not claude.is_file():
-            claude.write_text(forge.text("CLAUDE.md") or "@AGENTS.md\n", encoding="utf-8", newline="\n")
-            changed.append("CLAUDE.md")
-        elif not any(line.strip() == "@AGENTS.md" for line in claude.read_text(encoding="utf-8").splitlines()):
-            claude.write_text("@AGENTS.md\n\n" + claude.read_text(encoding="utf-8"), encoding="utf-8", newline="\n")
-            changed.append("CLAUDE.md")
-        ignore = worktree / ".gitignore"
-        current = ignore.read_text(encoding="utf-8") if ignore.is_file() else ""
-        missing = rules.missing_gitignore_lines(current, forge.text(".gitignore") or "")
-        if missing:
+
+        def refuse(name: str) -> None:
+            if name not in refused:
+                refused.append(name)
+
+        def store(name: str, text: str) -> bool:
+            try:
+                write_text(worktree / name, text)
+            except SymlinkRefused:
+                refuse(name)
+                return False
+            return True
+
+        def rewrite(name: str, fixed: Callable[[str | None], str | None]) -> bool:
+            """Replace the file with `fixed(its text, None when absent)` unless that is None or unchanged."""
+            if name in refused:
+                return False
+            path = worktree / name
+            try:
+                current = _snapshot(path)
+            except SymlinkRefused:
+                refuse(name)
+                return False
+            if current is None:
+                try:
+                    mode = os.lstat(path).st_mode
+                except FileNotFoundError:
+                    mode = None
+                if mode is not None:
+                    if stat.S_ISLNK(mode):
+                        refuse(name)
+                    return False
+            updated = fixed(current)
+            return updated is not None and updated != current and store(name, updated)
+
+        def claude_fix(existing: str | None) -> str | None:
+            if existing is None:
+                return forge.text("CLAUDE.md") or "@AGENTS.md\n"
+            if any(line.strip() == "@AGENTS.md" for line in existing.splitlines()):
+                return None
+            return "@AGENTS.md\n\n" + existing
+
+        def gitignore_fix(existing: str | None) -> str | None:
+            current = existing or ""
+            missing = rules.missing_gitignore_lines(current, forge.text(".gitignore") or "")
+            if not missing:
+                return None
             prefix = current if not current or current.endswith("\n") else current + "\n"
-            ignore.write_text(prefix + "".join(f"{line}\n" for line in missing), encoding="utf-8", newline="\n")
-            changed.append(".gitignore")
-        agents = worktree / "AGENTS.md"
+            return prefix + "".join(f"{line}\n" for line in missing)
+
+        # One snapshot of the manifest serves both the recorded revision and the [forge] update.
+        manifest_text: str | None = None
+        if MANIFEST_FILENAME not in refused:
+            try:
+                manifest_text = _snapshot(worktree / MANIFEST_FILENAME)
+            except SymlinkRefused:
+                refuse(MANIFEST_FILENAME)
+        manifest_load = parse_manifest_text(manifest_text) if manifest_text is not None else None
+        manifest_now = manifest_load.manifest if manifest_load is not None else None
+        recorded = manifest_now.forge.template_revision if manifest_now and manifest_now.forge else None
+
         slug = forge.slug()
-        if agents.is_file() and slug is not None and revision is not None:
-            text = agents.read_text(encoding="utf-8")
-            manifest_now = load_manifest(worktree).manifest
-            recorded = manifest_now.forge.template_revision if manifest_now and manifest_now.forge else None
+
+        def agents_fix(text: str | None) -> str | None:
+            if text is None or slug is None or revision is None:
+                return None
             target = forge.rule_sections_at(revision)
+            if target is None:
+                return None
             previous = forge.rule_sections_at(recorded) if recorded and rules.is_revision(recorded) else None
-            linked = (
-                rules.apply_rule_links(text, slug, revision, self.config.travelling_sections, target, previous)
-                if target is not None
-                else text
-            )
-            if linked != text:
-                agents.write_text(linked, encoding="utf-8", newline="\n")
-                changed.append("AGENTS.md (links to forge's working rules)")
-        manifest = worktree / MANIFEST_FILENAME
-        if revision is not None and manifest.is_file() and load_manifest(worktree).valid:
-            updated = set_template_revision(manifest.read_text(encoding="utf-8"), revision, datetime.now(tz=UTC))
-            if updated != manifest.read_text(encoding="utf-8"):
-                manifest.write_text(updated, encoding="utf-8", newline="\n")
+            return rules.apply_rule_links(text, slug, revision, self.config.travelling_sections, target, previous)
+
+        if rewrite("CLAUDE.md", claude_fix):
+            changed.append("CLAUDE.md")
+        if rewrite(".gitignore", gitignore_fix):
+            changed.append(".gitignore")
+        if rewrite("AGENTS.md", agents_fix):
+            changed.append("AGENTS.md (links to forge's working rules)")
+        if manifest_text is not None and manifest_now is not None and revision is not None:
+            updated = set_template_revision(manifest_text, revision, datetime.now(tz=UTC))
+            if updated != manifest_text and store(MANIFEST_FILENAME, updated):
                 changed.append(f"{MANIFEST_FILENAME} [forge]")
-        return changed
+        return DeterministicFixes(changed=changed, refused=refused)
 
     async def _install_hooks(self, context: JobContext, record: ProjectRecord) -> bool:
         if not record.is_git:
@@ -466,9 +540,12 @@ class StandardsService(Service[StandardsConfig, StandardsState], ProjectListener
                     rules.evaluate, worktree.path, forge, travelling_sections=travelling, forge_head=head
                 )
                 context.log(f"before: {before.passing}/{before.total} checks passing")
-                changed = await self.apply_deterministic(worktree.path, forge, head)
+                fixes = await self.apply_deterministic(worktree.path, forge, head)
+                changed, refused = fixes.changed, fixes.refused
                 hooks = await self._install_hooks(context, record)
                 context.log(f"deterministic fixes: {', '.join(changed) or 'none'}; hooks installed: {hooks}")
+                if refused:
+                    context.log(f"symlinks left untouched, fix by hand: {', '.join(refused)}")
                 await worktrees.commit_all(worktree.path, "Apply forge standards: deterministic fixes")
                 middle = await asyncio.to_thread(
                     rules.evaluate, worktree.path, forge, travelling_sections=travelling, forge_head=head
@@ -476,6 +553,15 @@ class StandardsService(Service[StandardsConfig, StandardsState], ProjectListener
                 agent_needed = [check for check in middle.failing if check.fix == "agent"]
                 agent_ids: list[str] = []
                 if agent_needed:
+                    extra_symlinks = [path for path in worktree_symlinks(worktree.path) if path not in refused]
+                    if extra_symlinks:
+                        refused = [*refused, *extra_symlinks]
+                        context.log(f"symlinks left untouched, fix by hand: {', '.join(extra_symlinks)}")
+                agent_skipped = bool(agent_needed and refused)
+                if agent_skipped:
+                    # The harness edits the worktree with ordinary file access, which follows symlinks out of it.
+                    context.log(f"agent step skipped, it could write through the symlinks: {', '.join(refused)}")
+                elif agent_needed:
                     manifest = load_manifest(worktree.path).manifest
                     prompt = standards_brief(
                         project_name=manifest.project.name if manifest else record.path.name,
@@ -498,7 +584,10 @@ class StandardsService(Service[StandardsConfig, StandardsState], ProjectListener
                             error=agent.outcome,
                         )
                         return JobOutcome(status=JobStatus.FAILED, summary=f"agent {agent.outcome}")
-                    await self.apply_deterministic(worktree.path, forge, head)
+                    later = await self.apply_deterministic(worktree.path, forge, head)
+                    refused = later.refused
+                    if refused:
+                        context.log(f"symlinks left untouched, fix by hand: {', '.join(refused)}")
                     await worktrees.commit_all(worktree.path, "Bring the repo up to forge's standards")
                 after = await asyncio.to_thread(
                     rules.evaluate, worktree.path, forge, travelling_sections=travelling, forge_head=head
@@ -509,6 +598,10 @@ class StandardsService(Service[StandardsConfig, StandardsState], ProjectListener
                     context, record, checks, worktree.path, record_results=False, on_head=True, sha=None, dirty=False
                 )
                 summary = f"standards {before.passing}/{before.total} -> {after.passing}/{after.total}"
+                if refused:
+                    summary += f"; symlinks need a manual fix: {', '.join(refused)}"
+                if agent_skipped:
+                    summary += "; agent step skipped"
                 run = run.model_copy(
                     update={
                         "agent_run_ids": agent_ids,
@@ -521,7 +614,12 @@ class StandardsService(Service[StandardsConfig, StandardsState], ProjectListener
                         "deterministic_fixes": changed,
                     }
                 )
-                run = await branch_work.finish(run, record.path, summary=summary)
+                run = await branch_work.finish(
+                    run,
+                    record.path,
+                    summary=summary,
+                    empty_error=f"no changes; symlinks need a manual fix: {', '.join(refused)}" if refused else None,
+                )
                 await self.evaluate_project(record)
                 if run.state is not BranchRunState.READY:
                     return JobOutcome(status=JobStatus.FAILED, summary=run.error or summary)
@@ -556,11 +654,17 @@ class StandardsService(Service[StandardsConfig, StandardsState], ProjectListener
                 job_id=context.job_id,
             )
             async with self._agents.guard_branch_run(run, record.path):
+                symlinks = worktree_symlinks(worktree.path)
+                if symlinks:
+                    reason = f"symlinks need a manual fix: {', '.join(symlinks)}"
+                    context.log(f"adopt skipped, the agent could write through the symlinks: {', '.join(symlinks)}")
+                    run = await branch_work.finish(run, record.path, summary=reason, error=reason)
+                    return JobOutcome(status=JobStatus.FAILED, summary=reason)
                 listing = await gitops.output(worktree.path, "ls-files")
-                readme_path = worktree.path / "README.md"
-                readme = (
-                    readme_path.read_text(encoding="utf-8", errors="replace")[:6000] if readme_path.is_file() else ""
-                )
+                try:
+                    readme = (read_text(worktree.path / "README.md", errors="replace") or "")[:6000]
+                except SymlinkRefused:
+                    readme = ""
                 contract = CONTRACT_DOC.read_text(encoding="utf-8") if CONTRACT_DOC.is_file() else ""
                 problems: str | None = None
                 agent_ids: list[str] = []

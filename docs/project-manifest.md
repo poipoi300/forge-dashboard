@@ -14,6 +14,7 @@ text below, because other projects are written against it concurrently.
 ## General rules
 
 - TOML, UTF-8. Unknown keys are a validation error, so typos fail loudly.
+- The manifest must be a regular file: a symlinked `forge.project.toml` is refused and reported as an issue, since its bytes would come from outside the repository.
 - Every `id` matches `^[a-z0-9][a-z0-9-]*$` and is unique within its table.
   `project.id` is unique across all projects the dashboard knows.
 - Paths are repo-relative with forward slashes. Absolute paths and `..`

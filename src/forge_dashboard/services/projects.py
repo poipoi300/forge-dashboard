@@ -11,8 +11,10 @@ from __future__ import annotations
 
 import asyncio
 import hashlib
+import os
 import re
 import socket
+import stat
 import time
 import tomllib
 from collections.abc import Iterable
@@ -52,6 +54,8 @@ from forge_dashboard.domain.summary import (
 )
 from forge_dashboard.manifest import ManifestIssue, ManifestLoad, ProjectManifest
 from forge_dashboard.manifest.models import MANIFEST_FILENAME
+from forge_dashboard.safefs import SymlinkRefused
+from forge_dashboard.safefs import read_text as safefs_read_text
 from forge_dashboard.services.discovery import Candidate, ChangeKind, DiscoveryService
 from forge_dashboard.services.manifests import ManifestsService
 
@@ -144,19 +148,23 @@ def slugify(name: str) -> str:
 def raw_manifest_id(directory: Path) -> str | None:
     """`[project].id` from a manifest that may fail validation, when it is at least a valid slug."""
     try:
-        data = tomllib.loads((directory / MANIFEST_FILENAME).read_text(encoding="utf-8"))
-    except (OSError, tomllib.TOMLDecodeError, UnicodeDecodeError):
+        text = safefs_read_text(directory / MANIFEST_FILENAME)
+        if text is None:
+            return None
+        data = tomllib.loads(text)
+    except (SymlinkRefused, OSError, tomllib.TOMLDecodeError, UnicodeDecodeError):
         return None
     project = data.get("project")
     candidate = project.get("id") if isinstance(project, dict) else None
     return candidate if isinstance(candidate, str) and _SLUG.match(candidate) else None
 
 
-def _manifest_mtime(directory: Path) -> float | None:
+def _manifest_mtime(directory: Path) -> tuple[int, float] | None:
     try:
-        return (directory / MANIFEST_FILENAME).stat().st_mtime
-    except FileNotFoundError:
+        info = os.lstat(directory / MANIFEST_FILENAME)
+    except OSError:
         return None
+    return (stat.S_IFMT(info.st_mode), info.st_mtime)
 
 
 def assign_ids(wanted: Iterable[tuple[Path, str]]) -> dict[Path, str]:
@@ -305,7 +313,7 @@ class ProjectsService(Service[ProjectsConfig, ProjectsState]):
         self._facts: dict[str, ProjectFacts] = {}
         self._settings: dict[str, ProjectSettings] = {}
         self._sync_lock = asyncio.Lock()
-        self._manifest_mtimes: dict[str, float | None] = {}
+        self._manifest_mtimes: dict[str, tuple[int, float] | None] = {}
         self._background = BackgroundTasks()
         self._requirements_slots = asyncio.Semaphore(4)
         self._requirements_running: dict[str, ProjectRecord] = {}
@@ -413,7 +421,7 @@ class ProjectsService(Service[ProjectsConfig, ProjectsState]):
         return raw_manifest_id(path) or slugify(path.name)
 
     def _make_record(self, project_id: str, path: Path, role: ProjectRole, load: ManifestLoad) -> ProjectRecord:
-        has_file = (path / MANIFEST_FILENAME).is_file()
+        has_file = os.path.lexists(path / MANIFEST_FILENAME)
         return ProjectRecord(
             id=project_id,
             path=path,

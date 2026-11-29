@@ -23,3 +23,17 @@ async def wait_for(condition: Callable[[], bool], timeout_s: float = 15.0, inter
         if time.monotonic() > deadline:
             raise AssertionError(f"condition not met within {timeout_s}s")
         await asyncio.sleep(interval_s)
+
+
+def open_files_under(root: Path) -> list[str]:
+    """Files under `root` this process holds open (Linux: read from /proc), to prove a call left none behind."""
+    fds = Path("/proc/self/fd")
+    held = []
+    for descriptor in fds.iterdir():
+        try:
+            target = str(descriptor.readlink())
+        except OSError:
+            continue  # the directory listing's own descriptor, or one closed meanwhile
+        if target.startswith(str(root)):
+            held.append(target)
+    return held

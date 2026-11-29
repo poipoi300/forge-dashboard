@@ -13,6 +13,7 @@ same commit, and their AGENTS.md links forge's working-rule sections.
 
 from __future__ import annotations
 
+import os
 import re
 import subprocess
 import tomllib
@@ -29,6 +30,7 @@ from forge_dashboard.core.ui import ui
 from forge_dashboard.domain.launch import readme_run_section
 from forge_dashboard.manifest import load_manifest
 from forge_dashboard.manifest.models import MANIFEST_FILENAME
+from forge_dashboard.safefs import SymlinkRefused, has_symlink_component, read_text
 
 CheckResult = Literal["pass", "fail", "n/a"]
 FixKind = Literal["deterministic", "agent"]
@@ -112,11 +114,28 @@ def sections(markdown: str) -> dict[str, str]:
     }
 
 
+# The repository files whose bytes the dashboard rewrites and trusts; a symlink in their place is a manual fix.
+PROTECTED_FILES = ("CLAUDE.md", ".gitignore", "AGENTS.md", MANIFEST_FILENAME)
+
+
 def _read(path: Path) -> str | None:
+    """A repository file's UTF-8 text, or None when it is absent, unreadable, not a regular file or a symlink."""
+    try:
+        return read_text(path)
+    except (SymlinkRefused, OSError, UnicodeDecodeError):
+        return None
+
+
+def _read_following(path: Path) -> str | None:
+    """Text of a file in a repo's `.git`, which a clone's contents cannot supply: shared hooks may be symlinks."""
     try:
         return path.read_text(encoding="utf-8")
     except (OSError, UnicodeDecodeError):
         return None
+
+
+def _symlink_detail(name: str) -> str:
+    return f"{name} is a symlink; replace it with a regular file by hand"
 
 
 def _yaml(path: Path) -> object:
@@ -225,11 +244,11 @@ def hooks_dir(repo: Path) -> Path:
     """The hooks directory git uses for this repo (`core.hooksPath` aside, `.git/hooks`; worktree-aware)."""
     git = repo / ".git"
     if git.is_file():
-        pointer = (_read(git) or "").strip().removeprefix("gitdir:").strip()
+        pointer = (_read_following(git) or "").strip().removeprefix("gitdir:").strip()
         common = Path(pointer)
         common_dir = common / "commondir"
         if common_dir.is_file():
-            return (common / (_read(common_dir) or "").strip()).resolve() / "hooks"
+            return (common / (_read_following(common_dir) or "").strip()).resolve() / "hooks"
         return common / "hooks"
     return git / "hooks"
 
@@ -327,10 +346,15 @@ def _effective_stages(
 
 
 def _workflow_pins(project: Path, slug: str) -> list[str]:
-    folder = project / ".github" / "workflows"
+    relative = Path(".github") / "workflows"
+    folder = project / relative
     paths = (
-        sorted(path for path in folder.iterdir() if path.suffix in {".yml", ".yaml"} and path.is_file())
-        if folder.is_dir()
+        sorted(
+            path
+            for path in folder.iterdir()
+            if path.suffix in {".yml", ".yaml"} and not path.is_symlink() and path.is_file()
+        )
+        if not has_symlink_component(project, relative) and folder.is_dir()
         else []
     )
     pins: list[str] = []
@@ -404,6 +428,7 @@ def evaluate(
     project: Path, forge: ForgeSource, *, travelling_sections: Sequence[str], forge_head: str | None
 ) -> ComplianceReport:
     """Run every compliance check on a project directory (a checkout or a worktree)."""
+    symlinked = {name for name in PROTECTED_FILES if (project / name).is_symlink()}
     load = load_manifest(project)
     manifest = load.manifest
     languages = list(manifest.project.languages) if manifest is not None else []
@@ -415,7 +440,9 @@ def evaluate(
         checks.append(ComplianceCheck(id=check_id, title=title, result=result, detail=detail, fix=fix, diff=diff))
 
     # 1. manifest
-    if not (project / MANIFEST_FILENAME).is_file():
+    if MANIFEST_FILENAME in symlinked:
+        add("manifest", "forge.project.toml present and valid", "fail", "agent", _symlink_detail(MANIFEST_FILENAME))
+    elif not (project / MANIFEST_FILENAME).is_file():
         add("manifest", "forge.project.toml present and valid", "fail", "agent", "no forge.project.toml")
     elif manifest is None:
         first = load.issues[0].render(MANIFEST_FILENAME) if load.issues else "invalid"
@@ -429,15 +456,18 @@ def evaluate(
     forge_agents = forge.text("AGENTS.md")
     theirs = sections(forge_agents or "")
     rule_names = [name for name in travelling_sections if name in theirs]
+    absent_agents = _symlink_detail("AGENTS.md") if "AGENTS.md" in symlinked else "no AGENTS.md"
     add(
         "agents-md",
         "AGENTS.md present",
         "pass" if agents is not None else "fail",
         "agent",
-        "" if agents is not None else "no AGENTS.md",
+        "" if agents is not None else absent_agents,
     )
     links_title = "AGENTS.md links forge's working rules"
-    if agents is None:
+    if "AGENTS.md" in symlinked:
+        add("agents-sections", links_title, "fail", "deterministic", _symlink_detail("AGENTS.md"))
+    elif agents is None:
         add("agents-sections", links_title, "fail", "deterministic", "no AGENTS.md")
     elif slug is None:
         add("agents-sections", links_title, "fail", "deterministic", "forge's checkout has no GitHub origin remote")
@@ -456,12 +486,16 @@ def evaluate(
     # 4. CLAUDE.md
     claude = _read(project / "CLAUDE.md")
     imports = claude is not None and any(line.strip() == "@AGENTS.md" for line in claude.splitlines())
+    if "CLAUDE.md" in symlinked:
+        claude_detail = _symlink_detail("CLAUDE.md")
+    else:
+        claude_detail = "no CLAUDE.md" if claude is None else "CLAUDE.md does not import @AGENTS.md"
     add(
         "claude-md",
         "CLAUDE.md imports AGENTS.md",
         "pass" if imports else "fail",
         "deterministic",
-        "" if imports else ("no CLAUDE.md" if claude is None else "CLAUDE.md does not import @AGENTS.md"),
+        "" if imports else claude_detail,
     )
 
     # 5. hooks reference forge at one pinned commit that publishes them
@@ -541,7 +575,7 @@ def evaluate(
 
     # 8. installed hooks
     hooks = hooks_dir(project)
-    installed = [kind for kind in ("pre-commit", "pre-push") if "pre-commit" in (_read(hooks / kind) or "")]
+    installed = [kind for kind in ("pre-commit", "pre-push") if "pre-commit" in (_read_following(hooks / kind) or "")]
     absent = [kind for kind in ("pre-commit", "pre-push") if kind not in installed]
     add(
         "hooks-installed",
@@ -594,10 +628,20 @@ def evaluate(
             "; ".join(issues),
         )
 
-    # 11. registry mirror test
-    test_files = [
-        p for folder in ("test", "tests") for p in (project / folder).rglob("*.py") if (project / folder).is_dir()
-    ]
+    # 11. registry mirror test (never traverse symlinked test directories)
+    test_files: list[Path] = []
+    for folder in ("test", "tests"):
+        root = project / folder
+        if root.is_symlink() or not root.is_dir():
+            continue
+        for dirpath, dirnames, filenames in os.walk(root, followlinks=False):
+            current = Path(dirpath)
+            dirnames[:] = [name for name in sorted(dirnames) if not (current / name).is_symlink()]
+            test_files.extend(
+                current / name
+                for name in sorted(filenames)
+                if name.endswith(".py") and not (current / name).is_symlink()
+            )
     mirrored = any(".pre-commit-config.yaml" in (_read(path) or "") for path in test_files)
     add(
         "registry-test",
@@ -620,13 +664,16 @@ def evaluate(
 
     # 13. .gitignore
     missing_ignores = missing_gitignore_lines(_read(project / ".gitignore") or "", forge.text(".gitignore") or "")
-    add(
-        "gitignore",
-        ".gitignore covers forge's entries",
-        "fail" if missing_ignores else "pass",
-        "deterministic",
-        f"missing: {', '.join(missing_ignores)}" if missing_ignores else "",
-    )
+    if ".gitignore" in symlinked:
+        add("gitignore", ".gitignore covers forge's entries", "fail", "deterministic", _symlink_detail(".gitignore"))
+    else:
+        add(
+            "gitignore",
+            ".gitignore covers forge's entries",
+            "fail" if missing_ignores else "pass",
+            "deterministic",
+            f"missing: {', '.join(missing_ignores)}" if missing_ignores else "",
+        )
 
     applicable = [check for check in checks if check.result != "n/a"]
     revision = manifest.forge.template_revision if manifest is not None and manifest.forge is not None else None

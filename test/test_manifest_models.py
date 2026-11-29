@@ -318,6 +318,48 @@ def test_missing_file_is_an_issue_not_an_exception(tmp_path: Path) -> None:
     assert result.issues[0].message == "file not found"
 
 
+@pytest.mark.parametrize(
+    ("kind", "message"),
+    [
+        ("file", "symlink refused"),
+        ("dangling", "symlink refused"),
+        ("directory", "symlink refused"),
+        ("loop", "symlink refused"),
+        ("real-directory", "not a regular file"),
+        ("binary", "not UTF-8"),
+    ],
+)
+def test_an_unreadable_manifest_is_an_issue_not_an_exception(tmp_path: Path, kind: str, message: str) -> None:
+    outside = tmp_path / "outside"
+    outside.mkdir()
+    (outside / "manifest.toml").write_text(MINIMAL, encoding="utf-8", newline="\n")
+    (outside / "forge.project.toml").write_text(MINIMAL, encoding="utf-8", newline="\n")
+    project = tmp_path / "project"
+    project.mkdir()
+    manifest = project / "forge.project.toml"
+    try:
+        match kind:
+            case "file":
+                manifest.symlink_to(outside / "manifest.toml")
+            case "dangling":
+                manifest.symlink_to(outside / "missing.toml")
+            case "directory":
+                manifest.symlink_to(outside, target_is_directory=True)
+            case "loop":
+                manifest.symlink_to(manifest)
+            case "real-directory":
+                manifest.mkdir()
+            case _:
+                manifest.write_bytes(b"\xff\xfe = 1")
+    except OSError:
+        pytest.skip("this platform cannot create symlinks")
+    for target in (project, manifest):
+        result = load_manifest(target)
+        assert not result.valid and result.path == str(manifest)
+        assert [issue.message.split(":")[0] for issue in result.issues] == [message]
+        assert result.issues[0].location == "" and result.issues[0].line is None
+
+
 def test_rendered_issue_uses_path_line_location() -> None:
     result = parse_manifest_text(MINIMAL.replace("schema = 1", "schema = 2"), "repo/forge.project.toml")
     assert result.issues[0].render(result.path).startswith("repo/forge.project.toml:1: schema: ")

@@ -239,14 +239,19 @@ class BranchWork:
         )
         return [BranchRun.model_validate_json(row["record"]) for row in rows]
 
-    async def finish(self, run: BranchRun, repo: Path, *, summary: str, error: str | None = None) -> BranchRun:
-        """Record the diff the run produced; a run with no changes or an error ends as failed."""
+    async def finish(
+        self, run: BranchRun, repo: Path, *, summary: str, error: str | None = None, empty_error: str | None = None
+    ) -> BranchRun:
+        """Record the diff the run produced; a run with no changes or an error ends as failed.
+
+        `empty_error` replaces the default message of a run that produced no changes.
+        """
         stat = await gitops.output(repo, "diff", "--stat", f"{run.base_sha}...{run.branch}")
         names = await gitops.output(repo, "diff", "--name-only", f"{run.base_sha}...{run.branch}")
         files = len([line for line in names.splitlines() if line])
         state = BranchRunState.FAILED if error is not None or files == 0 else BranchRunState.READY
         if files == 0 and error is None:
-            error = "the run produced no changes"
+            error = empty_error or "the run produced no changes"
         return await self.save(
             run.model_copy(
                 update={

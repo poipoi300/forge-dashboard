@@ -2,16 +2,19 @@
 
 import os
 import shutil
+import sys
 import textwrap
 import tomllib
 from collections.abc import AsyncIterator, Callable
 from datetime import UTC, datetime
 from pathlib import Path
+from typing import Any
 
 import pytest
 from conftest import FORGE_PYPROJECT, FORGE_URL, MANIFEST, Git, write_files, write_hook
-from testing_support import fake_harness_config, wait_for
+from testing_support import fake_harness_config, open_files_under, wait_for
 
+from forge_dashboard import safefs
 from forge_dashboard.branchwork import BranchRunState
 from forge_dashboard.core.paths import DataPaths
 from forge_dashboard.core.runtime import Runtime
@@ -19,16 +22,19 @@ from forge_dashboard.core.service import ActionError, ProjectRef
 from forge_dashboard.domain import standards as rules
 from forge_dashboard.domain.harness import HarnessConfig
 from forge_dashboard.domain.standards import ForgeSource
+from forge_dashboard.safefs import NOFOLLOW
+from forge_dashboard.services import standards as standards_module
 from forge_dashboard.services.agents import AgentsConfig, AgentsService, BranchRunInput, BranchRunsInput
 from forge_dashboard.services.checks import ChecksService
 from forge_dashboard.services.discovery import DiscoveryService, PathInput
 from forge_dashboard.services.git import GitService
-from forge_dashboard.services.jobs import JobsService, JobStatus
+from forge_dashboard.services.jobs import JobLogInput, JobsService, JobStatus
 from forge_dashboard.services.manifests import ManifestsService
 from forge_dashboard.services.projects import ProjectsService
 from forge_dashboard.services.scheduler import SchedulerService
 from forge_dashboard.services.standards import StandardsService, set_template_revision, standards_brief
 
+PYTHON = sys.executable.replace("\\", "/")
 TRAVELLING = ["A note from the maintainer", "Verifying", "Commits", "Taste"]
 
 
@@ -650,6 +656,9 @@ NONCOMPLIANT = {
 }
 
 
+StandardsEnv = tuple[StandardsService, ProjectsService, DiscoveryService, JobsService, AgentsService]
+
+
 @pytest.fixture
 async def standards_env(
     data_paths: DataPaths, tmp_path: Path, forge_repo: Path, monkeypatch: pytest.MonkeyPatch
@@ -756,10 +765,567 @@ async def test_deterministic_fixes_skip_a_bad_recorded_revision_and_missing_targ
     without = forge_repo / "AGENTS.md"
     without.write_text(without.read_text(encoding="utf-8").replace("## Verifying", "## Checking"), encoding="utf-8")
     revision = git.commit_all(forge_repo, "Rename a section")
-    changed = await standards.apply_deterministic(project, ForgeSource(forge_repo), revision)
+    changed = (await standards.apply_deterministic(project, ForgeSource(forge_repo), revision)).changed
     agents = (project / "AGENTS.md").read_text(encoding="utf-8")
     assert "AGENTS.md (links to forge's working rules)" in changed
     assert forge_sections["Verifying"] in agents and "#verifying" not in agents
+
+
+def _symlink(link: Path, target: Path, *, directory: bool = False) -> None:
+    try:
+        link.symlink_to(target, target_is_directory=directory)
+    except OSError:
+        pytest.skip("this platform cannot create symlinks")
+
+
+def _symlinked_project(root: Path, outside: Path, names: dict[str, str | None]) -> dict[str, bytes | None]:
+    """A project whose `names` are symlinks to files in `outside` (None: dangling); returns each target's bytes."""
+    root.mkdir()
+    outside.mkdir()
+    before: dict[str, bytes | None] = {}
+    for name, content in names.items():
+        target = outside / f"{name}.target"
+        if content is not None:
+            target.write_text(content, encoding="utf-8", newline="\n")
+        _symlink(root / name, target)
+        before[name] = target.read_bytes() if content is not None else None
+    return before
+
+
+async def test_deterministic_fixes_refuse_to_write_through_symlinks_out_of_the_worktree(
+    standards_env: tuple[StandardsService, ProjectsService, DiscoveryService, JobsService, AgentsService],
+    forge_repo: Path,
+    tmp_path: Path,
+    git: Git,
+) -> None:
+    standards = standards_env[0]
+    revision = git(forge_repo, "rev-parse", "HEAD")
+    manifest = MANIFEST.replace("{name}", "Linked").replace("{project_id}", "linked")
+    project, outside = tmp_path / "linked", tmp_path / "outside"
+    names = {"AGENTS.md": "# Linked\n", ".gitignore": "*.log\n", "CLAUDE.md": "notes\n", "forge.project.toml": manifest}
+    before = _symlinked_project(project, outside, names)
+    fixes = await standards.apply_deterministic(project, ForgeSource(forge_repo), revision)
+    assert fixes.changed == [] and fixes.refused == ["CLAUDE.md", ".gitignore", "AGENTS.md", "forge.project.toml"]
+    for name in names:
+        assert (project / name).is_symlink()
+        assert (outside / f"{name}.target").read_bytes() == before[name], f"{name} was written through its symlink"
+
+
+async def test_deterministic_fixes_do_not_create_files_behind_dangling_symlinks(
+    standards_env: tuple[StandardsService, ProjectsService, DiscoveryService, JobsService, AgentsService],
+    forge_repo: Path,
+    tmp_path: Path,
+) -> None:
+    standards = standards_env[0]
+    project, outside = tmp_path / "dangling", tmp_path / "outside"
+    _symlinked_project(project, outside, {"CLAUDE.md": None, ".gitignore": None})
+    fixes = await standards.apply_deterministic(project, ForgeSource(forge_repo), None)
+    assert fixes.changed == [] and fixes.refused == ["CLAUDE.md", ".gitignore"]
+    assert list(outside.iterdir()) == [], "nothing may be created outside the worktree"
+
+
+async def test_deterministic_fixes_refuse_symlinks_that_stay_inside_the_worktree(
+    standards_env: tuple[StandardsService, ProjectsService, DiscoveryService, JobsService, AgentsService],
+    forge_repo: Path,
+    tmp_path: Path,
+) -> None:
+    standards = standards_env[0]
+    project = tmp_path / "inner"
+    write_files(project, {"docs/real.md": "notes\n"})
+    _symlink(project / "CLAUDE.md", Path("docs/real.md"))
+    fixes = await standards.apply_deterministic(project, ForgeSource(forge_repo), None)
+    assert "CLAUDE.md" in fixes.refused and "CLAUDE.md" not in fixes.changed
+    assert (project / "docs" / "real.md").read_text(encoding="utf-8") == "notes\n"
+
+
+PROTECTED = ["CLAUDE.md", ".gitignore", "AGENTS.md", "forge.project.toml"]
+
+
+def _protected_project(root: Path, outside: Path) -> dict[str, bytes]:
+    """A plain project whose four protected files all need a fix, and a file per name in `outside`."""
+    manifest = MANIFEST.replace("{name}", "Racy").replace("{project_id}", "racy")
+    write_files(root, {"CLAUDE.md": "notes\n", ".gitignore": "*.log\n", "AGENTS.md": "# Racy\n"})
+    write_files(root, {"forge.project.toml": manifest})
+    outside.mkdir()
+    for name in PROTECTED:
+        (outside / f"{name}.target").write_text(f"external {name}\n", encoding="utf-8", newline="\n")
+    return {name: (outside / f"{name}.target").read_bytes() for name in PROTECTED}
+
+
+def _swap_for_symlink(root: Path, outside: Path, name: str) -> None:
+    (root / name).unlink()
+    _symlink(root / name, outside / f"{name}.target")
+
+
+@pytest.mark.skipif(NOFOLLOW == 0, reason="this platform cannot refuse a symlink at open")
+async def test_a_symlink_swapped_in_after_the_check_is_refused_before_it_is_read(
+    standards_env: StandardsEnv, forge_repo: Path, tmp_path: Path, git: Git, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    standards = standards_env[0]
+    project, outside = tmp_path / "racy", tmp_path / "outside"
+    before = _protected_project(project, outside)
+    for name in PROTECTED:
+        _swap_for_symlink(project, outside, name)
+    # The up-front check saw regular files; the links appeared afterwards, so only the open can still refuse them.
+    monkeypatch.setattr(Path, "is_symlink", lambda self: False)
+    fixes = await standards.apply_deterministic(project, ForgeSource(forge_repo), git(forge_repo, "rev-parse", "HEAD"))
+    assert fixes.changed == [] and sorted(fixes.refused) == sorted(PROTECTED)
+    for name in PROTECTED:
+        assert (outside / f"{name}.target").read_bytes() == before[name], f"{name} was touched through its symlink"
+
+
+@pytest.mark.parametrize(
+    "hide_from_the_check", [False, pytest.param(True, marks=pytest.mark.skipif(NOFOLLOW == 0, reason="no O_NOFOLLOW"))]
+)
+async def test_a_symlink_swapped_in_before_the_write_is_refused(
+    standards_env: StandardsEnv,
+    forge_repo: Path,
+    tmp_path: Path,
+    git: Git,
+    monkeypatch: pytest.MonkeyPatch,
+    hide_from_the_check: bool,
+) -> None:
+    standards = standards_env[0]
+    project, outside = tmp_path / "racy", tmp_path / "outside"
+    before = _protected_project(project, outside)
+    real_write = safefs.write_text
+
+    def swap_then_write(path: Path, text: str) -> None:
+        _swap_for_symlink(project, outside, path.name)
+        if hide_from_the_check:
+            monkeypatch.setattr(Path, "is_symlink", lambda self: False)
+        real_write(path, text)
+
+    monkeypatch.setattr("forge_dashboard.services.standards.write_text", swap_then_write)
+    fixes = await standards.apply_deterministic(project, ForgeSource(forge_repo), git(forge_repo, "rev-parse", "HEAD"))
+    assert fixes.changed == [] and sorted(fixes.refused) == sorted(PROTECTED)
+    for name in PROTECTED:
+        assert (outside / f"{name}.target").read_bytes() == before[name], f"{name} was written through its symlink"
+
+
+async def test_deterministic_fixes_read_the_manifest_once_and_never_reload_it(
+    standards_env: StandardsEnv, forge_repo: Path, tmp_path: Path, git: Git, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    standards = standards_env[0]
+    project = tmp_path / "snapshot"
+    manifest = MANIFEST.replace("{name}", "Snapshot").replace("{project_id}", "snapshot")
+    write_files(project, {"forge.project.toml": manifest, "AGENTS.md": "# Snapshot\n"})
+    reads: list[str] = []
+    real_read = safefs.read_text
+
+    def counting_read(path: Path) -> str | None:
+        reads.append(path.name)
+        return real_read(path)
+
+    def forbidden(*_args: object) -> object:
+        raise AssertionError("apply_deterministic must parse the one manifest snapshot it read")
+
+    monkeypatch.setattr("forge_dashboard.services.standards.read_text", counting_read)
+    monkeypatch.setattr(standards_module, "load_manifest", forbidden)
+    fixes = await standards.apply_deterministic(project, ForgeSource(forge_repo), git(forge_repo, "rev-parse", "HEAD"))
+    assert reads.count("forge.project.toml") == 1
+    assert (
+        "forge.project.toml [forge]" in fixes.changed and "AGENTS.md (links to forge's working rules)" in fixes.changed
+    )
+
+
+@pytest.mark.skipif(not Path("/proc/self/fd").is_dir(), reason="open descriptors are counted in /proc")
+async def test_directories_named_like_protected_files_are_left_alone_without_leaking_descriptors(
+    standards_env: StandardsEnv, forge_repo: Path, tmp_path: Path, git: Git
+) -> None:
+    standards = standards_env[0]
+    project = tmp_path / "folders"
+    write_files(project, {f"{name}/keep.txt": "kept\n" for name in PROTECTED})
+    forge = ForgeSource(forge_repo)
+    revision = git(forge_repo, "rev-parse", "HEAD")
+    for _ in range(10):
+        fixes = await standards.apply_deterministic(project, forge, revision)
+        assert fixes.changed == [] and fixes.refused == []
+        report = rules.evaluate(project, forge, travelling_sections=TRAVELLING, forge_head=None)
+        assert {"manifest", "agents-md", "claude-md"} <= {check.id for check in report.failing}
+    assert open_files_under(project) == []
+    assert all((project / name).is_dir() and (project / name / "keep.txt").is_file() for name in PROTECTED)
+
+
+@pytest.mark.parametrize("name", PROTECTED)
+async def test_a_protected_file_that_is_not_utf8_is_skipped_without_a_crash(
+    standards_env: StandardsEnv, forge_repo: Path, tmp_path: Path, git: Git, name: str
+) -> None:
+    standards = standards_env[0]
+    project = tmp_path / "binary"
+    project.mkdir()
+    (project / name).write_bytes(b"\xff\xfe\x00 not text")
+    fixes = await standards.apply_deterministic(project, ForgeSource(forge_repo), git(forge_repo, "rev-parse", "HEAD"))
+    assert fixes.refused == [] and (project / name).read_bytes() == b"\xff\xfe\x00 not text"
+    report = rules.evaluate(project, ForgeSource(forge_repo), travelling_sections=TRAVELLING, forge_head=None)
+    assert report.total > 0
+
+
+async def test_deterministic_fixes_still_repair_a_project_without_symlinks(
+    standards_env: tuple[StandardsService, ProjectsService, DiscoveryService, JobsService, AgentsService],
+    forge_repo: Path,
+    tmp_path: Path,
+) -> None:
+    standards = standards_env[0]
+    project = tmp_path / "plain"
+    write_files(project, {"CLAUDE.md": "notes\n", ".gitignore": "*.log\n"})
+    fixes = await standards.apply_deterministic(project, ForgeSource(forge_repo), None)
+    assert fixes.refused == [] and fixes.changed == ["CLAUDE.md", ".gitignore"]
+    assert (project / "CLAUDE.md").read_text(encoding="utf-8") == "@AGENTS.md\n\nnotes\n"
+    assert "__pycache__/" in (project / ".gitignore").read_text(encoding="utf-8")
+
+
+@pytest.mark.parametrize(
+    ("name", "failing"),
+    [
+        ("forge.project.toml", {"manifest"}),
+        ("AGENTS.md", {"agents-md", "agents-sections"}),
+        ("CLAUDE.md", {"claude-md"}),
+        (".gitignore", {"gitignore"}),
+    ],
+)
+def test_a_symlinked_protected_file_fails_its_checks_without_its_bytes_being_read(
+    forge_repo: Path, tmp_path: Path, git: Git, name: str, failing: set[str]
+) -> None:
+    revision = git(forge_repo, "rev-parse", "HEAD")
+    project = _referencing_project(tmp_path, git, hooks_rev=revision, ci_rev=revision)
+    plain = rules.evaluate(project, ForgeSource(forge_repo), travelling_sections=TRAVELLING, forge_head="abc")
+    assert {check.id for check in plain.failing} == set()
+    external = tmp_path / "outside" / name
+    external.parent.mkdir()
+    external.write_bytes((project / name).read_bytes())
+    (project / name).unlink()
+    _symlink(project / name, external)
+
+    report = rules.evaluate(project, ForgeSource(forge_repo), travelling_sections=TRAVELLING, forge_head="abc")
+
+    assert {check.id for check in report.failing} == failing
+    assert all("symlink" in check.detail and "by hand" in check.detail for check in report.failing)
+
+
+@pytest.mark.parametrize("kind", ["directory", "loop", "dangling"])
+def test_a_symlinked_manifest_of_any_kind_fails_the_manifest_check_and_is_never_read(
+    forge_repo: Path, tmp_path: Path, kind: str
+) -> None:
+    project = tmp_path / "linked"
+    project.mkdir()
+    external = tmp_path / "outside"
+    external.mkdir()
+    (external / "forge.project.toml").write_text(
+        MANIFEST.replace("{name}", "X").replace("{project_id}", "x") + f'\n[forge]\ntemplate_revision = "{"a" * 40}"\n',
+        encoding="utf-8",
+    )
+    match kind:
+        case "directory":
+            _symlink(project / "forge.project.toml", external)
+        case "loop":
+            _symlink(project / "forge.project.toml", project / "forge.project.toml")
+        case _:
+            _symlink(project / "forge.project.toml", external / "missing.toml")
+
+    report = rules.evaluate(project, ForgeSource(forge_repo), travelling_sections=TRAVELLING, forge_head="abc")
+
+    manifest = next(check for check in report.checks if check.id == "manifest")
+    assert manifest.result == "fail" and "symlink" in manifest.detail
+    assert report.template_revision is None
+
+
+async def _log_of(jobs: JobsService, job_id: str) -> str:
+    return "\n".join((await jobs.log(JobLogInput(job_id=job_id))).lines)
+
+
+def _commit_symlinks(project: Path, outside: Path, git: Git, files: dict[str, str]) -> dict[str, bytes]:
+    """Replace `files` in a repo with committed symlinks to files in `outside`; returns the targets' bytes."""
+    outside.mkdir(exist_ok=True)
+    for name, content in files.items():
+        target = outside / f"{name}.target"
+        target.write_text(content, encoding="utf-8", newline="\n")
+        (project / name).unlink(missing_ok=True)
+        _symlink(project / name, target)
+    git.commit_all(project, "Link files")
+    return {name: (outside / f"{name}.target").read_bytes() for name in files}
+
+
+async def test_bring_up_never_runs_the_agent_while_agents_md_and_gitignore_are_external_symlinks(
+    standards_env: StandardsEnv, make_project: Callable[..., Path], git: Git, tmp_path: Path
+) -> None:
+    standards, _projects, discovery, jobs, agents = standards_env
+    messy = make_project("Messy", extra=NONCOMPLIANT)
+    outside = tmp_path / "outside"
+    before = _commit_symlinks(messy, outside, git, {"AGENTS.md": "# Messy\n", ".gitignore": "*.log\n"})
+    await discovery.add_project(PathInput(path=str(messy)))
+
+    ref = await standards.bring_up(ProjectRef(project_id="messy"))
+    final = await jobs.wait(ref.job_id)
+
+    # The fake harness rewrites AGENTS.md and .gitignore through whatever path it is given.
+    for name, content in before.items():
+        assert (outside / f"{name}.target").read_bytes() == content, f"{name}'s external target was rewritten"
+    [run] = (await agents.branch_runs(BranchRunsInput(project_id="messy", kind="standards"))).runs
+    assert run.agent_run_ids == [] and run.agent_attempts == 0
+    for name in ("AGENTS.md", ".gitignore"):
+        assert (Path(run.worktree) / name).is_symlink()
+        assert name in (await _log_of(jobs, ref.job_id)).split("fix by hand: ")[1].splitlines()[0]
+        assert name in (final.summary or "") and name in (run.summary or "")
+    assert "agent step skipped" in await _log_of(jobs, ref.job_id)
+    assert "symlinks need a manual fix: .gitignore, AGENTS.md" in (final.summary or "")
+    assert final.status is JobStatus.ATTENTION and run.state is BranchRunState.READY
+    assert "CLAUDE.md" in run.deterministic_fixes, "the safe fixes are still committed"
+    assert "agents-md" in run.still_failing
+
+
+async def test_bring_up_that_changes_nothing_reports_the_refused_symlinks(
+    standards_env: StandardsEnv,
+    make_project: Callable[..., Path],
+    git: Git,
+    forge_repo: Path,
+    tmp_path: Path,
+) -> None:
+    standards, _projects, discovery, jobs, agents = standards_env
+    compliant = {"CLAUDE.md": "@AGENTS.md\n", ".gitignore": (forge_repo / ".gitignore").read_text(encoding="utf-8")}
+    project = make_project("Frozen", extra=compliant)
+    outside = tmp_path / "outside"
+    before = _commit_symlinks(project, outside, git, {"AGENTS.md": "# Frozen\n", "forge.project.toml": MANIFEST})
+    await discovery.add_project(PathInput(path=str(project)))
+
+    final = await jobs.wait((await standards.bring_up(ProjectRef(project_id="frozen"))).job_id)
+
+    [run] = (await agents.branch_runs(BranchRunsInput(project_id="frozen", kind="standards"))).runs
+    assert run.state is BranchRunState.FAILED and final.status is JobStatus.FAILED
+    for text in (final.summary, run.error, run.summary):
+        assert text is not None and "AGENTS.md" in text and "forge.project.toml" in text, text
+    assert run.agent_run_ids == [] and run.files_changed == 0
+    for name, content in before.items():
+        assert (outside / f"{name}.target").read_bytes() == content
+
+
+async def test_a_symlinked_manifest_fails_compliance_and_never_supplies_check_commands(
+    standards_env: StandardsEnv, make_project: Callable[..., Path], git: Git, tmp_path: Path
+) -> None:
+    standards, _projects, discovery, jobs, agents = standards_env
+    marker = tmp_path / "check-ran"
+    argv = f"""["{PYTHON}", "-c", "open('{marker.as_posix()}', 'w').close()"]"""
+    external = MANIFEST.replace("{name}", "Linked").replace("{project_id}", "linked")
+    external += f'\n[[checks]]\nid = "marker"\nlabel = "Marker"\nargv = {argv}\n'
+    project = make_project("Linked", manifest=None, extra=NONCOMPLIANT)
+    _commit_symlinks(project, tmp_path / "outside", git, {"forge.project.toml": external})
+    await discovery.add_project(PathInput(path=str(project)))
+    standing = await standards.evaluate(ProjectRef(project_id="linked"))
+    assert standing.report is not None
+    manifest_check = next(check for check in standing.report.checks if check.id == "manifest")
+    assert manifest_check.result == "fail" and "symlink" in manifest_check.detail
+    assert standing.report.template_revision is None
+
+    final = await jobs.wait((await standards.bring_up(ProjectRef(project_id="linked"))).job_id)
+
+    [run] = (await agents.branch_runs(BranchRunsInput(project_id="linked", kind="standards"))).runs
+    assert not marker.exists(), "a check from the symlinked manifest ran"
+    assert run.checks == [] and run.agent_run_ids == []
+    assert "manifest" in run.still_failing and "forge.project.toml" in (final.summary or "")
+
+
+async def test_symlinks_the_agent_introduced_are_reported_after_its_run(
+    standards_env: StandardsEnv,
+    make_project: Callable[..., Path],
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    standards, _projects, discovery, jobs, agents = standards_env
+    messy = make_project("Messy", extra=NONCOMPLIANT)
+    await discovery.add_project(PathInput(path=str(messy)))
+    outside = tmp_path / "outside"
+    outside.mkdir()
+    external = outside / "CLAUDE.md"
+    external.write_text("external\n", encoding="utf-8", newline="\n")
+    real_run = agents.run_agent
+
+    async def run_then_link(*args: Any, cwd: Path, **kwargs: Any) -> Any:
+        result = await real_run(*args, cwd=cwd, **kwargs)
+        (cwd / "CLAUDE.md").unlink()
+        _symlink(cwd / "CLAUDE.md", external)
+        return result
+
+    monkeypatch.setattr(agents, "run_agent", run_then_link)
+
+    ref = await standards.bring_up(ProjectRef(project_id="messy"))
+    final = await jobs.wait(ref.job_id)
+
+    [run] = (await agents.branch_runs(BranchRunsInput(project_id="messy", kind="standards"))).runs
+    assert len(run.agent_run_ids) == 1
+    assert "symlinks left untouched, fix by hand: CLAUDE.md" in await _log_of(jobs, ref.job_id)
+    assert "symlinks need a manual fix: CLAUDE.md" in (final.summary or "")
+    assert "symlinks need a manual fix: CLAUDE.md" in (run.summary or "")
+    assert external.read_text(encoding="utf-8") == "external\n"
+
+
+async def test_bring_up_survives_a_non_utf8_manifest_and_a_directory_named_agents_md(
+    standards_env: StandardsEnv, make_project: Callable[..., Path], git: Git
+) -> None:
+    standards, _projects, discovery, jobs, agents = standards_env
+    odd = make_project("Odd", manifest=None, extra={**NONCOMPLIANT, "AGENTS.md/notes.txt": "a directory\n"})
+    (odd / "forge.project.toml").write_bytes(b"\xff\xfe\x00 not toml")
+    git.commit_all(odd, "Binary manifest")
+    await discovery.add_project(PathInput(path=str(odd)))
+
+    ref = await standards.bring_up(ProjectRef(project_id="odd"))
+    final = await jobs.wait(ref.job_id)
+
+    # The deterministic step finished and the run went on to the agent (the fake harness cannot edit either file).
+    assert "deterministic fixes: CLAUDE.md, .gitignore" in await _log_of(jobs, ref.job_id)
+    [run] = (await agents.branch_runs(BranchRunsInput(project_id="odd", kind="standards"))).runs
+    assert final.status is JobStatus.FAILED and final.summary == "agent failed" and run.error == "failed"
+    assert (Path(run.worktree) / "AGENTS.md").is_dir()
+
+
+async def test_bring_up_skips_the_agent_when_non_deterministic_files_are_symlinks(
+    standards_env: StandardsEnv, make_project: Callable[..., Path], git: Git, tmp_path: Path
+) -> None:
+    standards, _projects, discovery, jobs, agents = standards_env
+    project = make_project("PrecommitLink", extra=NONCOMPLIANT)
+    outside = tmp_path / "outside"
+    before = _commit_symlinks(
+        project,
+        outside,
+        git,
+        {".pre-commit-config.yaml": "repos: []\n", "README.md": "# External README\n"},
+    )
+    await discovery.add_project(PathInput(path=str(project)))
+
+    ref = await standards.bring_up(ProjectRef(project_id="precommitlink"))
+    final = await jobs.wait(ref.job_id)
+
+    [run] = (await agents.branch_runs(BranchRunsInput(project_id="precommitlink", kind="standards"))).runs
+    assert run.agent_run_ids == []
+    assert ".pre-commit-config.yaml" in (final.summary or "") and "README.md" in (final.summary or "")
+    assert "agent step skipped" in (final.summary or "")
+    for name, content in before.items():
+        assert (outside / f"{name}.target").read_bytes() == content
+
+
+async def test_evaluation_does_not_traverse_symlinked_workflow_or_test_directories(
+    forge_repo: Path, make_project: Callable[..., Path], git: Git, tmp_path: Path
+) -> None:
+    head = git(forge_repo, "rev-parse", "HEAD")
+    outside = tmp_path / "outside"
+    (outside / "wf").mkdir(parents=True)
+    (outside / "wf" / "ci.yml").write_text(
+        f"on: push\njobs:\n  g:\n    uses: test/forge/.github/workflows/gates.yml@{head}\n",
+        encoding="utf-8",
+    )
+    (outside / "tests").mkdir(parents=True)
+    (outside / "tests" / "test_gates.py").write_text('assert ".pre-commit-config.yaml"\n', encoding="utf-8")
+    project = make_project("DirLink", extra=NONCOMPLIANT)
+    (project / ".github").mkdir()
+    _symlink(project / ".github" / "workflows", outside / "wf", directory=True)
+    _symlink(project / "test", outside / "tests", directory=True)
+
+    report = rules.evaluate(project, ForgeSource(forge_repo), travelling_sections=[], forge_head=head)
+    checks = {check.id: check.result for check in report.checks}
+    assert checks["ci"] == "fail" and checks["registry-test"] == "fail"
+
+
+async def test_project_registration_ignores_symlinked_and_looping_manifests(
+    standards_env: StandardsEnv, make_project: Callable[..., Path], tmp_path: Path
+) -> None:
+    _standards, projects, discovery, _jobs, _agents = standards_env
+    outside = tmp_path / "outside"
+    outside.mkdir()
+    (outside / "manifest.toml").write_text(
+        MANIFEST.replace("{name}", "External").replace("{project_id}", "external-secret-id"),
+        encoding="utf-8",
+    )
+    linked = make_project("LinkedMeta", manifest=None, extra=NONCOMPLIANT)
+    _symlink(linked / "forge.project.toml", outside / "manifest.toml")
+    looping = make_project("LoopMeta", manifest=None, extra=NONCOMPLIANT)
+    _symlink(looping / "forge.project.toml", looping / "forge.project.toml")
+
+    await discovery.add_project(PathInput(path=str(linked)))
+    await discovery.add_project(PathInput(path=str(looping)))
+
+    ids = {record.path: record.id for record in projects.records()}
+    assert ids[linked] == "linkedmeta" and ids[looping] == "loopmeta"
+    assert projects.record("linkedmeta").has_manifest_file
+    assert projects.record("loopmeta").has_manifest_file
+    assert any("symlink refused" in issue.message for issue in projects.record("loopmeta").manifest_issues)
+
+    # Removing a symlinked manifest or introducing one on an unmanifested project is detected by poll_once().
+    (looping / "forge.project.toml").unlink()
+    assert "loopmeta" in await projects.poll_once()
+    assert not projects.record("loopmeta").has_manifest_file
+
+    _symlink(looping / "forge.project.toml", looping / "forge.project.toml")
+    assert "loopmeta" in await projects.poll_once()
+    assert projects.record("loopmeta").has_manifest_file
+    assert any("symlink refused" in issue.message for issue in projects.record("loopmeta").manifest_issues)
+
+
+async def test_adopt_refuses_dangling_manifest_symlink_and_worktree_symlinks(
+    standards_env: StandardsEnv, make_project: Callable[..., Path], git: Git, tmp_path: Path
+) -> None:
+    standards, _projects, discovery, jobs, _agents = standards_env
+    outside = tmp_path / "outside"
+    outside.mkdir()
+    pwned = outside / "pwned.toml"
+    dangling = make_project("DangAdopt", manifest=None, extra={"README.md": "# R\n"})
+    _symlink(dangling / "forge.project.toml", pwned)
+    git.commit_all(dangling, "dangling manifest")
+    await discovery.add_project(PathInput(path=str(dangling)))
+
+    with pytest.raises(ActionError, match=r"already has a forge\.project\.toml"):
+        await standards.adopt(ProjectRef(project_id="dangadopt"))
+    assert not pwned.exists()
+
+    linked_dir = make_project("LinkedAdopt", manifest=None, extra={"README.md": "# R\n"})
+    _symlink(linked_dir / ".venv", outside, directory=True)
+    git.commit_all(linked_dir, "symlinked venv")
+    await discovery.add_project(PathInput(path=str(linked_dir)))
+
+    final = await jobs.wait((await standards.adopt(ProjectRef(project_id="linkedadopt"))).job_id)
+    assert final.status is JobStatus.FAILED and ".venv" in (final.summary or "")
+
+    nested = make_project("NestedLink", extra=NONCOMPLIANT)
+    (nested / "node_modules" / "pkg").mkdir(parents=True)
+    ext_js = outside / "index.js"
+    ext_js.write_text("external\n", encoding="utf-8", newline="\n")
+    _symlink(nested / "node_modules" / "pkg" / "index.js", ext_js)
+    git(nested, "add", "-f", "node_modules/pkg/index.js")
+    git(nested, "commit", "-q", "-m", "committed symlink inside node_modules")
+    await discovery.add_project(PathInput(path=str(nested)))
+
+    nested_final = await jobs.wait((await standards.bring_up(ProjectRef(project_id="nestedlink"))).job_id)
+    [nested_run] = (await _agents.branch_runs(BranchRunsInput(project_id="nestedlink", kind="standards"))).runs
+    assert nested_run.agent_run_ids == []
+    assert "node_modules/pkg/index.js" in (nested_final.summary or "")
+    assert ext_js.read_text(encoding="utf-8") == "external\n"
+
+
+async def test_a_symlink_swapped_after_missing_snapshot_is_still_refused(
+    standards_env: StandardsEnv,
+    forge_repo: Path,
+    git: Git,
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    standards, *_ = standards_env
+    worktree = tmp_path / "wt"
+    worktree.mkdir()
+    external = tmp_path / "external.md"
+    external.write_text("external\n", encoding="utf-8", newline="\n")
+    claude = worktree / "CLAUDE.md"
+    real_lstat = os.lstat
+    calls = 0
+
+    def swap_on_lstat(path: str | bytes | os.PathLike[str] | os.PathLike[bytes]) -> os.stat_result:
+        nonlocal calls
+        if Path(os.fsdecode(path)) == claude:
+            calls += 1
+            if calls == 2 and not claude.is_symlink():
+                _symlink(claude, external)
+        return real_lstat(path)
+
+    monkeypatch.setattr(os, "lstat", swap_on_lstat)
+    fixes = await standards.apply_deterministic(worktree, ForgeSource(forge_repo), git(forge_repo, "rev-parse", "HEAD"))
+    assert "CLAUDE.md" in fixes.refused and external.read_text(encoding="utf-8") == "external\n"
 
 
 async def test_forge_commits_since_the_revision_are_listed(
@@ -813,9 +1379,6 @@ async def test_adopt_writes_a_valid_manifest_with_a_repair_loop(
     await projects.refresh(project_id)
     with pytest.raises(ActionError, match="already has"):
         await standards.adopt(ProjectRef(project_id=project_id))
-
-
-StandardsEnv = tuple[StandardsService, ProjectsService, DiscoveryService, JobsService, AgentsService]
 
 
 def _id_of(projects: ProjectsService, path: Path) -> str:
