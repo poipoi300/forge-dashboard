@@ -21525,6 +21525,34 @@
             "group": "Harness"
           }
         },
+        "harness_route": {
+          "anyOf": [
+            {
+              "enum": [
+                "claude",
+                "codex",
+                "grok"
+              ],
+              "type": "string"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "title": "Harness Route",
+          "x-ui": {
+            "advanced": true,
+            "enum_labels": {
+              "claude": "Claude",
+              "codex": "Codex",
+              "grok": "Grok"
+            },
+            "group": "Harness",
+            "help": "Explicit automation provider route served by this harness; defaults to the harness executable name.",
+            "widget": "select"
+          }
+        },
         "kinds": {
           "$ref": "#/$defs/RunKinds",
           "x-ui": {
@@ -33613,6 +33641,43 @@
               "minimum": 0,
               "title": "Quota Weight",
               "type": "integer"
+            },
+            "vouched_label": {
+              "default": "vouched",
+              "description": "GitHub label marking an issue or PR as approved for automated pickup.",
+              "maxLength": 64,
+              "minLength": 1,
+              "title": "Vouched label",
+              "type": "string",
+              "x-ui": {
+                "placeholder": "vouched"
+              }
+            },
+            "trusted_vouchers": {
+              "default": [],
+              "description": "Additional GitHub logins (including app bots like name[bot]) allowed to apply the vouched label alongside the maintainer.",
+              "items": {
+                "pattern": "^[A-Za-z0-9](?:[A-Za-z0-9-]{0,37}[A-Za-z0-9])?(?:\\[bot\\])?$",
+                "type": "string"
+              },
+              "title": "Trusted vouchers",
+              "type": "array",
+              "x-ui": {
+                "widget": "tags"
+              }
+            },
+            "trusted_voucher_ids": {
+              "default": [],
+              "description": "Optional immutable GitHub user/bot database IDs. When set, vouch checks require an ID match instead of relying on mutable logins.",
+              "items": {
+                "minimum": 1,
+                "type": "integer"
+              },
+              "title": "Trusted voucher IDs",
+              "type": "array",
+              "x-ui": {
+                "advanced": true
+              }
             }
           },
           "required": [
@@ -33664,6 +33729,1279 @@
     },
     "actions": [],
     "events": []
+  },
+  {
+    "id": "vouched",
+    "title": "Vouched pickup",
+    "description": "Verifies vouched GitHub issues against maintainer policy and queues local branch runs.",
+    "config_schema": {
+      "description": "Input of an action that takes no parameters.",
+      "properties": {},
+      "title": "NoInput",
+      "type": "object"
+    },
+    "state_schema": {
+      "$defs": {
+        "VouchedPickupRecord": {
+          "description": "Persisted UI history outcome for one vouched issue candidate.",
+          "properties": {
+            "repo": {
+              "title": "Repo",
+              "type": "string",
+              "x-ui": {
+                "format": "code"
+              }
+            },
+            "project_id": {
+              "title": "Project Id",
+              "type": "string",
+              "x-ui": {
+                "short_label": "project"
+              }
+            },
+            "issue_number": {
+              "title": "Issue Number",
+              "type": "integer",
+              "x-ui": {
+                "short_label": "#"
+              }
+            },
+            "issue_title": {
+              "title": "Issue Title",
+              "type": "string"
+            },
+            "status": {
+              "enum": [
+                "dispatched",
+                "skipped"
+              ],
+              "title": "Status",
+              "type": "string",
+              "x-ui": {
+                "format": "badge",
+                "tones": {
+                  "dispatched": "info",
+                  "skipped": "warn"
+                }
+              }
+            },
+            "reason": {
+              "enum": [
+                "vouched",
+                "not-open",
+                "missing-label",
+                "labels-incomplete",
+                "timeline-incomplete",
+                "comments-incomplete",
+                "untrusted-voucher",
+                "untrusted-title-rename",
+                "untrusted-edit-after-vouch",
+                "unverified-edit-history",
+                "missing-pr-sha",
+                "pr-head-changed-after-vouch",
+                "unattested-pr-sha",
+                "provider-route-mismatch"
+              ],
+              "title": "Reason",
+              "type": "string",
+              "x-ui": {
+                "format": "badge"
+              }
+            },
+            "vouched_by": {
+              "anyOf": [
+                {
+                  "type": "string"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "default": null,
+              "title": "Vouched By"
+            },
+            "vouch_key": {
+              "anyOf": [
+                {
+                  "type": "string"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "default": null,
+              "title": "Vouch Key",
+              "x-ui": {
+                "hidden": true
+              }
+            },
+            "job_id": {
+              "anyOf": [
+                {
+                  "type": "string"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "default": null,
+              "title": "Job Id",
+              "x-ui": {
+                "format": "code"
+              }
+            },
+            "detail": {
+              "default": "",
+              "title": "Detail",
+              "type": "string"
+            },
+            "updated_at": {
+              "title": "Updated At",
+              "type": "number",
+              "x-ui": {
+                "format": "relative-time",
+                "short_label": "updated"
+              }
+            }
+          },
+          "required": [
+            "repo",
+            "project_id",
+            "issue_number",
+            "issue_title",
+            "status",
+            "reason",
+            "updated_at"
+          ],
+          "title": "VouchedPickupRecord",
+          "type": "object"
+        }
+      },
+      "properties": {
+        "records": {
+          "items": {
+            "$ref": "#/$defs/VouchedPickupRecord"
+          },
+          "title": "Records",
+          "type": "array",
+          "x-ui": {
+            "columns": [
+              "project_id",
+              "issue_number",
+              "status",
+              "reason",
+              "vouched_by",
+              "updated_at"
+            ]
+          }
+        }
+      },
+      "title": "VouchedState",
+      "type": "object"
+    },
+    "actions": [
+      {
+        "id": "check-issue",
+        "title": "Check issue vouch",
+        "description": "Evaluate whether one GitHub issue passes the repository's vouch policy.",
+        "input_schema": {
+          "properties": {
+            "project_id": {
+              "title": "Project Id",
+              "type": "string",
+              "x-ui": {
+                "bind": "project",
+                "hidden": true
+              }
+            },
+            "number": {
+              "minimum": 1,
+              "title": "Number",
+              "type": "integer",
+              "x-ui": {
+                "placeholder": "#"
+              }
+            }
+          },
+          "required": [
+            "project_id",
+            "number"
+          ],
+          "title": "IssueRef",
+          "type": "object"
+        },
+        "output_schema": {
+          "$defs": {
+            "ContentEdit": {
+              "description": "One recorded edit from GitHub GraphQL `userContentEdits`.",
+              "properties": {
+                "editor": {
+                  "anyOf": [
+                    {
+                      "type": "string"
+                    },
+                    {
+                      "type": "null"
+                    }
+                  ],
+                  "default": null,
+                  "title": "Editor"
+                },
+                "editor_id": {
+                  "anyOf": [
+                    {
+                      "type": "integer"
+                    },
+                    {
+                      "type": "null"
+                    }
+                  ],
+                  "default": null,
+                  "title": "Editor Id"
+                },
+                "edited_at": {
+                  "format": "date-time",
+                  "title": "Edited At",
+                  "type": "string"
+                }
+              },
+              "required": [
+                "edited_at"
+              ],
+              "title": "ContentEdit",
+              "type": "object"
+            },
+            "VouchComment": {
+              "description": "One comment on the issue or pull request, together with its edit audit trail.",
+              "properties": {
+                "id": {
+                  "anyOf": [
+                    {
+                      "type": "string"
+                    },
+                    {
+                      "type": "integer"
+                    }
+                  ],
+                  "title": "Id"
+                },
+                "author": {
+                  "anyOf": [
+                    {
+                      "type": "string"
+                    },
+                    {
+                      "type": "null"
+                    }
+                  ],
+                  "default": null,
+                  "title": "Author"
+                },
+                "author_id": {
+                  "anyOf": [
+                    {
+                      "type": "integer"
+                    },
+                    {
+                      "type": "null"
+                    }
+                  ],
+                  "default": null,
+                  "title": "Author Id"
+                },
+                "body": {
+                  "title": "Body",
+                  "type": "string"
+                },
+                "created_at": {
+                  "format": "date-time",
+                  "title": "Created At",
+                  "type": "string"
+                },
+                "last_edited_at": {
+                  "anyOf": [
+                    {
+                      "format": "date-time",
+                      "type": "string"
+                    },
+                    {
+                      "type": "null"
+                    }
+                  ],
+                  "default": null,
+                  "title": "Last Edited At"
+                },
+                "edits": {
+                  "anyOf": [
+                    {
+                      "items": {
+                        "$ref": "#/$defs/ContentEdit"
+                      },
+                      "type": "array"
+                    },
+                    {
+                      "type": "null"
+                    }
+                  ],
+                  "default": null,
+                  "title": "Edits"
+                },
+                "edits_complete": {
+                  "default": true,
+                  "title": "Edits Complete",
+                  "type": "boolean"
+                }
+              },
+              "required": [
+                "id",
+                "body",
+                "created_at"
+              ],
+              "title": "VouchComment",
+              "type": "object"
+            },
+            "VouchVerdict": {
+              "description": "Outcome of verifying one issue or pull request against a repository policy.",
+              "properties": {
+                "approved": {
+                  "title": "Approved",
+                  "type": "boolean"
+                },
+                "reason": {
+                  "enum": [
+                    "vouched",
+                    "not-open",
+                    "missing-label",
+                    "labels-incomplete",
+                    "timeline-incomplete",
+                    "comments-incomplete",
+                    "untrusted-voucher",
+                    "untrusted-title-rename",
+                    "untrusted-edit-after-vouch",
+                    "unverified-edit-history",
+                    "missing-pr-sha",
+                    "pr-head-changed-after-vouch",
+                    "unattested-pr-sha",
+                    "provider-route-mismatch"
+                  ],
+                  "title": "Reason",
+                  "type": "string"
+                },
+                "vouched_by": {
+                  "anyOf": [
+                    {
+                      "type": "string"
+                    },
+                    {
+                      "type": "null"
+                    }
+                  ],
+                  "default": null,
+                  "title": "Vouched By"
+                },
+                "vouched_at": {
+                  "anyOf": [
+                    {
+                      "format": "date-time",
+                      "type": "string"
+                    },
+                    {
+                      "type": "null"
+                    }
+                  ],
+                  "default": null,
+                  "title": "Vouched At"
+                },
+                "vouch_key": {
+                  "anyOf": [
+                    {
+                      "type": "string"
+                    },
+                    {
+                      "type": "null"
+                    }
+                  ],
+                  "default": null,
+                  "title": "Vouch Key"
+                },
+                "trusted_comments": {
+                  "default": [],
+                  "items": {
+                    "$ref": "#/$defs/VouchComment"
+                  },
+                  "title": "Trusted Comments",
+                  "type": "array"
+                },
+                "detail": {
+                  "default": "",
+                  "title": "Detail",
+                  "type": "string"
+                }
+              },
+              "required": [
+                "approved",
+                "reason"
+              ],
+              "title": "VouchVerdict",
+              "type": "object"
+            }
+          },
+          "description": "Inspection result for one issue or PR against the repository's vouch policy.",
+          "properties": {
+            "repo": {
+              "title": "Repo",
+              "type": "string",
+              "x-ui": {
+                "format": "code"
+              }
+            },
+            "number": {
+              "title": "Number",
+              "type": "integer"
+            },
+            "is_pull_request": {
+              "title": "Is Pull Request",
+              "type": "boolean"
+            },
+            "policy_enabled": {
+              "title": "Policy Enabled",
+              "type": "boolean"
+            },
+            "auto_pickup_allowed": {
+              "title": "Auto Pickup Allowed",
+              "type": "boolean"
+            },
+            "verdict": {
+              "$ref": "#/$defs/VouchVerdict"
+            }
+          },
+          "required": [
+            "repo",
+            "number",
+            "is_pull_request",
+            "policy_enabled",
+            "auto_pickup_allowed",
+            "verdict"
+          ],
+          "title": "VouchCheckResult",
+          "type": "object"
+        },
+        "long_running": false,
+        "danger": false,
+        "confirm": false,
+        "query": true
+      },
+      {
+        "id": "check-pull",
+        "title": "Check pull request vouch",
+        "description": "Evaluate whether one GitHub pull request passes the repository's vouch and head-SHA guards.",
+        "input_schema": {
+          "properties": {
+            "project_id": {
+              "title": "Project Id",
+              "type": "string",
+              "x-ui": {
+                "bind": "project",
+                "hidden": true
+              }
+            },
+            "number": {
+              "minimum": 1,
+              "title": "Number",
+              "type": "integer",
+              "x-ui": {
+                "placeholder": "#"
+              }
+            }
+          },
+          "required": [
+            "project_id",
+            "number"
+          ],
+          "title": "IssueRef",
+          "type": "object"
+        },
+        "output_schema": {
+          "$defs": {
+            "ContentEdit": {
+              "description": "One recorded edit from GitHub GraphQL `userContentEdits`.",
+              "properties": {
+                "editor": {
+                  "anyOf": [
+                    {
+                      "type": "string"
+                    },
+                    {
+                      "type": "null"
+                    }
+                  ],
+                  "default": null,
+                  "title": "Editor"
+                },
+                "editor_id": {
+                  "anyOf": [
+                    {
+                      "type": "integer"
+                    },
+                    {
+                      "type": "null"
+                    }
+                  ],
+                  "default": null,
+                  "title": "Editor Id"
+                },
+                "edited_at": {
+                  "format": "date-time",
+                  "title": "Edited At",
+                  "type": "string"
+                }
+              },
+              "required": [
+                "edited_at"
+              ],
+              "title": "ContentEdit",
+              "type": "object"
+            },
+            "VouchComment": {
+              "description": "One comment on the issue or pull request, together with its edit audit trail.",
+              "properties": {
+                "id": {
+                  "anyOf": [
+                    {
+                      "type": "string"
+                    },
+                    {
+                      "type": "integer"
+                    }
+                  ],
+                  "title": "Id"
+                },
+                "author": {
+                  "anyOf": [
+                    {
+                      "type": "string"
+                    },
+                    {
+                      "type": "null"
+                    }
+                  ],
+                  "default": null,
+                  "title": "Author"
+                },
+                "author_id": {
+                  "anyOf": [
+                    {
+                      "type": "integer"
+                    },
+                    {
+                      "type": "null"
+                    }
+                  ],
+                  "default": null,
+                  "title": "Author Id"
+                },
+                "body": {
+                  "title": "Body",
+                  "type": "string"
+                },
+                "created_at": {
+                  "format": "date-time",
+                  "title": "Created At",
+                  "type": "string"
+                },
+                "last_edited_at": {
+                  "anyOf": [
+                    {
+                      "format": "date-time",
+                      "type": "string"
+                    },
+                    {
+                      "type": "null"
+                    }
+                  ],
+                  "default": null,
+                  "title": "Last Edited At"
+                },
+                "edits": {
+                  "anyOf": [
+                    {
+                      "items": {
+                        "$ref": "#/$defs/ContentEdit"
+                      },
+                      "type": "array"
+                    },
+                    {
+                      "type": "null"
+                    }
+                  ],
+                  "default": null,
+                  "title": "Edits"
+                },
+                "edits_complete": {
+                  "default": true,
+                  "title": "Edits Complete",
+                  "type": "boolean"
+                }
+              },
+              "required": [
+                "id",
+                "body",
+                "created_at"
+              ],
+              "title": "VouchComment",
+              "type": "object"
+            },
+            "VouchVerdict": {
+              "description": "Outcome of verifying one issue or pull request against a repository policy.",
+              "properties": {
+                "approved": {
+                  "title": "Approved",
+                  "type": "boolean"
+                },
+                "reason": {
+                  "enum": [
+                    "vouched",
+                    "not-open",
+                    "missing-label",
+                    "labels-incomplete",
+                    "timeline-incomplete",
+                    "comments-incomplete",
+                    "untrusted-voucher",
+                    "untrusted-title-rename",
+                    "untrusted-edit-after-vouch",
+                    "unverified-edit-history",
+                    "missing-pr-sha",
+                    "pr-head-changed-after-vouch",
+                    "unattested-pr-sha",
+                    "provider-route-mismatch"
+                  ],
+                  "title": "Reason",
+                  "type": "string"
+                },
+                "vouched_by": {
+                  "anyOf": [
+                    {
+                      "type": "string"
+                    },
+                    {
+                      "type": "null"
+                    }
+                  ],
+                  "default": null,
+                  "title": "Vouched By"
+                },
+                "vouched_at": {
+                  "anyOf": [
+                    {
+                      "format": "date-time",
+                      "type": "string"
+                    },
+                    {
+                      "type": "null"
+                    }
+                  ],
+                  "default": null,
+                  "title": "Vouched At"
+                },
+                "vouch_key": {
+                  "anyOf": [
+                    {
+                      "type": "string"
+                    },
+                    {
+                      "type": "null"
+                    }
+                  ],
+                  "default": null,
+                  "title": "Vouch Key"
+                },
+                "trusted_comments": {
+                  "default": [],
+                  "items": {
+                    "$ref": "#/$defs/VouchComment"
+                  },
+                  "title": "Trusted Comments",
+                  "type": "array"
+                },
+                "detail": {
+                  "default": "",
+                  "title": "Detail",
+                  "type": "string"
+                }
+              },
+              "required": [
+                "approved",
+                "reason"
+              ],
+              "title": "VouchVerdict",
+              "type": "object"
+            }
+          },
+          "description": "Inspection result for one issue or PR against the repository's vouch policy.",
+          "properties": {
+            "repo": {
+              "title": "Repo",
+              "type": "string",
+              "x-ui": {
+                "format": "code"
+              }
+            },
+            "number": {
+              "title": "Number",
+              "type": "integer"
+            },
+            "is_pull_request": {
+              "title": "Is Pull Request",
+              "type": "boolean"
+            },
+            "policy_enabled": {
+              "title": "Policy Enabled",
+              "type": "boolean"
+            },
+            "auto_pickup_allowed": {
+              "title": "Auto Pickup Allowed",
+              "type": "boolean"
+            },
+            "verdict": {
+              "$ref": "#/$defs/VouchVerdict"
+            }
+          },
+          "required": [
+            "repo",
+            "number",
+            "is_pull_request",
+            "policy_enabled",
+            "auto_pickup_allowed",
+            "verdict"
+          ],
+          "title": "VouchCheckResult",
+          "type": "object"
+        },
+        "long_running": false,
+        "danger": false,
+        "confirm": false,
+        "query": true
+      },
+      {
+        "id": "pickups",
+        "title": "Vouched pickup history",
+        "description": "Recent vouched pickup and skip decisions, newest first.",
+        "input_schema": {
+          "properties": {
+            "project_id": {
+              "anyOf": [
+                {
+                  "type": "string"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "default": null,
+              "title": "Project Id",
+              "x-ui": {
+                "bind": "project"
+              }
+            },
+            "limit": {
+              "default": 50,
+              "maximum": 200,
+              "minimum": 1,
+              "title": "Limit",
+              "type": "integer"
+            }
+          },
+          "title": "PickupsInput",
+          "type": "object"
+        },
+        "output_schema": {
+          "$defs": {
+            "VouchedPickupRecord": {
+              "description": "Persisted UI history outcome for one vouched issue candidate.",
+              "properties": {
+                "repo": {
+                  "title": "Repo",
+                  "type": "string",
+                  "x-ui": {
+                    "format": "code"
+                  }
+                },
+                "project_id": {
+                  "title": "Project Id",
+                  "type": "string",
+                  "x-ui": {
+                    "short_label": "project"
+                  }
+                },
+                "issue_number": {
+                  "title": "Issue Number",
+                  "type": "integer",
+                  "x-ui": {
+                    "short_label": "#"
+                  }
+                },
+                "issue_title": {
+                  "title": "Issue Title",
+                  "type": "string"
+                },
+                "status": {
+                  "enum": [
+                    "dispatched",
+                    "skipped"
+                  ],
+                  "title": "Status",
+                  "type": "string",
+                  "x-ui": {
+                    "format": "badge",
+                    "tones": {
+                      "dispatched": "info",
+                      "skipped": "warn"
+                    }
+                  }
+                },
+                "reason": {
+                  "enum": [
+                    "vouched",
+                    "not-open",
+                    "missing-label",
+                    "labels-incomplete",
+                    "timeline-incomplete",
+                    "comments-incomplete",
+                    "untrusted-voucher",
+                    "untrusted-title-rename",
+                    "untrusted-edit-after-vouch",
+                    "unverified-edit-history",
+                    "missing-pr-sha",
+                    "pr-head-changed-after-vouch",
+                    "unattested-pr-sha",
+                    "provider-route-mismatch"
+                  ],
+                  "title": "Reason",
+                  "type": "string",
+                  "x-ui": {
+                    "format": "badge"
+                  }
+                },
+                "vouched_by": {
+                  "anyOf": [
+                    {
+                      "type": "string"
+                    },
+                    {
+                      "type": "null"
+                    }
+                  ],
+                  "default": null,
+                  "title": "Vouched By"
+                },
+                "vouch_key": {
+                  "anyOf": [
+                    {
+                      "type": "string"
+                    },
+                    {
+                      "type": "null"
+                    }
+                  ],
+                  "default": null,
+                  "title": "Vouch Key",
+                  "x-ui": {
+                    "hidden": true
+                  }
+                },
+                "job_id": {
+                  "anyOf": [
+                    {
+                      "type": "string"
+                    },
+                    {
+                      "type": "null"
+                    }
+                  ],
+                  "default": null,
+                  "title": "Job Id",
+                  "x-ui": {
+                    "format": "code"
+                  }
+                },
+                "detail": {
+                  "default": "",
+                  "title": "Detail",
+                  "type": "string"
+                },
+                "updated_at": {
+                  "title": "Updated At",
+                  "type": "number",
+                  "x-ui": {
+                    "format": "relative-time",
+                    "short_label": "updated"
+                  }
+                }
+              },
+              "required": [
+                "repo",
+                "project_id",
+                "issue_number",
+                "issue_title",
+                "status",
+                "reason",
+                "updated_at"
+              ],
+              "title": "VouchedPickupRecord",
+              "type": "object"
+            }
+          },
+          "properties": {
+            "records": {
+              "items": {
+                "$ref": "#/$defs/VouchedPickupRecord"
+              },
+              "title": "Records",
+              "type": "array",
+              "x-ui": {
+                "columns": [
+                  "project_id",
+                  "issue_number",
+                  "status",
+                  "reason",
+                  "vouched_by",
+                  "updated_at"
+                ]
+              }
+            }
+          },
+          "required": [
+            "records"
+          ],
+          "title": "Pickups",
+          "type": "object"
+        },
+        "long_running": false,
+        "danger": false,
+        "confirm": false,
+        "query": true
+      },
+      {
+        "id": "scan",
+        "title": "Scan vouched issues",
+        "description": "Scan open issues carrying the repo's vouched label and queue verified ones on local branches.",
+        "input_schema": {
+          "description": "Input naming one project; the UI fills it from the page it is on.",
+          "properties": {
+            "project_id": {
+              "title": "Project Id",
+              "type": "string",
+              "x-ui": {
+                "bind": "project",
+                "hidden": true
+              }
+            }
+          },
+          "required": [
+            "project_id"
+          ],
+          "title": "ProjectRef",
+          "type": "object"
+        },
+        "output_schema": {
+          "$defs": {
+            "VouchedPickupRecord": {
+              "description": "Persisted UI history outcome for one vouched issue candidate.",
+              "properties": {
+                "repo": {
+                  "title": "Repo",
+                  "type": "string",
+                  "x-ui": {
+                    "format": "code"
+                  }
+                },
+                "project_id": {
+                  "title": "Project Id",
+                  "type": "string",
+                  "x-ui": {
+                    "short_label": "project"
+                  }
+                },
+                "issue_number": {
+                  "title": "Issue Number",
+                  "type": "integer",
+                  "x-ui": {
+                    "short_label": "#"
+                  }
+                },
+                "issue_title": {
+                  "title": "Issue Title",
+                  "type": "string"
+                },
+                "status": {
+                  "enum": [
+                    "dispatched",
+                    "skipped"
+                  ],
+                  "title": "Status",
+                  "type": "string",
+                  "x-ui": {
+                    "format": "badge",
+                    "tones": {
+                      "dispatched": "info",
+                      "skipped": "warn"
+                    }
+                  }
+                },
+                "reason": {
+                  "enum": [
+                    "vouched",
+                    "not-open",
+                    "missing-label",
+                    "labels-incomplete",
+                    "timeline-incomplete",
+                    "comments-incomplete",
+                    "untrusted-voucher",
+                    "untrusted-title-rename",
+                    "untrusted-edit-after-vouch",
+                    "unverified-edit-history",
+                    "missing-pr-sha",
+                    "pr-head-changed-after-vouch",
+                    "unattested-pr-sha",
+                    "provider-route-mismatch"
+                  ],
+                  "title": "Reason",
+                  "type": "string",
+                  "x-ui": {
+                    "format": "badge"
+                  }
+                },
+                "vouched_by": {
+                  "anyOf": [
+                    {
+                      "type": "string"
+                    },
+                    {
+                      "type": "null"
+                    }
+                  ],
+                  "default": null,
+                  "title": "Vouched By"
+                },
+                "vouch_key": {
+                  "anyOf": [
+                    {
+                      "type": "string"
+                    },
+                    {
+                      "type": "null"
+                    }
+                  ],
+                  "default": null,
+                  "title": "Vouch Key",
+                  "x-ui": {
+                    "hidden": true
+                  }
+                },
+                "job_id": {
+                  "anyOf": [
+                    {
+                      "type": "string"
+                    },
+                    {
+                      "type": "null"
+                    }
+                  ],
+                  "default": null,
+                  "title": "Job Id",
+                  "x-ui": {
+                    "format": "code"
+                  }
+                },
+                "detail": {
+                  "default": "",
+                  "title": "Detail",
+                  "type": "string"
+                },
+                "updated_at": {
+                  "title": "Updated At",
+                  "type": "number",
+                  "x-ui": {
+                    "format": "relative-time",
+                    "short_label": "updated"
+                  }
+                }
+              },
+              "required": [
+                "repo",
+                "project_id",
+                "issue_number",
+                "issue_title",
+                "status",
+                "reason",
+                "updated_at"
+              ],
+              "title": "VouchedPickupRecord",
+              "type": "object"
+            }
+          },
+          "description": "Summary of scanning one project's open vouched issues.",
+          "properties": {
+            "project_id": {
+              "title": "Project Id",
+              "type": "string"
+            },
+            "repo": {
+              "anyOf": [
+                {
+                  "type": "string"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "default": null,
+              "title": "Repo"
+            },
+            "dispatched": {
+              "default": 0,
+              "title": "Dispatched",
+              "type": "integer"
+            },
+            "skipped": {
+              "default": 0,
+              "title": "Skipped",
+              "type": "integer"
+            },
+            "already_dispatched": {
+              "default": 0,
+              "title": "Already Dispatched",
+              "type": "integer"
+            },
+            "records": {
+              "items": {
+                "$ref": "#/$defs/VouchedPickupRecord"
+              },
+              "title": "Records",
+              "type": "array"
+            }
+          },
+          "required": [
+            "project_id"
+          ],
+          "title": "VouchScanResult",
+          "type": "object"
+        },
+        "long_running": false,
+        "danger": false,
+        "confirm": false,
+        "query": false
+      }
+    ],
+    "events": [
+      {
+        "type": "vouched.dispatched",
+        "schema": {
+          "properties": {
+            "project_id": {
+              "anyOf": [
+                {
+                  "type": "string"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "default": null,
+              "title": "Project Id"
+            },
+            "repo": {
+              "title": "Repo",
+              "type": "string"
+            },
+            "number": {
+              "title": "Number",
+              "type": "integer"
+            },
+            "vouched_by": {
+              "title": "Vouched By",
+              "type": "string"
+            },
+            "vouch_key": {
+              "title": "Vouch Key",
+              "type": "string"
+            },
+            "job_id": {
+              "title": "Job Id",
+              "type": "string"
+            }
+          },
+          "required": [
+            "repo",
+            "number",
+            "vouched_by",
+            "vouch_key",
+            "job_id"
+          ],
+          "title": "VouchedIssueDispatched",
+          "type": "object"
+        }
+      },
+      {
+        "type": "vouched.skipped",
+        "schema": {
+          "properties": {
+            "project_id": {
+              "anyOf": [
+                {
+                  "type": "string"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "default": null,
+              "title": "Project Id"
+            },
+            "repo": {
+              "title": "Repo",
+              "type": "string"
+            },
+            "number": {
+              "title": "Number",
+              "type": "integer"
+            },
+            "reason": {
+              "enum": [
+                "vouched",
+                "not-open",
+                "missing-label",
+                "labels-incomplete",
+                "timeline-incomplete",
+                "comments-incomplete",
+                "untrusted-voucher",
+                "untrusted-title-rename",
+                "untrusted-edit-after-vouch",
+                "unverified-edit-history",
+                "missing-pr-sha",
+                "pr-head-changed-after-vouch",
+                "unattested-pr-sha",
+                "provider-route-mismatch"
+              ],
+              "title": "Reason",
+              "type": "string"
+            },
+            "detail": {
+              "title": "Detail",
+              "type": "string"
+            }
+          },
+          "required": [
+            "repo",
+            "number",
+            "reason",
+            "detail"
+          ],
+          "title": "VouchedIssueSkipped",
+          "type": "object"
+        }
+      }
+    ]
   },
   {
     "id": "settings",
