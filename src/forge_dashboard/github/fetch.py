@@ -13,7 +13,8 @@ from typing import Literal
 
 from pydantic import JsonValue
 
-from forge_dashboard.github.client import GitHubClient
+from forge_dashboard.domain.vouch import ContentEdit, PullReview, TimelineEvent, VouchComment, VouchSubject
+from forge_dashboard.github.client import GitHubClient, NotFoundError
 from forge_dashboard.github.facts import (
     ChecksState,
     checks_from_check_runs,
@@ -33,6 +34,8 @@ from forge_dashboard.github.payloads import (
     RepoPayload,
     RunPayload,
     RunsPayload,
+    VouchSubjectQueryPayload,
+    VouchTimelineNodePayload,
     WorkflowPayload,
     WorkflowsPayload,
 )
@@ -239,3 +242,295 @@ async def find_milestone(
         f"/repos/{slug}/milestones", MilestonePayload, {"state": "all"}, max_pages=2, essential=essential
     )
     return next((milestone for milestone in page.items if milestone.title == title), None)
+
+
+_ACTOR_FIELDS = """
+  __typename
+  login
+  ... on User { databaseId }
+  ... on Bot { databaseId }
+"""
+
+_COMMON_TIMELINE_FRAGMENTS = f"""
+      __typename
+      ... on LabeledEvent {{ id createdAt actor {{ {_ACTOR_FIELDS} }} label {{ name }} }}
+      ... on UnlabeledEvent {{ id createdAt actor {{ {_ACTOR_FIELDS} }} label {{ name }} }}
+      ... on RenamedTitleEvent {{ id createdAt actor {{ {_ACTOR_FIELDS} }} }}
+"""
+
+_COMMON_VOUCH_FIELDS = f"""
+  number
+  state
+  title
+  body
+  url
+  createdAt
+  updatedAt
+  author {{ {_ACTOR_FIELDS} }}
+  labels(first: 100) {{
+    pageInfo {{ hasNextPage }}
+    nodes {{ name }}
+  }}
+  userContentEdits(first: 50) {{
+    pageInfo {{ hasNextPage }}
+    nodes {{
+      editedAt
+      editor {{ {_ACTOR_FIELDS} }}
+    }}
+  }}
+  comments(last: 100) {{
+    pageInfo {{ hasPreviousPage }}
+    nodes {{
+      id
+      databaseId
+      body
+      createdAt
+      lastEditedAt
+      author {{ {_ACTOR_FIELDS} }}
+      userContentEdits(first: 20) {{
+        pageInfo {{ hasNextPage }}
+        nodes {{
+          editedAt
+          editor {{ {_ACTOR_FIELDS} }}
+        }}
+      }}
+    }}
+  }}
+"""
+
+ISSUE_VOUCH_QUERY = f"""
+query($owner: String!, $name: String!, $number: Int!) {{
+  repository(owner: $owner, name: $name, followRenames: false) {{
+    nameWithOwner
+    subject: issue(number: $number) {{
+      {_COMMON_VOUCH_FIELDS}
+      timelineItems(last: 100, itemTypes: [LABELED_EVENT, UNLABELED_EVENT, RENAMED_TITLE_EVENT]) {{
+        pageInfo {{ hasPreviousPage }}
+        nodes {{ {_COMMON_TIMELINE_FRAGMENTS} }}
+      }}
+    }}
+  }}
+}}
+"""
+
+PULL_VOUCH_QUERY = f"""
+query($owner: String!, $name: String!, $number: Int!) {{
+  repository(owner: $owner, name: $name, followRenames: false) {{
+    nameWithOwner
+    subject: pullRequest(number: $number) {{
+      {_COMMON_VOUCH_FIELDS}
+      timelineItems(
+        last: 100,
+        itemTypes: [
+          LABELED_EVENT,
+          UNLABELED_EVENT,
+          RENAMED_TITLE_EVENT,
+          PULL_REQUEST_COMMIT,
+          HEAD_REF_FORCE_PUSHED_EVENT,
+          HEAD_REF_RESTORED_EVENT,
+          BASE_REF_CHANGED_EVENT,
+          BASE_REF_FORCE_PUSHED_EVENT
+        ]
+      ) {{
+        pageInfo {{ hasPreviousPage }}
+        nodes {{
+          {_COMMON_TIMELINE_FRAGMENTS}
+          ... on PullRequestCommit {{ id commit {{ oid committedDate pushedDate }} }}
+          ... on HeadRefForcePushedEvent {{ id createdAt actor {{ {_ACTOR_FIELDS} }} afterCommit {{ oid }} }}
+          ... on HeadRefRestoredEvent {{ id createdAt actor {{ {_ACTOR_FIELDS} }} }}
+          ... on BaseRefChangedEvent {{ id createdAt actor {{ {_ACTOR_FIELDS} }} }}
+          ... on BaseRefForcePushedEvent {{ id createdAt actor {{ {_ACTOR_FIELDS} }} }}
+        }}
+      }}
+      headRefOid
+      reviews(last: 100) {{
+        pageInfo {{ hasPreviousPage }}
+        nodes {{
+          databaseId
+          state
+          submittedAt
+          author {{ {_ACTOR_FIELDS} }}
+          commit {{ oid }}
+        }}
+      }}
+    }}
+  }}
+}}
+"""
+
+_TIMELINE_KIND_MAP = {
+    "LabeledEvent": "labeled",
+    "UnlabeledEvent": "unlabeled",
+    "RenamedTitleEvent": "renamed",
+    "PullRequestCommit": "committed",
+    "HeadRefForcePushedEvent": "head_ref_force_pushed",
+    "HeadRefRestoredEvent": "head_ref_restored",
+    "BaseRefChangedEvent": "base_ref_changed",
+    "BaseRefForcePushedEvent": "base_ref_force_pushed",
+}
+
+
+def _graphql_timeline_event(node: VouchTimelineNodePayload) -> TimelineEvent:
+    kind = _TIMELINE_KIND_MAP.get(node.typename or "", (node.typename or "unknown").lower())
+    created_at = node.created_at
+    commit_oid: str | None = None
+    if node.commit is not None:
+        commit_oid = node.commit.oid
+        if created_at is None:
+            created_at = node.commit.pushed_date
+    elif node.after_commit is not None:
+        commit_oid = node.after_commit.oid
+    return TimelineEvent(
+        id=node.id,
+        event=kind,
+        actor=node.actor.normalized_login if node.actor is not None else None,
+        actor_id=node.actor.database_id if node.actor is not None else None,
+        label=node.label.name if node.label is not None else None,
+        created_at=created_at,
+        commit_oid=commit_oid,
+    )
+
+
+async def fetch_vouch_subject(
+    client: GitHubClient,
+    slug: str,
+    number: int,
+    *,
+    is_pull_request: bool = False,
+    essential: bool = False,
+) -> VouchSubject:
+    """Fetch an atomic GraphQL snapshot of an issue or PR for vouch verification.
+
+    When unauthenticated, GraphQL is unavailable so a minimal REST snapshot is
+    returned with `edits=None`; `evaluate_vouch` fails closed on missing edit
+    history rather than trusting unverified content.
+    """
+    if not client.auth.authenticated:
+        issue = await client.get_model(f"/repos/{slug}/issues/{number}", IssuePayload, essential=essential)
+        is_pr = is_pull_request or issue.is_pull_request
+        head_sha: str | None = None
+        if is_pr:
+            pull = await client.get_model(f"/repos/{slug}/pulls/{number}", PullPayload, essential=essential)
+            head_sha = pull.head.sha
+        return VouchSubject(
+            number=issue.number,
+            state=issue.state,
+            is_pull_request=is_pr,
+            title=issue.title,
+            body=issue.body or "",
+            author=issue.user.login if issue.user is not None else None,
+            labels=tuple(issue.label_names),
+            created_at=issue.created_at,
+            updated_at=issue.updated_at,
+            html_url=issue.html_url,
+            head_sha=head_sha,
+            timeline=(),
+            timeline_complete=True,
+            edits=None,
+        )
+
+    owner, name = slug.split("/", 1)
+    query = PULL_VOUCH_QUERY if is_pull_request else ISSUE_VOUCH_QUERY
+    data = await client.graphql(
+        query,
+        {"owner": owner, "name": name, "number": number},
+        VouchSubjectQueryPayload,
+        essential=essential,
+    )
+    repo = data.repository
+    if repo is None:
+        raise NotFoundError(f"GitHub repository {slug!r} not found", 404, resource="repository")
+    if repo.name_with_owner.lower() != slug.lower():
+        raise NotFoundError(
+            f"GitHub repository {slug!r} resolved to {repo.name_with_owner!r}", 404, resource="repository"
+        )
+    node = repo.subject
+    if node is None:
+        kind = "pull request" if is_pull_request else "issue"
+        raise NotFoundError(f"{slug} has no {kind} #{number}", 404, resource="subject")
+
+    edits: tuple[ContentEdit, ...] | None = None
+    edits_has_more = False
+    if node.user_content_edits is not None:
+        edits = tuple(
+            ContentEdit(
+                editor=edit.editor.normalized_login if edit.editor is not None else None,
+                editor_id=edit.editor.database_id if edit.editor is not None else None,
+                edited_at=edit.edited_at,
+            )
+            for edit in node.user_content_edits.nodes
+        )
+        # GitHub GraphQL returns `userContentEdits` newest-first; `hasNextPage` indicates older unreturned edits.
+        edits_has_more = node.user_content_edits.page_info.has_next_page
+
+    comments = tuple(
+        VouchComment(
+            id=comment.id,
+            author=comment.author.normalized_login if comment.author is not None else None,
+            author_id=comment.author.database_id if comment.author is not None else None,
+            body=comment.body,
+            created_at=comment.created_at,
+            last_edited_at=comment.last_edited_at,
+            edits=(
+                tuple(
+                    ContentEdit(
+                        editor=edit.editor.normalized_login if edit.editor is not None else None,
+                        editor_id=edit.editor.database_id if edit.editor is not None else None,
+                        edited_at=edit.edited_at,
+                    )
+                    for edit in comment.user_content_edits.nodes
+                )
+                if comment.user_content_edits is not None
+                else None
+            ),
+            edits_complete=(
+                not comment.user_content_edits.page_info.has_next_page
+                if comment.user_content_edits is not None
+                else False
+            ),
+        )
+        for comment in node.comments.nodes
+    )
+
+    reviews = (
+        tuple(
+            PullReview(
+                id=review.database_id,
+                author=review.author.normalized_login if review.author is not None else None,
+                author_id=review.author.database_id if review.author is not None else None,
+                state=review.state,
+                submitted_at=review.submitted_at,
+                commit_oid=review.commit.oid if review.commit is not None else None,
+            )
+            for review in node.reviews.nodes
+        )
+        if node.reviews is not None
+        else ()
+    )
+    reviews_complete = (
+        (not node.reviews.page_info.has_previous_page) if node.reviews is not None else (not is_pull_request)
+    )
+
+    return VouchSubject(
+        number=node.number,
+        state=node.state.lower(),
+        is_pull_request=is_pull_request,
+        title=node.title,
+        body=node.body,
+        author=node.author.normalized_login if node.author is not None else None,
+        author_id=node.author.database_id if node.author is not None else None,
+        labels=tuple(label.name for label in node.labels.nodes),
+        labels_complete=not node.labels.page_info.has_next_page,
+        created_at=node.created_at,
+        updated_at=node.updated_at,
+        html_url=node.url,
+        head_sha=node.head_ref_oid,
+        timeline=tuple(_graphql_timeline_event(item) for item in node.timeline_items.nodes),
+        timeline_complete=not node.timeline_items.page_info.has_previous_page,
+        edits=edits,
+        edits_has_more=edits_has_more,
+        comments=comments,
+        comments_complete=not node.comments.page_info.has_previous_page,
+        reviews=reviews,
+        reviews_complete=reviews_complete,
+    )

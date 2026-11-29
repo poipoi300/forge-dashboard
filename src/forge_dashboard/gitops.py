@@ -72,8 +72,8 @@ def failure_reason(result: tree.CompletedRun) -> str:
     return "timed out" if result.timed_out else (result.stderr.strip() or result.stdout.strip())
 
 
-async def output(repo: Path, *args: str, timeout_s: float = 60) -> str:
-    return (await run(repo, *args, timeout_s=timeout_s)).stdout
+async def output(repo: Path, *args: str, timeout_s: float = 60, env: Mapping[str, str] | None = None) -> str:
+    return (await run(repo, *args, timeout_s=timeout_s, env=env)).stdout
 
 
 async def without_project_code(repo: Path, *, transport: bool = False) -> dict[str, str]:
@@ -103,6 +103,8 @@ async def without_project_code(repo: Path, *, transport: bool = False) -> dict[s
             "maintenance.auto": "false",
         }
     )
+    if not transport:
+        config["credential.helper"] = ""
     for index, (key, value) in enumerate(config.items()):
         env[f"GIT_CONFIG_KEY_{index}"] = key
         env[f"GIT_CONFIG_VALUE_{index}"] = value
@@ -174,8 +176,8 @@ async def count(repo: Path, revision_range: str) -> int:
     return int((await output(repo, "rev-list", "--count", "--end-of-options", revision_range)).strip() or 0)
 
 
-async def ref_exists(repo: Path, ref: str) -> bool:
-    return (await run(repo, "rev-parse", "--verify", "-q", "--end-of-options", ref, check=False)).ok
+async def ref_exists(repo: Path, ref: str, *, env: Mapping[str, str] | None = None) -> bool:
+    return (await run(repo, "rev-parse", "--verify", "-q", "--end-of-options", ref, env=env, check=False)).ok
 
 
 async def verified_commit(repo: Path, revision: str) -> str:
@@ -190,7 +192,7 @@ async def verified_commit(repo: Path, revision: str) -> str:
     return result.stdout.strip()
 
 
-async def default_branch(repo: Path, *, declared: str | None) -> str:
+async def default_branch(repo: Path, *, declared: str | None, env: Mapping[str, str] | None = None) -> str:
     """The branch that syncs and bring-ups start from.
 
     The manifest's own `declared` name wins. Without one: the branch origin's
@@ -202,15 +204,17 @@ async def default_branch(repo: Path, *, declared: str | None) -> str:
     """
     if declared is not None:
         return declared
-    origin_head = await run(repo, "symbolic-ref", "--quiet", "--short", "refs/remotes/origin/HEAD", check=False)
-    checked_out = await run(repo, "symbolic-ref", "--quiet", "--short", "HEAD", check=False)
+    origin_head = await run(
+        repo, "symbolic-ref", "--quiet", "--short", "refs/remotes/origin/HEAD", env=env, check=False
+    )
+    checked_out = await run(repo, "symbolic-ref", "--quiet", "--short", "HEAD", env=env, check=False)
     candidates = [
         origin_head.stdout.strip().removeprefix("origin/") if origin_head.ok else "",
         checked_out.stdout.strip() if checked_out.ok else "",
         "main",
     ]
     for candidate in candidates:
-        if candidate and await ref_exists(repo, f"refs/heads/{candidate}"):
+        if candidate and await ref_exists(repo, f"refs/heads/{candidate}", env=env):
             return candidate
     raise GitError(f"cannot tell which branch of {repo} is the default; set default_branch in forge.project.toml")
 

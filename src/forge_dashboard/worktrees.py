@@ -48,23 +48,32 @@ async def create(
 ) -> Worktree:
     """Add a worktree at `path` checked out at `base`, on a new `branch` or detached when None.
 
+    Any failure or cancellation during checkout cleans up the newly created worktree directory
+    and branch ref before re-raising, without touching a pre-existing path or branch.
+
     Raises:
         gitops.GitError: when git refuses (branch exists, base unknown, path taken).
     """
     path.parent.mkdir(parents=True, exist_ok=True)
+    path_existed = path.exists()
+    branch_existed = branch is not None and await gitops.ref_exists(repo, f"refs/heads/{branch}", env=env)
     # A linked checkout can select different filters through includeIf.gitdir or config.worktree.
     checkout = ["--no-checkout"] if env is not None else []
-    if branch is None:
-        await gitops.run(repo, "worktree", "add", *checkout, "--detach", str(path), base, env=env)
-    else:
-        await gitops.run(repo, "worktree", "add", *checkout, "-b", branch, str(path), base, env=env)
     worktree = Worktree(repo=repo, path=path, branch=branch)
-    if env is not None:
-        try:
+    try:
+        if branch is None:
+            await gitops.run(repo, "worktree", "add", *checkout, "--detach", str(path), base, env=env)
+        else:
+            await gitops.run(repo, "worktree", "add", *checkout, "-b", branch, str(path), base, env=env)
+        if env is not None:
             await gitops.run(path, "reset", "--hard", base, env=await gitops.without_project_code(path))
-        except BaseException:
-            await remove(worktree, delete_branch=True, env=env)
-            raise
+    except BaseException:
+        delete_branch = branch is not None and not branch_existed
+        if not path_existed:
+            await remove(worktree, delete_branch=delete_branch, env=env)
+        elif delete_branch and branch is not None:
+            await gitops.run(repo, "branch", "-D", branch, env=env, check=False)
+        raise
     return worktree
 
 

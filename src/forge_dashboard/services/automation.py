@@ -52,6 +52,12 @@ AutomationAction = Annotated[
 ]
 GitHubSlug = Annotated[str, StringConstraints(strip_whitespace=True, to_lower=True, pattern=GITHUB_SLUG_PATTERN)]
 GitHubLogin = Annotated[str, StringConstraints(strip_whitespace=True, to_lower=True, pattern=GITHUB_OWNER_PATTERN)]
+GITHUB_VOUCHER_PATTERN = r"^[A-Za-z0-9](?:[A-Za-z0-9-]{0,37}[A-Za-z0-9])?(?:\[bot\])?$"
+GitHubVoucherLogin = Annotated[
+    str, StringConstraints(strip_whitespace=True, to_lower=True, pattern=GITHUB_VOUCHER_PATTERN)
+]
+GitHubActorId = Annotated[int, Field(ge=1)]
+GitHubLabel = Annotated[str, StringConstraints(strip_whitespace=True, min_length=1, max_length=64)]
 
 
 class RepoAutomationPolicy(BaseModel):
@@ -77,10 +83,48 @@ class RepoAutomationPolicy(BaseModel):
     quota_weight: int = Field(
         1, ge=0, strict=True, description="Share of this provider's automation budget relative to other enabled repos."
     )
+    vouched_label: GitHubLabel = Field(
+        "vouched",
+        title="Vouched label",
+        description="GitHub label marking an issue or PR as approved for automated pickup.",
+        json_schema_extra=ui(placeholder="vouched"),
+    )
+    trusted_vouchers: tuple[GitHubVoucherLogin, ...] = Field(
+        (),
+        title="Trusted vouchers",
+        description=(
+            "Additional GitHub logins (including app bots like name[bot]) allowed to apply the vouched label "
+            "alongside the maintainer."
+        ),
+        json_schema_extra=ui(widget="tags"),
+    )
+    trusted_voucher_ids: tuple[GitHubActorId, ...] = Field(
+        (),
+        title="Trusted voucher IDs",
+        description=(
+            "Optional immutable GitHub user/bot database IDs. When set, vouch checks require an ID match "
+            "instead of relying on mutable logins."
+        ),
+        json_schema_extra=ui(advanced=True),
+    )
 
     def allows_automatic(self, action: AutomationAction) -> bool:
         """Whether the repo policy permits this action to proceed without approval."""
         return self.enabled and action in self.automatic_actions
+
+    def effective_vouchers(self) -> frozenset[str]:
+        """Logins permitted to vouch issues or PRs for this repository (always includes the maintainer)."""
+        return frozenset({self.owner, *self.trusted_vouchers})
+
+    def is_trusted_voucher(self, login: str | None, actor_id: int | None = None) -> bool:
+        """Whether `(login, actor_id)` matches this repository's trusted voucher policy."""
+        if self.trusted_voucher_ids:
+            return actor_id is not None and actor_id in self.trusted_voucher_ids
+        return login is not None and login.strip().lower() in self.effective_vouchers()
+
+    def allows_vouched_pickup(self) -> bool:
+        """Whether verified vouched issues may be picked up automatically into a local review branch."""
+        return self.allows_automatic("queue-issue")
 
 
 class AutomationConfig(BaseModel):
