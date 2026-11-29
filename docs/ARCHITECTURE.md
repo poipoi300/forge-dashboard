@@ -203,6 +203,39 @@ to their section.
   at least the reserve when a feed rounds or delays usage. Limits govern
   dashboard dispatch using these estimates, and provider usage is shared
   with interactive sessions.
+- **Harness adapters normalize to one transcript shape and fail closed on
+  tool restrictions.** `domain/harness.py` supports built-in execution adapters
+  (`claude`, `codex`, `grok`, `opencode`) plus `custom` static-executable argv
+  templates (prompt delivered via stdin or `{prompt_path}`, never `{prompt}` in
+  argv; incompatible legacy `{prompt}` configs disable only the harness with a
+  migration error while preserving surrounding settings). Each adapter runs
+  under `tree.minimal_env()` plus non-secret provider config paths/URLs only
+  (raw API keys and credential-bearing base URLs stay out of tool subprocess
+  environments; CLIs authenticate via their own credential stores), enforces
+  strict tool isolation or refuses unenforceable `allowed_tools` /
+  `disallowed_tools` / `permission_mode` rules before launch (Claude uses
+  `--tools`, `--setting-sources ""`, `--strict-mcp-config`,
+  `--permission-prompts none`; OpenCode uses `--pure`,
+  `OPENCODE_DISABLE_PROJECT_CONFIG=1`, exact vs prefix Bash rules, and a
+  per-run isolated agent with all built-in tools explicitly denied by default
+  and denies emitted after allows; Codex and Grok refuse exclusive
+  `allowed_tools`), translates native JSONL events (including Grok
+  `streaming-messages-json` and native `streaming-json` records plus multi-step
+  OpenCode cost totals on both success and error) over chunked stream reads
+  handling >64 KiB records with guaranteed cleanup/finalization, and redacts
+  structured credential keys (snake/kebab/camelCase) before translation plus
+  runtime secret values and plain-text credential forms before transcript
+  storage, job logs, or live events. T3 Code execution is omitted until its CLI
+  supports existing-worktree binding, tool policies, and run cancellation; T3
+  read-only session and live-process insight is supported.
+- **Session insight reads every installed provider without touching source
+  files.** `domain/agent_sessions.py` scans Claude, Codex, Grok, OpenCode
+  (`opencode.db`), and T3 Code (`statev2.sqlite`) stores alongside live agent
+  processes (publishing allowlisted metadata without raw argv). File-backed
+  transcripts and cwd headers cache by `(size, mtime_ns)`, and SQLite WAL
+  databases open zero-copy read-only (`immutable=1` when idle, `mode=ro` when
+  `-wal`+`-shm` already exist, bounding orphan-WAL snapshot copies to 64 MiB and
+  caching only successful reads) so source directories stay untouched.
 
 ## Projects, launch, and logs
 
