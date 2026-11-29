@@ -160,6 +160,9 @@ MIGRATIONS: tuple[str, ...] = (
         done INTEGER NOT NULL DEFAULT 0
     );
     """,
+    """
+    ALTER TABLE agent_runs ADD COLUMN provider TEXT NOT NULL DEFAULT 'claude';
+    """,
 )
 
 

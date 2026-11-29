@@ -145,6 +145,7 @@ export function makeAgentRun(id: string, overrides: Partial<AgentRunRecord> = {}
     id,
     job_id: `job-${id}`,
     kind: "bring-up",
+    provider: "claude",
     project_id: "alpha",
     started_at: NOW_SECONDS - 600,
     ended_at: null,

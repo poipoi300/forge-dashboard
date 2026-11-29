@@ -4343,8 +4343,8 @@
         "tags": [
           "agents"
         ],
-        "summary": "Claude Code sessions",
-        "description": "Recent Claude Code sessions in the project and running claude processes inside it.",
+        "summary": "Agent sessions",
+        "description": "Recent agent sessions in the project and running agent processes inside it.",
         "operationId": "agents_sessions",
         "requestBody": {
           "content": {
@@ -7499,7 +7499,7 @@
             "title": "Active",
             "default": false,
             "x-ui": {
-              "help": "A claude process is running inside the project now.",
+              "help": "An agent process is running inside the project now.",
               "short_label": "agent working",
               "tones": {
                 "true": "info"
@@ -7538,6 +7538,53 @@
           "session_count"
         ]
       },
+      "AgentProcess": {
+        "properties": {
+          "pid": {
+            "type": "integer",
+            "title": "Pid"
+          },
+          "provider": {
+            "type": "string",
+            "enum": [
+              "claude",
+              "codex",
+              "grok",
+              "opencode",
+              "t3"
+            ],
+            "title": "Provider",
+            "default": "claude",
+            "x-ui": {
+              "format": "badge"
+            }
+          },
+          "started_at": {
+            "type": "number",
+            "title": "Started At",
+            "x-ui": {
+              "format": "relative-time",
+              "short_label": "started"
+            }
+          },
+          "cwd": {
+            "type": "string",
+            "title": "Cwd",
+            "x-ui": {
+              "format": "path"
+            }
+          }
+        },
+        "type": "object",
+        "required": [
+          "pid",
+          "provider",
+          "started_at",
+          "cwd"
+        ],
+        "title": "AgentProcess",
+        "description": "Allowlisted metadata for a running coding-agent process (raw argv intentionally omitted)."
+      },
       "AgentRunRecord": {
         "properties": {
           "id": {
@@ -7558,6 +7605,14 @@
           "kind": {
             "type": "string",
             "title": "Kind",
+            "x-ui": {
+              "format": "badge"
+            }
+          },
+          "provider": {
+            "type": "string",
+            "title": "Provider",
+            "default": "claude",
             "x-ui": {
               "format": "badge"
             }
@@ -7707,6 +7762,7 @@
           "id",
           "job_id",
           "kind",
+          "provider",
           "project_id",
           "started_at",
           "ended_at",
@@ -7746,8 +7802,75 @@
             "title": "Claude Projects Dir",
             "x-ui": {
               "advanced": true,
+              "group": "Session insight",
               "help": "Claude Code transcripts; defaults to ~/.claude/projects.",
               "widget": "path-dir"
+            }
+          },
+          "codex_sessions_dir": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Codex Sessions Dir",
+            "x-ui": {
+              "advanced": true,
+              "group": "Session insight",
+              "help": "Codex rollout transcripts; defaults to ~/.codex/sessions.",
+              "widget": "path-dir"
+            }
+          },
+          "grok_sessions_dir": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Grok Sessions Dir",
+            "x-ui": {
+              "advanced": true,
+              "group": "Session insight",
+              "help": "Grok CLI session directories; defaults to ~/.grok/sessions.",
+              "widget": "path-dir"
+            }
+          },
+          "opencode_db_path": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Opencode Db Path",
+            "x-ui": {
+              "advanced": true,
+              "group": "Session insight",
+              "help": "OpenCode SQLite database; defaults to ~/.local/share/opencode/opencode.db."
+            }
+          },
+          "t3_state_db_path": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "T3 State Db Path",
+            "x-ui": {
+              "advanced": true,
+              "group": "Session insight",
+              "help": "T3 Code SQLite state store; defaults to ~/.t3/userdata/statev2.sqlite."
             }
           }
         },
@@ -7756,6 +7879,21 @@
       },
       "AgentsState": {
         "properties": {
+          "harness_provider": {
+            "type": "string",
+            "enum": [
+              "claude",
+              "codex",
+              "grok",
+              "opencode",
+              "custom"
+            ],
+            "title": "Harness Provider",
+            "default": "claude",
+            "x-ui": {
+              "format": "badge"
+            }
+          },
           "harness_available": {
             "type": "boolean",
             "title": "Harness Available",
@@ -7772,6 +7910,20 @@
               "format": "code"
             }
           },
+          "harness_error": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Harness Error",
+            "x-ui": {
+              "help": "Targeted error when a saved harness configuration must be updated."
+            }
+          },
           "runs": {
             "items": {
               "$ref": "#/components/schemas/AgentRunRecord"
@@ -7781,6 +7933,7 @@
             "x-ui": {
               "columns": [
                 "kind",
+                "provider",
                 "project_id",
                 "outcome",
                 "cost_usd",
@@ -7816,8 +7969,10 @@
         "type": "object",
         "title": "AgentsState",
         "required": [
+          "harness_provider",
           "harness_available",
           "harness_executable",
+          "harness_error",
           "runs",
           "branch_runs",
           "insight"
@@ -9440,48 +9595,6 @@
           "open_pr_checks"
         ]
       },
-      "ClaudeProcess": {
-        "properties": {
-          "pid": {
-            "type": "integer",
-            "title": "Pid"
-          },
-          "started_at": {
-            "type": "number",
-            "title": "Started At",
-            "x-ui": {
-              "format": "relative-time",
-              "short_label": "started"
-            }
-          },
-          "cwd": {
-            "type": "string",
-            "title": "Cwd",
-            "x-ui": {
-              "format": "path"
-            }
-          },
-          "cmdline": {
-            "items": {
-              "type": "string"
-            },
-            "type": "array",
-            "title": "Cmdline",
-            "x-ui": {
-              "help": "Secret-bearing arguments dropped, long ones truncated."
-            }
-          }
-        },
-        "type": "object",
-        "required": [
-          "pid",
-          "started_at",
-          "cwd",
-          "cmdline"
-        ],
-        "title": "ClaudeProcess",
-        "description": "A running Claude Code process."
-      },
       "ClaudeSession": {
         "properties": {
           "id": {
@@ -9489,6 +9602,21 @@
             "title": "Id",
             "x-ui": {
               "format": "code"
+            }
+          },
+          "provider": {
+            "type": "string",
+            "enum": [
+              "claude",
+              "codex",
+              "grok",
+              "opencode",
+              "t3"
+            ],
+            "title": "Provider",
+            "default": "claude",
+            "x-ui": {
+              "format": "badge"
             }
           },
           "start": {
@@ -9562,6 +9690,7 @@
         "type": "object",
         "required": [
           "id",
+          "provider",
           "start",
           "end",
           "duration_s",
@@ -9571,7 +9700,7 @@
           "transcript_path"
         ],
         "title": "ClaudeSession",
-        "description": "One Claude Code session recorded in a transcript."
+        "description": "One agent session recorded in a transcript or session store."
       },
       "CleanInput": {
         "properties": {
@@ -14963,6 +15092,29 @@
       },
       "HarnessConfig": {
         "properties": {
+          "provider": {
+            "type": "string",
+            "enum": [
+              "claude",
+              "codex",
+              "grok",
+              "opencode",
+              "custom"
+            ],
+            "title": "Provider",
+            "default": "claude",
+            "x-ui": {
+              "enum_labels": {
+                "claude": "Claude Code",
+                "codex": "Codex",
+                "custom": "Custom command",
+                "grok": "Grok",
+                "opencode": "OpenCode"
+              },
+              "help": "Built-in provider adapter, or Custom command to supply an explicit static-executable argv template.",
+              "widget": "select"
+            }
+          },
           "command": {
             "items": {
               "type": "string"
@@ -14970,7 +15122,8 @@
             "type": "array",
             "title": "Command",
             "x-ui": {
-              "help": "Argv template; may use {prompt} and {prompt_path}. Output lines that are not stream-json records go to the job log, so a plain-text agent runs without a transcript or cost.",
+              "advanced": true,
+              "help": "Optional custom argv template (static executable; use stdin or {prompt_path}, never {prompt} in argv).",
               "widget": "tags"
             }
           },
@@ -14986,7 +15139,8 @@
             "title": "Stdin",
             "default": "{prompt}",
             "x-ui": {
-              "help": "Template written to stdin; empty to pass nothing on stdin."
+              "advanced": true,
+              "help": "Template written to stdin for stdin-based providers or custom commands; empty sends nothing."
             }
           },
           "model_args": {
@@ -14996,6 +15150,7 @@
             "type": "array",
             "title": "Model Args",
             "x-ui": {
+              "advanced": true,
               "widget": "tags"
             }
           },
@@ -15006,6 +15161,7 @@
             "type": "array",
             "title": "Permission Args",
             "x-ui": {
+              "advanced": true,
               "widget": "tags"
             }
           },
@@ -15016,6 +15172,7 @@
             "type": "array",
             "title": "Allowed Tools Args",
             "x-ui": {
+              "advanced": true,
               "widget": "tags"
             }
           },
@@ -15026,6 +15183,7 @@
             "type": "array",
             "title": "Disallowed Tools Args",
             "x-ui": {
+              "advanced": true,
               "widget": "tags"
             }
           },
@@ -15036,13 +15194,14 @@
             "type": "array",
             "title": "Max Turns Args",
             "x-ui": {
+              "advanced": true,
               "widget": "tags"
             }
           }
         },
         "type": "object",
         "title": "HarnessConfig",
-        "description": "How to invoke the agent CLI."
+        "description": "How to invoke the agent CLI, via a built-in provider adapter or a custom argv template."
       },
       "HarnessRequirements": {
         "properties": {
@@ -15097,13 +15256,25 @@
               }
             ],
             "title": "Resolved"
+          },
+          "error": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Error"
           }
         },
         "type": "object",
         "required": [
           "available",
           "executable",
-          "resolved"
+          "resolved",
+          "error"
         ],
         "title": "HarnessStatus"
       },
@@ -18532,12 +18703,13 @@
           },
           "active_processes": {
             "items": {
-              "$ref": "#/components/schemas/ClaudeProcess"
+              "$ref": "#/components/schemas/AgentProcess"
             },
             "type": "array",
             "title": "Active Processes",
             "x-ui": {
               "columns": [
+                "provider",
                 "pid",
                 "started_at"
               ]
@@ -20642,6 +20814,7 @@
             "x-ui": {
               "columns": [
                 "kind",
+                "provider",
                 "outcome",
                 "cost_usd",
                 "turns",
@@ -21496,6 +21669,7 @@
             "title": "Sessions",
             "x-ui": {
               "columns": [
+                "provider",
                 "start",
                 "duration_s",
                 "first_prompt",
@@ -21505,12 +21679,13 @@
           },
           "processes": {
             "items": {
-              "$ref": "#/components/schemas/ClaudeProcess"
+              "$ref": "#/components/schemas/AgentProcess"
             },
             "type": "array",
             "title": "Processes",
             "x-ui": {
               "columns": [
+                "provider",
                 "pid",
                 "started_at",
                 "cwd"

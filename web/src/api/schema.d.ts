@@ -2053,8 +2053,8 @@ export interface paths {
         get?: never;
         put?: never;
         /**
-         * Claude Code sessions
-         * @description Recent Claude Code sessions in the project and running claude processes inside it.
+         * Agent sessions
+         * @description Recent agent sessions in the project and running agent processes inside it.
          */
         post: operations["agents_sessions"];
         delete?: never;
@@ -3444,6 +3444,24 @@ export interface components {
              */
             session_count: number;
         };
+        /**
+         * AgentProcess
+         * @description Allowlisted metadata for a running coding-agent process (raw argv intentionally omitted).
+         */
+        AgentProcess: {
+            /** Pid */
+            pid: number;
+            /**
+             * Provider
+             * @default claude
+             * @enum {string}
+             */
+            provider: "claude" | "codex" | "grok" | "opencode" | "t3";
+            /** Started At */
+            started_at: number;
+            /** Cwd */
+            cwd: string;
+        };
         /** AgentRunRecord */
         AgentRunRecord: {
             /** Id */
@@ -3452,6 +3470,11 @@ export interface components {
             job_id: string;
             /** Kind */
             kind: string;
+            /**
+             * Provider
+             * @default claude
+             */
+            provider: string;
             /** Project Id */
             project_id: string | null;
             /** Started At */
@@ -3482,9 +3505,23 @@ export interface components {
             kinds?: components["schemas"]["RunKinds"];
             /** Claude Projects Dir */
             claude_projects_dir?: string | null;
+            /** Codex Sessions Dir */
+            codex_sessions_dir?: string | null;
+            /** Grok Sessions Dir */
+            grok_sessions_dir?: string | null;
+            /** Opencode Db Path */
+            opencode_db_path?: string | null;
+            /** T3 State Db Path */
+            t3_state_db_path?: string | null;
         };
         /** AgentsState */
         AgentsState: {
+            /**
+             * Harness Provider
+             * @default claude
+             * @enum {string}
+             */
+            harness_provider: "claude" | "codex" | "grok" | "opencode" | "custom";
             /**
              * Harness Available
              * @default false
@@ -3495,6 +3532,8 @@ export interface components {
              * @default claude
              */
             harness_executable: string;
+            /** Harness Error */
+            harness_error: string | null;
             /** Runs */
             runs: components["schemas"]["AgentRunRecord"][];
             /** Branch Runs */
@@ -3959,26 +3998,18 @@ export interface components {
             open_pr_checks: "passing" | "failing" | "pending" | "none";
         };
         /**
-         * ClaudeProcess
-         * @description A running Claude Code process.
-         */
-        ClaudeProcess: {
-            /** Pid */
-            pid: number;
-            /** Started At */
-            started_at: number;
-            /** Cwd */
-            cwd: string;
-            /** Cmdline */
-            cmdline: string[];
-        };
-        /**
          * ClaudeSession
-         * @description One Claude Code session recorded in a transcript.
+         * @description One agent session recorded in a transcript or session store.
          */
         ClaudeSession: {
             /** Id */
             id: string;
+            /**
+             * Provider
+             * @default claude
+             * @enum {string}
+             */
+            provider: "claude" | "codex" | "grok" | "opencode" | "t3";
             /** Start */
             start: number;
             /** End */
@@ -5534,9 +5565,15 @@ export interface components {
         };
         /**
          * HarnessConfig
-         * @description How to invoke the agent CLI.
+         * @description How to invoke the agent CLI, via a built-in provider adapter or a custom argv template.
          */
         HarnessConfig: {
+            /**
+             * Provider
+             * @default claude
+             * @enum {string}
+             */
+            provider: "claude" | "codex" | "grok" | "opencode" | "custom";
             /** Command */
             command?: string[];
             /**
@@ -5572,6 +5609,8 @@ export interface components {
             executable: string;
             /** Resolved */
             resolved: string | null;
+            /** Error */
+            error: string | null;
         };
         /**
          * HealthLevel
@@ -6602,7 +6641,7 @@ export interface components {
             /** Project Id */
             project_id: string;
             /** Active Processes */
-            active_processes: components["schemas"]["ClaudeProcess"][];
+            active_processes: components["schemas"]["AgentProcess"][];
             /**
              * Session Count
              * @default 0
@@ -7416,7 +7455,7 @@ export interface components {
             /** Sessions */
             sessions: components["schemas"]["ClaudeSession"][];
             /** Processes */
-            processes: components["schemas"]["ClaudeProcess"][];
+            processes: components["schemas"]["AgentProcess"][];
         };
         /** SetLabelsInput */
         SetLabelsInput: {

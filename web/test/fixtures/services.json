@@ -5213,7 +5213,7 @@
               "title": "Active",
               "type": "boolean",
               "x-ui": {
-                "help": "A claude process is running inside the project now.",
+                "help": "An agent process is running inside the project now.",
                 "short_label": "agent working",
                 "tones": {
                   "true": "info"
@@ -7203,7 +7203,7 @@
                   "title": "Active",
                   "type": "boolean",
                   "x-ui": {
-                    "help": "A claude process is running inside the project now.",
+                    "help": "An agent process is running inside the project now.",
                     "short_label": "agent working",
                     "tones": {
                       "true": "info"
@@ -10418,7 +10418,7 @@
                   "title": "Active",
                   "type": "boolean",
                   "x-ui": {
-                    "help": "A claude process is running inside the project now.",
+                    "help": "An agent process is running inside the project now.",
                     "short_label": "agent working",
                     "tones": {
                       "true": "info"
@@ -21313,12 +21313,35 @@
   {
     "id": "agents",
     "title": "Agents",
-    "description": "Agent runs through the harness with live transcripts, cost, and history; branch work; Claude Code insight.",
+    "description": "Agent runs through the harness with live transcripts, cost, and history; branch work; multi-provider insight.",
     "config_schema": {
       "$defs": {
         "HarnessConfig": {
-          "description": "How to invoke the agent CLI.",
+          "description": "How to invoke the agent CLI, via a built-in provider adapter or a custom argv template.",
           "properties": {
+            "provider": {
+              "default": "claude",
+              "enum": [
+                "claude",
+                "codex",
+                "grok",
+                "opencode",
+                "custom"
+              ],
+              "title": "Provider",
+              "type": "string",
+              "x-ui": {
+                "enum_labels": {
+                  "claude": "Claude Code",
+                  "codex": "Codex",
+                  "custom": "Custom command",
+                  "grok": "Grok",
+                  "opencode": "OpenCode"
+                },
+                "help": "Built-in provider adapter, or Custom command to supply an explicit static-executable argv template.",
+                "widget": "select"
+              }
+            },
             "command": {
               "items": {
                 "type": "string"
@@ -21326,7 +21349,8 @@
               "title": "Command",
               "type": "array",
               "x-ui": {
-                "help": "Argv template; may use {prompt} and {prompt_path}. Output lines that are not stream-json records go to the job log, so a plain-text agent runs without a transcript or cost.",
+                "advanced": true,
+                "help": "Optional custom argv template (static executable; use stdin or {prompt_path}, never {prompt} in argv).",
                 "widget": "tags"
               }
             },
@@ -21342,7 +21366,8 @@
               "default": "{prompt}",
               "title": "Stdin",
               "x-ui": {
-                "help": "Template written to stdin; empty to pass nothing on stdin."
+                "advanced": true,
+                "help": "Template written to stdin for stdin-based providers or custom commands; empty sends nothing."
               }
             },
             "model_args": {
@@ -21352,6 +21377,7 @@
               "title": "Model Args",
               "type": "array",
               "x-ui": {
+                "advanced": true,
                 "widget": "tags"
               }
             },
@@ -21362,6 +21388,7 @@
               "title": "Permission Args",
               "type": "array",
               "x-ui": {
+                "advanced": true,
                 "widget": "tags"
               }
             },
@@ -21372,6 +21399,7 @@
               "title": "Allowed Tools Args",
               "type": "array",
               "x-ui": {
+                "advanced": true,
                 "widget": "tags"
               }
             },
@@ -21382,6 +21410,7 @@
               "title": "Disallowed Tools Args",
               "type": "array",
               "x-ui": {
+                "advanced": true,
                 "widget": "tags"
               }
             },
@@ -21392,6 +21421,7 @@
               "title": "Max Turns Args",
               "type": "array",
               "x-ui": {
+                "advanced": true,
                 "widget": "tags"
               }
             }
@@ -21544,8 +21574,79 @@
           "title": "Claude Projects Dir",
           "x-ui": {
             "advanced": true,
+            "group": "Session insight",
             "help": "Claude Code transcripts; defaults to ~/.claude/projects.",
             "widget": "path-dir"
+          }
+        },
+        "codex_sessions_dir": {
+          "anyOf": [
+            {
+              "type": "string"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "title": "Codex Sessions Dir",
+          "x-ui": {
+            "advanced": true,
+            "group": "Session insight",
+            "help": "Codex rollout transcripts; defaults to ~/.codex/sessions.",
+            "widget": "path-dir"
+          }
+        },
+        "grok_sessions_dir": {
+          "anyOf": [
+            {
+              "type": "string"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "title": "Grok Sessions Dir",
+          "x-ui": {
+            "advanced": true,
+            "group": "Session insight",
+            "help": "Grok CLI session directories; defaults to ~/.grok/sessions.",
+            "widget": "path-dir"
+          }
+        },
+        "opencode_db_path": {
+          "anyOf": [
+            {
+              "type": "string"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "title": "Opencode Db Path",
+          "x-ui": {
+            "advanced": true,
+            "group": "Session insight",
+            "help": "OpenCode SQLite database; defaults to ~/.local/share/opencode/opencode.db."
+          }
+        },
+        "t3_state_db_path": {
+          "anyOf": [
+            {
+              "type": "string"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "title": "T3 State Db Path",
+          "x-ui": {
+            "advanced": true,
+            "group": "Session insight",
+            "help": "T3 Code SQLite state store; defaults to ~/.t3/userdata/statev2.sqlite."
           }
         }
       },
@@ -21554,6 +21655,52 @@
     },
     "state_schema": {
       "$defs": {
+        "AgentProcess": {
+          "description": "Allowlisted metadata for a running coding-agent process (raw argv intentionally omitted).",
+          "properties": {
+            "pid": {
+              "title": "Pid",
+              "type": "integer"
+            },
+            "provider": {
+              "default": "claude",
+              "enum": [
+                "claude",
+                "codex",
+                "grok",
+                "opencode",
+                "t3"
+              ],
+              "title": "Provider",
+              "type": "string",
+              "x-ui": {
+                "format": "badge"
+              }
+            },
+            "started_at": {
+              "title": "Started At",
+              "type": "number",
+              "x-ui": {
+                "format": "relative-time",
+                "short_label": "started"
+              }
+            },
+            "cwd": {
+              "title": "Cwd",
+              "type": "string",
+              "x-ui": {
+                "format": "path"
+              }
+            }
+          },
+          "required": [
+            "pid",
+            "started_at",
+            "cwd"
+          ],
+          "title": "AgentProcess",
+          "type": "object"
+        },
         "AgentRunRecord": {
           "properties": {
             "id": {
@@ -21573,6 +21720,14 @@
             },
             "kind": {
               "title": "Kind",
+              "type": "string",
+              "x-ui": {
+                "format": "badge"
+              }
+            },
+            "provider": {
+              "default": "claude",
+              "title": "Provider",
               "type": "string",
               "x-ui": {
                 "format": "badge"
@@ -22036,47 +22191,6 @@
           "title": "CheckOutcomeBrief",
           "type": "object"
         },
-        "ClaudeProcess": {
-          "description": "A running Claude Code process.",
-          "properties": {
-            "pid": {
-              "title": "Pid",
-              "type": "integer"
-            },
-            "started_at": {
-              "title": "Started At",
-              "type": "number",
-              "x-ui": {
-                "format": "relative-time",
-                "short_label": "started"
-              }
-            },
-            "cwd": {
-              "title": "Cwd",
-              "type": "string",
-              "x-ui": {
-                "format": "path"
-              }
-            },
-            "cmdline": {
-              "items": {
-                "type": "string"
-              },
-              "title": "Cmdline",
-              "type": "array",
-              "x-ui": {
-                "help": "Secret-bearing arguments dropped, long ones truncated."
-              }
-            }
-          },
-          "required": [
-            "pid",
-            "started_at",
-            "cwd"
-          ],
-          "title": "ClaudeProcess",
-          "type": "object"
-        },
         "ProjectInsight": {
           "properties": {
             "project_id": {
@@ -22085,12 +22199,13 @@
             },
             "active_processes": {
               "items": {
-                "$ref": "#/$defs/ClaudeProcess"
+                "$ref": "#/$defs/AgentProcess"
               },
               "title": "Active Processes",
               "type": "array",
               "x-ui": {
                 "columns": [
+                  "provider",
                   "pid",
                   "started_at"
                 ]
@@ -22144,6 +22259,21 @@
         }
       },
       "properties": {
+        "harness_provider": {
+          "default": "claude",
+          "enum": [
+            "claude",
+            "codex",
+            "grok",
+            "opencode",
+            "custom"
+          ],
+          "title": "Harness Provider",
+          "type": "string",
+          "x-ui": {
+            "format": "badge"
+          }
+        },
         "harness_available": {
           "default": false,
           "title": "Harness Available",
@@ -22160,6 +22290,21 @@
             "format": "code"
           }
         },
+        "harness_error": {
+          "anyOf": [
+            {
+              "type": "string"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "title": "Harness Error",
+          "x-ui": {
+            "help": "Targeted error when a saved harness configuration must be updated."
+          }
+        },
         "runs": {
           "items": {
             "$ref": "#/$defs/AgentRunRecord"
@@ -22169,6 +22314,7 @@
           "x-ui": {
             "columns": [
               "kind",
+              "provider",
               "project_id",
               "outcome",
               "cost_usd",
@@ -23409,6 +23555,18 @@
                 }
               ],
               "title": "Resolved"
+            },
+            "error": {
+              "anyOf": [
+                {
+                  "type": "string"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "default": null,
+              "title": "Error"
             }
           },
           "required": [
@@ -24206,6 +24364,14 @@
                     "format": "badge"
                   }
                 },
+                "provider": {
+                  "default": "claude",
+                  "title": "Provider",
+                  "type": "string",
+                  "x-ui": {
+                    "format": "badge"
+                  }
+                },
                 "project_id": {
                   "anyOf": [
                     {
@@ -24374,6 +24540,7 @@
               "x-ui": {
                 "columns": [
                   "kind",
+                  "provider",
                   "outcome",
                   "cost_usd",
                   "turns",
@@ -24395,8 +24562,8 @@
       },
       {
         "id": "sessions",
-        "title": "Claude Code sessions",
-        "description": "Recent Claude Code sessions in the project and running claude processes inside it.",
+        "title": "Agent sessions",
+        "description": "Recent agent sessions in the project and running agent processes inside it.",
         "input_schema": {
           "description": "Input naming one project; the UI fills it from the page it is on.",
           "properties": {
@@ -24417,12 +24584,27 @@
         },
         "output_schema": {
           "$defs": {
-            "ClaudeProcess": {
-              "description": "A running Claude Code process.",
+            "AgentProcess": {
+              "description": "Allowlisted metadata for a running coding-agent process (raw argv intentionally omitted).",
               "properties": {
                 "pid": {
                   "title": "Pid",
                   "type": "integer"
+                },
+                "provider": {
+                  "default": "claude",
+                  "enum": [
+                    "claude",
+                    "codex",
+                    "grok",
+                    "opencode",
+                    "t3"
+                  ],
+                  "title": "Provider",
+                  "type": "string",
+                  "x-ui": {
+                    "format": "badge"
+                  }
                 },
                 "started_at": {
                   "title": "Started At",
@@ -24438,16 +24620,6 @@
                   "x-ui": {
                     "format": "path"
                   }
-                },
-                "cmdline": {
-                  "items": {
-                    "type": "string"
-                  },
-                  "title": "Cmdline",
-                  "type": "array",
-                  "x-ui": {
-                    "help": "Secret-bearing arguments dropped, long ones truncated."
-                  }
                 }
               },
               "required": [
@@ -24455,17 +24627,32 @@
                 "started_at",
                 "cwd"
               ],
-              "title": "ClaudeProcess",
+              "title": "AgentProcess",
               "type": "object"
             },
             "ClaudeSession": {
-              "description": "One Claude Code session recorded in a transcript.",
+              "description": "One agent session recorded in a transcript or session store.",
               "properties": {
                 "id": {
                   "title": "Id",
                   "type": "string",
                   "x-ui": {
                     "format": "code"
+                  }
+                },
+                "provider": {
+                  "default": "claude",
+                  "enum": [
+                    "claude",
+                    "codex",
+                    "grok",
+                    "opencode",
+                    "t3"
+                  ],
+                  "title": "Provider",
+                  "type": "string",
+                  "x-ui": {
+                    "format": "badge"
                   }
                 },
                 "start": {
@@ -24559,6 +24746,7 @@
               "type": "array",
               "x-ui": {
                 "columns": [
+                  "provider",
                   "start",
                   "duration_s",
                   "first_prompt",
@@ -24568,12 +24756,13 @@
             },
             "processes": {
               "items": {
-                "$ref": "#/$defs/ClaudeProcess"
+                "$ref": "#/$defs/AgentProcess"
               },
               "title": "Processes",
               "type": "array",
               "x-ui": {
                 "columns": [
+                  "provider",
                   "pid",
                   "started_at",
                   "cwd"

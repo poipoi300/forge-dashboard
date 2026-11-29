@@ -328,3 +328,41 @@ def test_create_times_name_only_processes_that_are_running() -> None:
     assert ports.create_times([me.pid, 2_000_000_000]) == {me.pid: me.create_time()}
     assert ports.still_running({me.pid: me.create_time(), 2_000_000_000: 1.0}) == {me.pid: me.create_time()}
     assert ports.still_running({me.pid: me.create_time() - 5}) == {}
+
+
+async def test_stream_timeout_kills_child_that_closes_stdout_and_keeps_sleeping(tmp_path: Path) -> None:
+    pid_file = tmp_path / "eof-sleeper.pid"
+    script = (
+        f"import os, pathlib, time; pathlib.Path({str(pid_file)!r}).write_text(str(os.getpid())); "
+        "os.close(1); os.close(2); time.sleep(60)"
+    )
+    completed = await tree.stream([PY, "-c", script], tmp_path, tree.minimal_env(), lambda _line: None, timeout_s=0.3)
+    assert completed.timed_out is True and completed.exit_code is None
+    pid = int(pid_file.read_text(encoding="utf-8"))
+    assert not psutil.pid_exists(pid) or psutil.Process(pid).status() == psutil.STATUS_ZOMBIE
+
+
+async def test_owned_lines_truncates_oversized_lines_without_raising(tmp_path: Path) -> None:
+    script = "import sys; sys.stdout.write('a' * 200 + '\\n' + 'ok\\n'); sys.stdout.flush()"
+    owned = await tree.spawn([PY, "-c", script], tmp_path, tree.minimal_env())
+    try:
+        collected = [line async for line in owned.lines(max_line_bytes=32)]
+        await owned.wait()
+    finally:
+        await owned.kill()
+    assert len(collected) == 2 and collected[0].endswith(" [line truncated]") and collected[1] == "ok"
+
+
+async def test_stream_times_out_when_child_ignores_large_stdin(tmp_path: Path) -> None:
+    # R24: stdin writing runs concurrently under the run deadline rather than blocking before timeout starts.
+    script = "import time; time.sleep(5)"
+    completed = await tree.stream(
+        [PY, "-c", script],
+        tmp_path,
+        tree.minimal_env(),
+        lambda _line: None,
+        timeout_s=0.15,
+        stdin=b"x" * (2 * 1024 * 1024),
+    )
+    assert completed.timed_out is True and completed.exit_code is None
+    assert completed.duration_s < 2.0
