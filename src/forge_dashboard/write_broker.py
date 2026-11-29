@@ -110,6 +110,17 @@ class WriteBroker:
     def _lock(self, destination: str) -> asyncio.Lock:
         return self._locks.setdefault(destination, asyncio.Lock())
 
+    async def was_created_by_dashboard(self, repo: str, number: int, body: str) -> bool:
+        """Recognize broker-created issues even if the GitHub credential belongs to the maintainer."""
+        if "<!-- forge-dashboard-write:" in body:
+            return True
+        row = await self._runtime.db.fetch_one(
+            "SELECT 1 FROM remote_write_audit WHERE destination = ? AND action = 'create-issue' "
+            "AND phase = 'done' AND receipt = ? LIMIT 1",
+            (repo, number),
+        )
+        return row is not None
+
     async def _authorize(self, intent: _Intent, approved: bool) -> Approval:
         settings = self._runtime.services.get(AutomationService.id)
         policy = settings.policy_for_repo(intent.destination) if isinstance(settings, AutomationService) else None
@@ -200,6 +211,7 @@ class WriteBroker:
         approved: bool,
         number: int | None = None,
         project_id: str | None = None,
+        before_write: Callable[[], Awaitable[None]] | None = None,
     ) -> T:
         """Apply a GitHub action and recover its result from GitHub after an interrupted attempt."""
         verb, suffix, receipt_field = _GITHUB_ROUTES[action]
@@ -242,6 +254,8 @@ class WriteBroker:
             return decode(found), _receipt(found, receipt_field)
 
         async def dispatch(_evidence: str | None) -> tuple[T, int | None]:
+            if before_write is not None:
+                await before_write()
             send = {"POST": api.post, "PATCH": api.patch, "PUT": api.put}[verb]
             response = await send(path, outgoing)
             result = decode(response)
@@ -259,16 +273,25 @@ class WriteBroker:
         set_upstream: bool = False,
         force_with_lease: bool = False,
         commit: str | None = None,
+        expected_sha: str | None = None,
+        expected_repo: str | None = None,
+        before_write: Callable[[], Awaitable[None]] | None = None,
     ) -> str | None:
         """Push one commit to the remote's authorized destinations, returning a safe failure summary."""
         await gitops.require_remote(checkout, remote)
         ref = f"refs/heads/{await gitops.require_local_branch(checkout, branch)}"
         sha = await gitops.verified_commit(checkout, commit or ref)
+        if expected_sha is not None and sha != expected_sha:
+            raise ActionError("The issue branch changed after checks passed", 409)
         env = tree.minimal_env(gitops.transport_env())
         urls = await gitops.run(checkout, "remote", "get-url", "--push", "--all", "--", remote, env=env, check=False)
         targets = dict.fromkeys(urls.stdout.splitlines())
         if not urls.ok or not targets or "" in targets:
             raise ActionError("this remote has no usable push URL", 409)
+        if expected_repo is not None and any(
+            (parse_github_slug(url) or "").lower() != expected_repo for url in targets
+        ):
+            raise ActionError(f"Push destination differs from issue repository {expected_repo}", 409)
         fetch = await gitops.run(checkout, "config", "--get-all", f"remote.{remote}.fetch", env=env, check=False)
         plan = _PushPlan(
             checkout,
@@ -291,7 +314,9 @@ class WriteBroker:
             return None
         try:
             for index, (url, intent) in enumerate(destinations, start=1):
-                await self._push_to(plan, url, intent, approved, update_tracking=index == len(destinations))
+                await self._push_to(
+                    plan, url, intent, approved, update_tracking=index == len(destinations), before_write=before_write
+                )
         except _PushFailed as failure:
             return str(failure)
         if set_upstream:
@@ -315,7 +340,14 @@ class WriteBroker:
         return bool(plan["done"])
 
     async def _push_to(
-        self, plan: _PushPlan, url: str, intent: _Intent, approved: bool, *, update_tracking: bool
+        self,
+        plan: _PushPlan,
+        url: str,
+        intent: _Intent,
+        approved: bool,
+        *,
+        update_tracking: bool,
+        before_write: Callable[[], Awaitable[None]] | None,
     ) -> None:
         checkout, ref, sha = plan.checkout, plan.ref, plan.sha
         alias = f"forge-write-{uuid.uuid4().hex}"
@@ -395,6 +427,8 @@ class WriteBroker:
             await _check_pinned_url(checkout, config, env, alias, url)
             lease = [f"--force-with-lease={ref}:{evidence}"] if evidence is not None else []
             async with _pre_push_hook(plan, env) as hook_env:
+                if before_write is not None:
+                    await before_write()
                 result = await gitops.run(
                     checkout,
                     *config,

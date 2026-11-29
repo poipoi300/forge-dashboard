@@ -379,18 +379,19 @@ class GitHubService(Service[GitHubConfig, GitHubState], ProjectListener):
         """Register an async callback notified whenever a repository snapshot succeeds."""
         self._snapshot_listeners.append(listener)
 
+    async def issue_repository(self, project_id: str) -> str:
+        record = self._projects.record(project_id)
+        slug = await self._origin_slug(record)
+        if slug is None:
+            raise ActionError(f"{project_id} is not on GitHub: its origin remote is not a github.com repository", 409)
+        return slug.lower()
+
     async def _verified_reader(self, project_id: str, expected_repo: str | None) -> tuple[GitHubClient, str]:
         """Resolve the live origin remote so an origin change cannot read the wrong repository."""
-        record = self._projects.record(project_id)
-        live_slug = await self._origin_slug(record)
-        if live_slug is None:
-            raise ActionError(f"{project_id} is not on GitHub: its origin remote is not a github.com repository", 409)
-        if expected_repo is not None and live_slug.lower() != expected_repo.lower():
-            raise ActionError(
-                f"{project_id} origin is now {live_slug!r}, not expected {expected_repo!r}",
-                status=409,
-            )
-        return await self._api(), live_slug
+        slug = await self.issue_repository(project_id)
+        if expected_repo is not None and slug != expected_repo.lower():
+            raise ActionError(f"{project_id} origin is now {slug!r}, not expected {expected_repo!r}", status=409)
+        return await self._api(), slug
 
     async def vouch_subject(
         self,
@@ -405,6 +406,23 @@ class GitHubService(Service[GitHubConfig, GitHubState], ProjectListener):
         api, slug = await self._verified_reader(project_id, expected_repo)
         with self._github_errors():
             return await fetch_vouch_subject(api, slug, number, is_pull_request=is_pull_request, essential=essential)
+
+    async def issue_snapshot(
+        self, project_id: str, number: int, *, expected_repo: str | None = None, essential: bool = True
+    ) -> tuple[str, VouchSubject]:
+        """Resolve the repo and its issue generation evidence in the same read."""
+        api, slug = await self._verified_reader(project_id, expected_repo)
+        with self._github_errors():
+            return slug.lower(), await fetch_vouch_subject(api, slug, number, essential=essential)
+
+    async def issue_pull_landed(self, project_id: str, repo: str, pull_url: str, source_sha: str, base: str) -> bool:
+        prefix = f"https://github.com/{repo}/pull/"
+        if not pull_url.lower().startswith(prefix) or not pull_url[len(prefix) :].isdigit():
+            return False
+        api, slug = await self._verified_reader(project_id, repo)
+        with self._github_errors():
+            pull = await api.get_model(f"/repos/{slug}/pulls/{int(pull_url[len(prefix) :])}", PullPayload)
+        return pull.merged and pull.head.sha == source_sha and pull.base.ref == base
 
     async def open_issues_with_label(
         self,
@@ -978,7 +996,18 @@ class GitHubService(Service[GitHubConfig, GitHubState], ProjectListener):
     @action(title="Create pull request")
     async def create_pull_request(self, request: CreatePullRequestInput) -> GitHubPull:
         """Open a pull request from a pushed branch."""
+        return await self.open_pull_request_for_branch(request)
+
+    async def open_pull_request_for_branch(
+        self,
+        request: CreatePullRequestInput,
+        *,
+        expected_repo: str | None = None,
+        before_write: Callable[[], Awaitable[None]] | None = None,
+    ) -> GitHubPull:
         api, slug = await self._writer(request.project_id)
+        if expected_repo is not None and slug.lower() != expected_repo:
+            raise ActionError(f"Pull request destination differs from issue repository {expected_repo}", 409)
         with self._github_errors():
             base = request.base or (await api.get_model(f"/repos/{slug}", RepoPayload, essential=True)).default_branch
             body: dict[str, JsonValue] = {
@@ -996,6 +1025,7 @@ class GitHubService(Service[GitHubConfig, GitHubState], ProjectListener):
                 lambda value: validate_payload("/pulls", PullPayload, value),
                 approved=True,
                 project_id=request.project_id,
+                before_write=before_write,
             )
         self._wake(request.project_id)
         return GitHubPull.from_payload(created, None)

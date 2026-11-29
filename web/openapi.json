@@ -4212,6 +4212,48 @@
         }
       }
     },
+    "/api/services/agents/actions/issue-lifecycle": {
+      "post": {
+        "tags": [
+          "agents"
+        ],
+        "summary": "Issue lifecycle",
+        "description": "The current local issue generation, approval, and work status.",
+        "operationId": "agents_issue_lifecycle",
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/IssueRef"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "description": "Successful Response",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/IssueLifecycleResult"
+                }
+              }
+            }
+          },
+          "422": {
+            "description": "Validation Error",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
     "/api/services/agents/actions/merge-branch": {
       "post": {
         "tags": [
@@ -8701,6 +8743,33 @@
               "hidden": true
             }
           },
+          "issue_generation": {
+            "anyOf": [
+              {
+                "$ref": "#/components/schemas/IssueGeneration"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "x-ui": {
+              "hidden": true
+            }
+          },
+          "checked_sha": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Checked Sha",
+            "x-ui": {
+              "hidden": true
+            }
+          },
           "agent_run_ids": {
             "items": {
               "type": "string"
@@ -8854,6 +8923,8 @@
           "created_at",
           "updated_at",
           "job_id",
+          "issue_generation",
+          "checked_sha",
           "agent_run_ids",
           "summary",
           "checks",
@@ -10470,6 +10541,17 @@
       },
       "ContentEdit": {
         "properties": {
+          "id": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Id"
+          },
           "editor": {
             "anyOf": [
               {
@@ -10500,6 +10582,7 @@
         },
         "type": "object",
         "required": [
+          "id",
           "editor",
           "editor_id",
           "edited_at"
@@ -10697,6 +10780,19 @@
             "type": "integer",
             "minimum": 1.0,
             "title": "Issue Number"
+          },
+          "issue_generation": {
+            "anyOf": [
+              {
+                "$ref": "#/components/schemas/IssueGeneration"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "x-ui": {
+              "hidden": true
+            }
           },
           "instructions": {
             "anyOf": [
@@ -15873,6 +15969,41 @@
         ],
         "title": "IntervalsInput"
       },
+      "IssueBrief": {
+        "properties": {
+          "number": {
+            "type": "integer",
+            "title": "Number"
+          },
+          "title": {
+            "type": "string",
+            "title": "Title"
+          },
+          "body": {
+            "type": "string",
+            "title": "Body"
+          },
+          "url": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Url"
+          }
+        },
+        "type": "object",
+        "required": [
+          "number",
+          "title",
+          "body",
+          "url"
+        ],
+        "title": "IssueBrief"
+      },
       "IssueFacts": {
         "properties": {
           "github": {
@@ -16029,6 +16160,157 @@
           "milestone_closed"
         ]
       },
+      "IssueGeneration": {
+        "properties": {
+          "repo": {
+            "type": "string",
+            "title": "Repo"
+          },
+          "number": {
+            "type": "integer",
+            "title": "Number"
+          },
+          "generation": {
+            "type": "integer",
+            "title": "Generation"
+          }
+        },
+        "type": "object",
+        "required": [
+          "repo",
+          "number",
+          "generation"
+        ],
+        "title": "IssueGeneration"
+      },
+      "IssueLifecycle": {
+        "properties": {
+          "ref": {
+            "$ref": "#/components/schemas/IssueGeneration"
+          },
+          "stage": {
+            "$ref": "#/components/schemas/IssueStage"
+          },
+          "proposal": {
+            "anyOf": [
+              {
+                "$ref": "#/components/schemas/IssueProposal"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
+          "approval": {
+            "anyOf": [
+              {
+                "type": "string",
+                "enum": [
+                  "maintainer",
+                  "owner",
+                  "vouch"
+                ]
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Approval"
+          },
+          "vouch_key": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Vouch Key"
+          },
+          "job_id": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Job Id"
+          },
+          "branch_run_id": {
+            "anyOf": [
+              {
+                "type": "integer"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Branch Run Id"
+          },
+          "attempts": {
+            "type": "integer",
+            "title": "Attempts",
+            "default": 0
+          },
+          "failure": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Failure"
+          }
+        },
+        "type": "object",
+        "required": [
+          "ref",
+          "stage",
+          "proposal",
+          "approval",
+          "vouch_key",
+          "job_id",
+          "branch_run_id",
+          "attempts",
+          "failure"
+        ],
+        "title": "IssueLifecycle"
+      },
+      "IssueLifecycleResult": {
+        "properties": {
+          "lifecycle": {
+            "anyOf": [
+              {
+                "$ref": "#/components/schemas/IssueLifecycle"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
+          "issue": {
+            "anyOf": [
+              {
+                "$ref": "#/components/schemas/IssueBrief"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          }
+        },
+        "type": "object",
+        "title": "IssueLifecycleResult",
+        "required": [
+          "lifecycle",
+          "issue"
+        ]
+      },
       "IssueListInput": {
         "properties": {
           "project_id": {
@@ -16108,6 +16390,30 @@
         ],
         "title": "IssueListInput"
       },
+      "IssueProposal": {
+        "properties": {
+          "summary": {
+            "type": "string",
+            "minLength": 1,
+            "title": "Summary"
+          },
+          "disposition": {
+            "type": "string",
+            "enum": [
+              "triage",
+              "close"
+            ],
+            "title": "Disposition"
+          }
+        },
+        "type": "object",
+        "required": [
+          "summary",
+          "disposition"
+        ],
+        "title": "IssueProposal",
+        "description": "A disposition bound to the generation under investigation."
+      },
       "IssueRef": {
         "properties": {
           "project_id": {
@@ -16133,6 +16439,20 @@
           "number"
         ],
         "title": "IssueRef"
+      },
+      "IssueStage": {
+        "type": "string",
+        "enum": [
+          "untrusted",
+          "investigating",
+          "proposed",
+          "triaged",
+          "closed",
+          "queued",
+          "in-progress",
+          "done"
+        ],
+        "title": "IssueStage"
       },
       "JUnitReport": {
         "properties": {
@@ -20417,6 +20737,14 @@
             "title": "Quota Weight",
             "description": "Share of this provider's automation budget relative to other enabled repos.",
             "default": 1
+          },
+          "issue_check_retries": {
+            "type": "integer",
+            "maximum": 10.0,
+            "minimum": 0.0,
+            "title": "Issue Check Retries",
+            "description": "Extra implementation attempts after failed issue checks.",
+            "default": 0
           },
           "vouched_label": {
             "type": "string",

@@ -21942,6 +21942,35 @@
                 "hidden": true
               }
             },
+            "issue_generation": {
+              "anyOf": [
+                {
+                  "$ref": "#/$defs/IssueGeneration"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "default": null,
+              "x-ui": {
+                "hidden": true
+              }
+            },
+            "checked_sha": {
+              "anyOf": [
+                {
+                  "type": "string"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "default": null,
+              "title": "Checked Sha",
+              "x-ui": {
+                "hidden": true
+              }
+            },
             "agent_run_ids": {
               "items": {
                 "type": "string"
@@ -22187,6 +22216,29 @@
             "cwd"
           ],
           "title": "ClaudeProcess",
+          "type": "object"
+        },
+        "IssueGeneration": {
+          "properties": {
+            "repo": {
+              "title": "Repo",
+              "type": "string"
+            },
+            "number": {
+              "title": "Number",
+              "type": "integer"
+            },
+            "generation": {
+              "title": "Generation",
+              "type": "integer"
+            }
+          },
+          "required": [
+            "repo",
+            "number",
+            "generation"
+          ],
+          "title": "IssueGeneration",
           "type": "object"
         },
         "ProjectInsight": {
@@ -22512,6 +22564,35 @@
                     "hidden": true
                   }
                 },
+                "issue_generation": {
+                  "anyOf": [
+                    {
+                      "$ref": "#/$defs/IssueGeneration"
+                    },
+                    {
+                      "type": "null"
+                    }
+                  ],
+                  "default": null,
+                  "x-ui": {
+                    "hidden": true
+                  }
+                },
+                "checked_sha": {
+                  "anyOf": [
+                    {
+                      "type": "string"
+                    },
+                    {
+                      "type": "null"
+                    }
+                  ],
+                  "default": null,
+                  "title": "Checked Sha",
+                  "x-ui": {
+                    "hidden": true
+                  }
+                },
                 "agent_run_ids": {
                   "items": {
                     "type": "string"
@@ -22716,6 +22797,29 @@
                 "outcome"
               ],
               "title": "CheckOutcomeBrief",
+              "type": "object"
+            },
+            "IssueGeneration": {
+              "properties": {
+                "repo": {
+                  "title": "Repo",
+                  "type": "string"
+                },
+                "number": {
+                  "title": "Number",
+                  "type": "integer"
+                },
+                "generation": {
+                  "title": "Generation",
+                  "type": "integer"
+                }
+              },
+              "required": [
+                "repo",
+                "number",
+                "generation"
+              ],
+              "title": "IssueGeneration",
               "type": "object"
             },
             "Score": {
@@ -22974,6 +23078,35 @@
                     "hidden": true
                   }
                 },
+                "issue_generation": {
+                  "anyOf": [
+                    {
+                      "$ref": "#/$defs/IssueGeneration"
+                    },
+                    {
+                      "type": "null"
+                    }
+                  ],
+                  "default": null,
+                  "x-ui": {
+                    "hidden": true
+                  }
+                },
+                "checked_sha": {
+                  "anyOf": [
+                    {
+                      "type": "string"
+                    },
+                    {
+                      "type": "null"
+                    }
+                  ],
+                  "default": null,
+                  "title": "Checked Sha",
+                  "x-ui": {
+                    "hidden": true
+                  }
+                },
                 "agent_run_ids": {
                   "items": {
                     "type": "string"
@@ -23180,6 +23313,29 @@
               "title": "CheckOutcomeBrief",
               "type": "object"
             },
+            "IssueGeneration": {
+              "properties": {
+                "repo": {
+                  "title": "Repo",
+                  "type": "string"
+                },
+                "number": {
+                  "title": "Number",
+                  "type": "integer"
+                },
+                "generation": {
+                  "title": "Generation",
+                  "type": "integer"
+                }
+              },
+              "required": [
+                "repo",
+                "number",
+                "generation"
+              ],
+              "title": "IssueGeneration",
+              "type": "object"
+            },
             "Score": {
               "description": "Compliance checks passing out of applicable.",
               "properties": {
@@ -23233,6 +23389,31 @@
         "title": "Delegate issue to agent",
         "description": "The agent implements a GitHub issue on a worktree branch; checks run; the diff waits for review.",
         "input_schema": {
+          "$defs": {
+            "IssueGeneration": {
+              "properties": {
+                "repo": {
+                  "title": "Repo",
+                  "type": "string"
+                },
+                "number": {
+                  "title": "Number",
+                  "type": "integer"
+                },
+                "generation": {
+                  "title": "Generation",
+                  "type": "integer"
+                }
+              },
+              "required": [
+                "repo",
+                "number",
+                "generation"
+              ],
+              "title": "IssueGeneration",
+              "type": "object"
+            }
+          },
           "properties": {
             "project_id": {
               "title": "Project Id",
@@ -23246,6 +23427,20 @@
               "minimum": 1,
               "title": "Issue Number",
               "type": "integer"
+            },
+            "issue_generation": {
+              "anyOf": [
+                {
+                  "$ref": "#/$defs/IssueGeneration"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "default": null,
+              "x-ui": {
+                "hidden": true
+              }
             },
             "instructions": {
               "anyOf": [
@@ -23433,6 +23628,29 @@
               "title": "CheckOutcomeBrief",
               "type": "object"
             },
+            "IssueGeneration": {
+              "properties": {
+                "repo": {
+                  "title": "Repo",
+                  "type": "string"
+                },
+                "number": {
+                  "title": "Number",
+                  "type": "integer"
+                },
+                "generation": {
+                  "title": "Generation",
+                  "type": "integer"
+                }
+              },
+              "required": [
+                "repo",
+                "number",
+                "generation"
+              ],
+              "title": "IssueGeneration",
+              "type": "object"
+            },
             "Score": {
               "description": "Compliance checks passing out of applicable.",
               "properties": {
@@ -23554,6 +23772,35 @@
               ],
               "default": null,
               "title": "Job Id",
+              "x-ui": {
+                "hidden": true
+              }
+            },
+            "issue_generation": {
+              "anyOf": [
+                {
+                  "$ref": "#/$defs/IssueGeneration"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "default": null,
+              "x-ui": {
+                "hidden": true
+              }
+            },
+            "checked_sha": {
+              "anyOf": [
+                {
+                  "type": "string"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "default": null,
+              "title": "Checked Sha",
               "x-ui": {
                 "hidden": true
               }
@@ -23771,6 +24018,264 @@
         "query": true
       },
       {
+        "id": "issue-lifecycle",
+        "title": "Issue lifecycle",
+        "description": "The current local issue generation, approval, and work status.",
+        "input_schema": {
+          "properties": {
+            "project_id": {
+              "title": "Project Id",
+              "type": "string",
+              "x-ui": {
+                "bind": "project",
+                "hidden": true
+              }
+            },
+            "number": {
+              "minimum": 1,
+              "title": "Number",
+              "type": "integer",
+              "x-ui": {
+                "placeholder": "#"
+              }
+            }
+          },
+          "required": [
+            "project_id",
+            "number"
+          ],
+          "title": "IssueRef",
+          "type": "object"
+        },
+        "output_schema": {
+          "$defs": {
+            "IssueBrief": {
+              "properties": {
+                "number": {
+                  "title": "Number",
+                  "type": "integer"
+                },
+                "title": {
+                  "title": "Title",
+                  "type": "string"
+                },
+                "body": {
+                  "title": "Body",
+                  "type": "string"
+                },
+                "url": {
+                  "anyOf": [
+                    {
+                      "type": "string"
+                    },
+                    {
+                      "type": "null"
+                    }
+                  ],
+                  "default": null,
+                  "title": "Url"
+                }
+              },
+              "required": [
+                "number",
+                "title",
+                "body"
+              ],
+              "title": "IssueBrief",
+              "type": "object"
+            },
+            "IssueGeneration": {
+              "properties": {
+                "repo": {
+                  "title": "Repo",
+                  "type": "string"
+                },
+                "number": {
+                  "title": "Number",
+                  "type": "integer"
+                },
+                "generation": {
+                  "title": "Generation",
+                  "type": "integer"
+                }
+              },
+              "required": [
+                "repo",
+                "number",
+                "generation"
+              ],
+              "title": "IssueGeneration",
+              "type": "object"
+            },
+            "IssueLifecycle": {
+              "properties": {
+                "ref": {
+                  "$ref": "#/$defs/IssueGeneration"
+                },
+                "stage": {
+                  "$ref": "#/$defs/IssueStage"
+                },
+                "proposal": {
+                  "anyOf": [
+                    {
+                      "$ref": "#/$defs/IssueProposal"
+                    },
+                    {
+                      "type": "null"
+                    }
+                  ],
+                  "default": null
+                },
+                "approval": {
+                  "anyOf": [
+                    {
+                      "enum": [
+                        "maintainer",
+                        "owner",
+                        "vouch"
+                      ],
+                      "type": "string"
+                    },
+                    {
+                      "type": "null"
+                    }
+                  ],
+                  "default": null,
+                  "title": "Approval"
+                },
+                "vouch_key": {
+                  "anyOf": [
+                    {
+                      "type": "string"
+                    },
+                    {
+                      "type": "null"
+                    }
+                  ],
+                  "default": null,
+                  "title": "Vouch Key"
+                },
+                "job_id": {
+                  "anyOf": [
+                    {
+                      "type": "string"
+                    },
+                    {
+                      "type": "null"
+                    }
+                  ],
+                  "default": null,
+                  "title": "Job Id"
+                },
+                "branch_run_id": {
+                  "anyOf": [
+                    {
+                      "type": "integer"
+                    },
+                    {
+                      "type": "null"
+                    }
+                  ],
+                  "default": null,
+                  "title": "Branch Run Id"
+                },
+                "attempts": {
+                  "default": 0,
+                  "title": "Attempts",
+                  "type": "integer"
+                },
+                "failure": {
+                  "anyOf": [
+                    {
+                      "type": "string"
+                    },
+                    {
+                      "type": "null"
+                    }
+                  ],
+                  "default": null,
+                  "title": "Failure"
+                }
+              },
+              "required": [
+                "ref",
+                "stage"
+              ],
+              "title": "IssueLifecycle",
+              "type": "object"
+            },
+            "IssueProposal": {
+              "description": "A disposition bound to the generation under investigation.",
+              "properties": {
+                "summary": {
+                  "minLength": 1,
+                  "title": "Summary",
+                  "type": "string"
+                },
+                "disposition": {
+                  "enum": [
+                    "triage",
+                    "close"
+                  ],
+                  "title": "Disposition",
+                  "type": "string"
+                }
+              },
+              "required": [
+                "summary",
+                "disposition"
+              ],
+              "title": "IssueProposal",
+              "type": "object"
+            },
+            "IssueStage": {
+              "enum": [
+                "untrusted",
+                "investigating",
+                "proposed",
+                "triaged",
+                "closed",
+                "queued",
+                "in-progress",
+                "done"
+              ],
+              "title": "IssueStage",
+              "type": "string"
+            }
+          },
+          "properties": {
+            "lifecycle": {
+              "anyOf": [
+                {
+                  "$ref": "#/$defs/IssueLifecycle"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "default": null
+            },
+            "issue": {
+              "anyOf": [
+                {
+                  "$ref": "#/$defs/IssueBrief"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "default": null
+            }
+          },
+          "title": "IssueLifecycleResult",
+          "type": "object"
+        },
+        "long_running": false,
+        "danger": false,
+        "confirm": false,
+        "query": true
+      },
+      {
         "id": "merge-branch",
         "title": "Merge",
         "description": "Fast-forward the base branch to this work, when it is clean; otherwise keep the branch.",
@@ -23903,6 +24408,29 @@
               "title": "CheckOutcomeBrief",
               "type": "object"
             },
+            "IssueGeneration": {
+              "properties": {
+                "repo": {
+                  "title": "Repo",
+                  "type": "string"
+                },
+                "number": {
+                  "title": "Number",
+                  "type": "integer"
+                },
+                "generation": {
+                  "title": "Generation",
+                  "type": "integer"
+                }
+              },
+              "required": [
+                "repo",
+                "number",
+                "generation"
+              ],
+              "title": "IssueGeneration",
+              "type": "object"
+            },
             "Score": {
               "description": "Compliance checks passing out of applicable.",
               "properties": {
@@ -24024,6 +24552,35 @@
               ],
               "default": null,
               "title": "Job Id",
+              "x-ui": {
+                "hidden": true
+              }
+            },
+            "issue_generation": {
+              "anyOf": [
+                {
+                  "$ref": "#/$defs/IssueGeneration"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "default": null,
+              "x-ui": {
+                "hidden": true
+              }
+            },
+            "checked_sha": {
+              "anyOf": [
+                {
+                  "type": "string"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "default": null,
+              "title": "Checked Sha",
               "x-ui": {
                 "hidden": true
               }
@@ -24358,6 +24915,29 @@
               "title": "CheckOutcomeBrief",
               "type": "object"
             },
+            "IssueGeneration": {
+              "properties": {
+                "repo": {
+                  "title": "Repo",
+                  "type": "string"
+                },
+                "number": {
+                  "title": "Number",
+                  "type": "integer"
+                },
+                "generation": {
+                  "title": "Generation",
+                  "type": "integer"
+                }
+              },
+              "required": [
+                "repo",
+                "number",
+                "generation"
+              ],
+              "title": "IssueGeneration",
+              "type": "object"
+            },
             "Score": {
               "description": "Compliance checks passing out of applicable.",
               "properties": {
@@ -24479,6 +25059,35 @@
               ],
               "default": null,
               "title": "Job Id",
+              "x-ui": {
+                "hidden": true
+              }
+            },
+            "issue_generation": {
+              "anyOf": [
+                {
+                  "$ref": "#/$defs/IssueGeneration"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "default": null,
+              "x-ui": {
+                "hidden": true
+              }
+            },
+            "checked_sha": {
+              "anyOf": [
+                {
+                  "type": "string"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "default": null,
+              "title": "Checked Sha",
               "x-ui": {
                 "hidden": true
               }
@@ -34167,6 +34776,14 @@
               "title": "Quota Weight",
               "type": "integer"
             },
+            "issue_check_retries": {
+              "default": 0,
+              "description": "Extra implementation attempts after failed issue checks.",
+              "maximum": 10,
+              "minimum": 0,
+              "title": "Issue Check Retries",
+              "type": "integer"
+            },
             "vouched_label": {
               "default": "vouched",
               "description": "GitHub label marking an issue or PR as approved for automated pickup.",
@@ -34460,6 +35077,18 @@
             "ContentEdit": {
               "description": "One recorded edit from GitHub GraphQL `userContentEdits`.",
               "properties": {
+                "id": {
+                  "anyOf": [
+                    {
+                      "type": "string"
+                    },
+                    {
+                      "type": "null"
+                    }
+                  ],
+                  "default": null,
+                  "title": "Id"
+                },
                 "editor": {
                   "anyOf": [
                     {
@@ -34751,6 +35380,18 @@
             "ContentEdit": {
               "description": "One recorded edit from GitHub GraphQL `userContentEdits`.",
               "properties": {
+                "id": {
+                  "anyOf": [
+                    {
+                      "type": "string"
+                    },
+                    {
+                      "type": "null"
+                    }
+                  ],
+                  "default": null,
+                  "title": "Id"
+                },
                 "editor": {
                   "anyOf": [
                     {

@@ -259,6 +259,8 @@ _COMMON_TIMELINE_FRAGMENTS = f"""
 """
 
 _COMMON_VOUCH_FIELDS = f"""
+  id
+  lastEditedAt
   number
   state
   title
@@ -272,8 +274,10 @@ _COMMON_VOUCH_FIELDS = f"""
     nodes {{ name }}
   }}
   userContentEdits(first: 50) {{
+    totalCount
     pageInfo {{ hasNextPage }}
     nodes {{
+      id
       editedAt
       editor {{ {_ACTOR_FIELDS} }}
     }}
@@ -304,9 +308,13 @@ query($owner: String!, $name: String!, $number: Int!) {{
     nameWithOwner
     subject: issue(number: $number) {{
       {_COMMON_VOUCH_FIELDS}
-      timelineItems(last: 100, itemTypes: [LABELED_EVENT, UNLABELED_EVENT, RENAMED_TITLE_EVENT]) {{
+      timelineItems(last: 100, itemTypes: [LABELED_EVENT, UNLABELED_EVENT, RENAMED_TITLE_EVENT, REOPENED_EVENT]) {{
+        totalCount
         pageInfo {{ hasPreviousPage }}
-        nodes {{ {_COMMON_TIMELINE_FRAGMENTS} }}
+        nodes {{
+          {_COMMON_TIMELINE_FRAGMENTS}
+          ... on ReopenedEvent {{ id createdAt }}
+        }}
       }}
     }}
   }}
@@ -362,6 +370,7 @@ _TIMELINE_KIND_MAP = {
     "LabeledEvent": "labeled",
     "UnlabeledEvent": "unlabeled",
     "RenamedTitleEvent": "renamed",
+    "ReopenedEvent": "reopened",
     "PullRequestCommit": "committed",
     "HeadRefForcePushedEvent": "head_ref_force_pushed",
     "HeadRefRestoredEvent": "head_ref_restored",
@@ -454,6 +463,7 @@ async def fetch_vouch_subject(
     if node.user_content_edits is not None:
         edits = tuple(
             ContentEdit(
+                id=edit.id,
                 editor=edit.editor.normalized_login if edit.editor is not None else None,
                 editor_id=edit.editor.database_id if edit.editor is not None else None,
                 edited_at=edit.edited_at,
@@ -513,6 +523,10 @@ async def fetch_vouch_subject(
 
     return VouchSubject(
         number=node.number,
+        node_id=node.id,
+        last_edited_at=node.last_edited_at,
+        edit_count=node.user_content_edits.total_count if node.user_content_edits is not None else None,
+        timeline_count=node.timeline_items.total_count,
         state=node.state.lower(),
         is_pull_request=is_pull_request,
         title=node.title,

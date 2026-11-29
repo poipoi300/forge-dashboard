@@ -2,41 +2,47 @@
 
 from __future__ import annotations
 
+from collections.abc import Awaitable, Callable
 from typing import Protocol
 
-from forge_dashboard.github.models import (
-    CreatePullRequestInput,
-    GitHubIssueDetail,
-    GitHubPull,
-    GitHubRepoInfo,
-    IssueRef,
-)
-from forge_dashboard.services.agents import IssueBrief
+from forge_dashboard.github.models import CreatePullRequestInput, GitHubPull, GitHubRepoInfo
 
 
 class GitHubCalls(Protocol):
     """The part of `GitHubService` the bridge uses."""
 
-    async def issue(self, request: IssueRef) -> GitHubIssueDetail: ...
-
-    async def create_pull_request(self, request: CreatePullRequestInput) -> GitHubPull: ...
+    async def open_pull_request_for_branch(
+        self,
+        request: CreatePullRequestInput,
+        *,
+        expected_repo: str | None = None,
+        before_write: Callable[[], Awaitable[None]] | None = None,
+    ) -> GitHubPull: ...
 
     def repo_info(self, project_id: str) -> GitHubRepoInfo | None: ...
 
 
 class GitHubBridge:
-    """Implements the agents service's `IssueSource` and `PullRequestOpener`, and the forks parent lookup."""
+    """Implements the agents service's `PullRequestOpener` and the forks parent lookup."""
 
     def __init__(self, github: GitHubCalls) -> None:
         self._github = github
 
-    async def issue_brief(self, project_id: str, number: int) -> IssueBrief:
-        detail = await self._github.issue(IssueRef(project_id=project_id, number=number))
-        return IssueBrief(number=number, title=detail.issue.title, body=detail.body, url=detail.issue.html_url)
-
-    async def open_pull_request(self, project_id: str, head: str, base: str, title: str, body: str) -> str:
-        pull = await self._github.create_pull_request(
-            CreatePullRequestInput(project_id=project_id, head=head, base=base, title=title, body=body)
+    async def open_pull_request(
+        self,
+        project_id: str,
+        head: str,
+        base: str,
+        title: str,
+        body: str,
+        *,
+        expected_repo: str | None = None,
+        before_write: Callable[[], Awaitable[None]] | None = None,
+    ) -> str:
+        pull = await self._github.open_pull_request_for_branch(
+            CreatePullRequestInput(project_id=project_id, head=head, base=base, title=title, body=body),
+            expected_repo=expected_repo,
+            before_write=before_write,
         )
         return pull.html_url
 

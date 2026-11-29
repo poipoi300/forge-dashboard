@@ -203,6 +203,19 @@ to their section.
   at least the reserve when a feed rounds or delays usage. Limits govern
   dashboard dispatch using these estimates, and provider usage is shared
   with interactive sessions.
+- **Issue approval belongs to a local generation.** The ledger uses the
+  canonical GitHub repository and issue number. GitHub edit IDs and timeline
+  events record changes even when an issue returns to its earlier text or
+  labels. Opening an issue in the dashboard records the generation shown at
+  delegation confirmation. Manual approval and verified vouches share one
+  dispatch slot. The `queue-issue` policy also queues maintainers' own issues
+  for delegation, excluding issues created through the dashboard write
+  broker. Maintainers can dispatch those queued issues in the Issues tab.
+  The `issue_check_retries` repository setting limits extra implementation
+  attempts on the same worktree after check failures. The branch can land
+  only after checks pass and the generation is still current. A local
+  fast-forward or a merged PR for the checked commit marks the issue done.
+  The ledger never writes issue labels to GitHub.
 - **Vouched pickup fails closed against post-vouch tampering.**
   `fetch_vouch_subject` reads issue/PR content, labels, timeline events
   (including PR commits and head/base mutations), GraphQL `userContentEdits`

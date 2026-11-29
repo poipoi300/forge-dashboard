@@ -35,6 +35,7 @@ const COMMENT = "/api/services/github/actions/comment" as const;
 const SET_LABELS = "/api/services/github/actions/set-labels" as const;
 const CLOSE_ISSUE = "/api/services/github/actions/close-issue" as const;
 const REOPEN_ISSUE = "/api/services/github/actions/reopen-issue" as const;
+const LIFECYCLE = "/api/services/agents/actions/issue-lifecycle" as const;
 const DELEGATE = "/api/services/agents/actions/delegate-issue" as const;
 
 const DEFAULT_QUERY = {
@@ -46,6 +47,23 @@ const DEFAULT_QUERY = {
   limit: 50,
 };
 
+function trackedIssue(number: number) {
+  return {
+    lifecycle: {
+      ref: { repo: "acme/alpha", number, generation: 1 },
+      stage: "untrusted" as const,
+      proposal: null,
+      approval: null,
+      vouch_key: null,
+      job_id: null,
+      branch_run_id: null,
+      attempts: 0,
+      failure: null,
+    },
+    issue: null,
+  };
+}
+
 function mockIssues(
   issues: ReturnType<typeof makeIssue>[] = [],
   pulls: ReturnType<typeof makePull>[] = [],
@@ -53,7 +71,8 @@ function mockIssues(
 ): MockApi {
   return mockApi()
     .action(ISSUES, { repo: "acme/alpha", issues, truncated })
-    .action(PULLS, { repo: "acme/alpha", pulls });
+    .action(PULLS, { repo: "acme/alpha", pulls })
+    .action(LIFECYCLE, ({ number }) => trackedIssue(number));
 }
 
 function renderIssues(subject: ProjectSummary = makeGithubProject("alpha")) {
@@ -415,6 +434,57 @@ describe("IssuesTab issue detail", () => {
     expect(await screen.findByText("Reopen issue: done")).toBeTruthy();
   });
 
+  test("shows the local stage and check failure on a triaged issue", async () => {
+    const current = trackedIssue(7);
+    mockDetail().action(LIFECYCLE, {
+      ...current,
+      lifecycle: { ...current.lifecycle, stage: "triaged", failure: "checks failing: Fix gate" },
+    });
+    const { user } = renderIssues();
+    const detail = await openIssue(user, "Crash on start");
+    expect(await detail.findByText("triaged")).toBeTruthy();
+    expect(detail.getByText("checks failing: Fix gate")).toBeTruthy();
+  });
+
+  test("requires verifiable issue history before offering delegation", async () => {
+    mockDetail().action(LIFECYCLE, { lifecycle: null, issue: null });
+    const { user } = renderIssues();
+    const detail = await openIssue(user, "Crash on start");
+    expect(await detail.findByText(/Connect GitHub to verify issue edit history/)).toBeTruthy();
+    expect(
+      (detail.getByRole("button", { name: "Delegate to agent" }) as HTMLButtonElement).disabled,
+    ).toBe(true);
+  });
+
+  test("shows the content bound to approval while the GitHub detail refreshes", async () => {
+    mockDetail().action(LIFECYCLE, {
+      ...trackedIssue(7),
+      issue: { number: 7, title: "Verified issue title", body: "Verified issue body", url: null },
+    });
+    const { user } = renderIssues();
+    const detail = await openIssue(user, "Crash on start");
+    expect(await detail.findByRole("heading", { name: /Verified issue title/ })).toBeTruthy();
+    expect(detail.getByText("Verified issue body")).toBeTruthy();
+  });
+
+  test("blocks delegation when the detail and approval refer to different repositories", async () => {
+    mockDetail().action(LIFECYCLE, {
+      ...trackedIssue(7),
+      issue: {
+        number: 7,
+        title: "Another issue",
+        body: "",
+        url: "https://github.com/acme/other/issues/7",
+      },
+    });
+    const { user } = renderIssues();
+    const detail = await openIssue(user, "Crash on start");
+    expect(await detail.findByText("Refresh the issue after its repository changes.")).toBeTruthy();
+    expect(
+      (detail.getByRole("button", { name: "Delegate to agent" }) as HTMLButtonElement).disabled,
+    ).toBe(true);
+  });
+
   test("delegates the issue to an agent with optional instructions after confirmation", async () => {
     const api = mockDetail().action(DELEGATE, {
       job_id: "job-5",
@@ -432,6 +502,7 @@ describe("IssuesTab issue detail", () => {
     expect(api.sent(DELEGATE)[0]).toEqual({
       project_id: "alpha",
       issue_number: 7,
+      issue_generation: { repo: "acme/alpha", number: 7, generation: 1 },
       instructions: "Keep it small.",
     });
     expect(await screen.findByText("Started: Delegate #7")).toBeTruthy();

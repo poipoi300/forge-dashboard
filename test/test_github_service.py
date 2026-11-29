@@ -1442,6 +1442,42 @@ async def test_a_pull_request_can_name_its_base(
     assert sent_json(create)["base"] == "release" and repo_route.call_count == 0
 
 
+async def test_only_the_checked_head_of_a_merged_pull_counts_as_landed(
+    harness: Harness, hello: ProjectRecord, router: respx.MockRouter
+) -> None:
+    harness.projects._records[hello.id] = hello
+    harness.auth.auth = SIGNED_IN
+    payload = {**pull_json(16, SHA_A), "merged": True, "state": "closed"}
+    router.get(f"{REPO_PATH.lower()}/pulls/16").respond(200, json=payload)
+    url = str(payload["html_url"])
+    repo = await harness.github.issue_repository("hello")
+    assert not await harness.github.issue_pull_landed(
+        "hello", repo, "https://github.com/other/r/pull/16", SHA_A, "main"
+    )
+    assert await harness.github.issue_pull_landed("hello", repo, url, SHA_A, "main")
+    assert not await harness.github.issue_pull_landed("hello", repo, url, SHA_B, "main")
+
+    with pytest.raises(ActionError, match="Pull request destination differs"):
+        await harness.github.open_pull_request_for_branch(
+            CreatePullRequestInput(project_id="hello", head="topic", base="main", title="Do not open"),
+            expected_repo="other/r",
+        )
+
+    checked = False
+
+    async def before_write() -> None:
+        nonlocal checked
+        checked = True
+
+    router.post(f"{REPO_PATH}/pulls").respond(201, json=payload)
+    await harness.github.open_pull_request_for_branch(
+        CreatePullRequestInput(project_id="hello", head="topic", base="main", title="Checked"),
+        expected_repo=repo,
+        before_write=before_write,
+    )
+    assert checked
+
+
 async def test_github_rejecting_a_write_surfaces_its_reason(
     harness: Harness, hello: ProjectRecord, router: respx.MockRouter
 ) -> None:

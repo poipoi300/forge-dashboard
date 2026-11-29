@@ -17,7 +17,7 @@ from pydantic import BaseModel, ConfigDict, Field, field_validator
 _WRITE_MARKER = re.compile(r"\n\n<!-- forge-dashboard-write:[0-9a-f]{64} -->\s*$")
 
 
-def _display_body(value: str | None) -> str | None:
+def display_issue_body(value: str | None) -> str | None:
     return None if value is None else _WRITE_MARKER.sub("", value)
 
 
@@ -73,7 +73,7 @@ class IssuePayload(Payload):
     created_at: datetime
     updated_at: datetime
     pull_request: dict[str, object] | None = None
-    _strip_marker = field_validator("body", mode="after")(_display_body)
+    _strip_marker = field_validator("body", mode="after")(display_issue_body)
 
     @property
     def is_pull_request(self) -> bool:
@@ -90,7 +90,7 @@ class CommentPayload(Payload):
     body: str | None = None
     html_url: str
     created_at: datetime
-    _strip_marker = field_validator("body", mode="after")(_display_body)
+    _strip_marker = field_validator("body", mode="after")(display_issue_body)
 
 
 class GraphQLActorPayload(Payload):
@@ -114,11 +114,13 @@ class BackwardPageInfoPayload(Payload):
 
 
 class ContentEditNodePayload(Payload):
+    id: str | None = None
     edited_at: datetime = Field(alias="editedAt")
     editor: GraphQLActorPayload | None = None
 
 
 class ContentEditConnectionPayload(Payload):
+    total_count: int | None = Field(None, alias="totalCount")
     page_info: ForwardPageInfoPayload = Field(alias="pageInfo")
     nodes: list[ContentEditNodePayload]
 
@@ -145,6 +147,7 @@ class VouchTimelineNodePayload(Payload):
 
 
 class VouchTimelineConnectionPayload(Payload):
+    total_count: int | None = Field(None, alias="totalCount")
     page_info: BackwardPageInfoPayload = Field(alias="pageInfo")
     nodes: list[VouchTimelineNodePayload]
 
@@ -182,6 +185,8 @@ class VouchReviewConnectionPayload(Payload):
 
 
 class VouchSubjectNodePayload(Payload):
+    id: str | None = None
+    last_edited_at: datetime | None = Field(None, alias="lastEditedAt")
     number: int
     state: str
     title: str
@@ -217,6 +222,7 @@ class PullPayload(Payload):
     title: str
     state: str
     draft: bool = False
+    merged: bool = False
     user: UserPayload | None = None
     html_url: str
     created_at: datetime

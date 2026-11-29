@@ -85,6 +85,9 @@ class RepoAutomationPolicy(BaseModel):
     quota_weight: int = Field(
         1, ge=0, strict=True, description="Share of this provider's automation budget relative to other enabled repos."
     )
+    issue_check_retries: int = Field(
+        0, ge=0, le=10, strict=True, description="Extra implementation attempts after failed issue checks."
+    )
     vouched_label: GitHubLabel = Field(
         "vouched",
         title="Vouched label",

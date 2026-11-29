@@ -22,6 +22,21 @@ function IssueDetail({ projectId, number }: { projectId: string; number: number 
     { project_id: projectId, number },
     { follow: ["github"] },
   );
+  const tracking = useAction(
+    "/api/services/agents/actions/issue-lifecycle",
+    { project_id: projectId, number },
+    { follow: ["agents", "github"] },
+  );
+  const lifecycle = tracking.data?.lifecycle;
+  const trackingError =
+    tracking.error?.message ??
+    (tracking.isSuccess && !lifecycle
+      ? "Connect GitHub to verify issue edit history before delegating."
+      : null);
+  const tracked = tracking.data?.issue;
+  const repositoryChanged =
+    tracked?.url != null && detail.data != null && tracked.url !== detail.data.issue.html_url;
+  const approvedContent = repositoryChanged ? null : tracked;
   const context = { projectId };
   return (
     <QueryState query={detail} rows={6}>
@@ -29,13 +44,18 @@ function IssueDetail({ projectId, number }: { projectId: string; number: number 
         <article className="flex flex-col gap-3 rounded-md border border-rule bg-surface p-4">
           <header className="flex flex-col gap-1">
             <h3 className="text-base font-semibold">
-              {data.issue.title}{" "}
+              {approvedContent?.title ?? data.issue.title}{" "}
               <span className="font-normal text-ink-3">#{data.issue.number}</span>
             </h3>
             <div className="flex flex-wrap items-center gap-2 text-xs text-ink-3">
               <StatusMark tone={data.issue.state === "open" ? "good" : "neutral"}>
                 {data.issue.state}
               </StatusMark>
+              {lifecycle && !["untrusted", "closed"].includes(lifecycle.stage) ? (
+                <StatusMark tone={lifecycle.stage === "done" ? "good" : "info"}>
+                  {lifecycle.stage.replace("-", " ")}
+                </StatusMark>
+              ) : null}
               <span>
                 {data.issue.author ?? "someone"} opened <RelativeTime at={data.issue.created_at} />
               </span>
@@ -96,7 +116,16 @@ function IssueDetail({ projectId, number }: { projectId: string; number: number 
               service="agents"
               action="delegate-issue"
               context={context}
-              input={{ issue_number: number }}
+              input={{ issue_number: number, issue_generation: lifecycle?.ref }}
+              disabled={
+                !lifecycle ||
+                repositoryChanged ||
+                data.issue.state !== "open" ||
+                ["closed", "done", "in-progress", "investigating", "proposed"].includes(
+                  lifecycle.stage,
+                ) ||
+                (lifecycle.stage === "queued" && Boolean(lifecycle.job_id))
+              }
               size="xs"
               variant="default"
               icon={<Bot />}
@@ -104,8 +133,14 @@ function IssueDetail({ projectId, number }: { projectId: string; number: number 
               title="Run the agent on a branch in an isolated worktree; you review the branch before anything merges"
             />
           </div>
-          {data.body ? (
-            <Markdown>{data.body}</Markdown>
+          {trackingError || lifecycle?.failure ? (
+            <p className="text-xs text-ink-3">{trackingError || lifecycle?.failure}</p>
+          ) : null}
+          {repositoryChanged ? (
+            <p className="text-xs text-ink-3">Refresh the issue after its repository changes.</p>
+          ) : null}
+          {(approvedContent?.body ?? data.body) ? (
+            <Markdown>{approvedContent?.body ?? data.body}</Markdown>
           ) : (
             <p className="text-sm text-ink-3">No description.</p>
           )}

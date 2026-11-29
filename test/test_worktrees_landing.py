@@ -174,6 +174,22 @@ async def test_land_follows_a_clean_checkout_by_fast_forward(tmp_path: Path, git
     assert (repo / "added.txt").is_file()
 
 
+async def test_land_keeps_the_newly_checked_out_branch_during_preflight(tmp_path: Path, git: Git) -> None:
+    repo, new_sha = landing_fixture(tmp_path, git)
+    git(repo, "branch", "other", "main")
+    original = git(repo, "rev-parse", "other")
+
+    async def switch_checkout() -> None:
+        git(repo, "switch", "other")
+
+    landed = await landing.land(repo, "main", new_sha, before_write=switch_checkout)
+
+    assert (landed.outcome, landed.checkout) == ("updated", None)
+    assert git(repo, "rev-parse", "main") == new_sha
+    assert git(repo, "rev-parse", "other") == original
+    assert not (repo / "added.txt").exists()
+
+
 async def test_land_parks_a_checkout_with_local_changes(tmp_path: Path, git: Git) -> None:
     repo, new_sha = landing_fixture(tmp_path, git)
     (repo / "shared.txt").write_text("my edit\n", encoding="utf-8")

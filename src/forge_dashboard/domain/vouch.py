@@ -67,6 +67,7 @@ class ContentEdit(BaseModel):
 
     model_config = ConfigDict(frozen=True)
 
+    id: str | None = None
     editor: str | None = None
     editor_id: int | None = None
     edited_at: datetime
@@ -106,6 +107,10 @@ class VouchSubject(BaseModel):
     model_config = ConfigDict(frozen=True)
 
     number: int
+    node_id: str | None = None
+    last_edited_at: datetime | None = None
+    edit_count: int | None = None
+    timeline_count: int | None = None
     state: str = "open"
     is_pull_request: bool = False
     title: str

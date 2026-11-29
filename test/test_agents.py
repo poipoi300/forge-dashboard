@@ -8,7 +8,8 @@ import socket
 import sys
 import threading
 import time
-from collections.abc import AsyncIterator, Callable
+from collections.abc import AsyncIterator, Awaitable, Callable
+from datetime import UTC, datetime
 from pathlib import Path
 from typing import cast
 
@@ -19,24 +20,29 @@ from pydantic import JsonValue
 from respx import MockRouter
 from testing_support import FAKE_HARNESS, fake_harness_config, wait_for
 
-from forge_dashboard import gitops, worktrees
-from forge_dashboard.branchwork import INTERRUPTED, BranchReview, BranchRunState
+from forge_dashboard import gitops, worktrees, write_broker
+from forge_dashboard.branchwork import INTERRUPTED, BranchReview, BranchRun, BranchRunState
 from forge_dashboard.core.paths import DataPaths
 from forge_dashboard.core.runtime import Runtime
-from forge_dashboard.core.service import ActionError, NoInput, ProjectRef
+from forge_dashboard.core.service import ActionError, JobRef, NoInput, ProjectRef
 from forge_dashboard.domain import claude_sessions, harness
 from forge_dashboard.domain.admission import SOURCES, ProviderRoute, QuotaPolicy, QuotaSnapshot, QuotaWindow
 from forge_dashboard.domain.harness import HarnessConfig, RunKindSettings
+from forge_dashboard.domain.issue_lifecycle import IssueGeneration, IssueProposal, IssueStage
+from forge_dashboard.domain.vouch import ContentEdit, TimelineEvent, VouchSubject
+from forge_dashboard.github.fetch import RepoSnapshot
+from forge_dashboard.github.models import IssueRef
+from forge_dashboard.github.payloads import IssuePayload, RepoPayload
 from forge_dashboard.process import sandbox, tree
 from forge_dashboard.process.delegate_model import KEY_ENV
 from forge_dashboard.services.agents import (
+    AgentRun,
     AgentsConfig,
     AgentsService,
     BranchRunInput,
     BranchRunsInput,
     DelegateInput,
     Delegation,
-    IssueBrief,
     OpenPrInput,
     RunsInput,
     TranscriptInput,
@@ -131,13 +137,55 @@ def test_stream_json_records_become_readable_log_lines() -> None:
 class FakeGitHub:
     def __init__(self) -> None:
         self.pulls: list[tuple[str, str, str, str]] = []
+        self.repo = "o/r"
         self.issue_title = "Add a greeting"
         self.issue_body = "Say hello."
+        self.author = "contributor"
+        self.labels: tuple[str, ...] = ("maintainer-label",)
+        self.remote_state = "open"
+        self.edits: tuple[ContentEdit, ...] | None = ()
+        self.timeline: tuple[TimelineEvent, ...] = ()
+        self.landed_sha: str | None = None
 
-    async def issue_brief(self, project_id: str, number: int) -> IssueBrief:
-        return IssueBrief(number=number, title=self.issue_title, body=self.issue_body, url=None)
+    async def issue_repository(self, project_id: str) -> str:
+        return self.repo
 
-    async def open_pull_request(self, project_id: str, head: str, base: str, title: str, body: str) -> str:
+    async def issue_snapshot(
+        self, project_id: str, number: int, *, expected_repo: str | None = None, essential: bool = True
+    ) -> tuple[str, VouchSubject]:
+        if expected_repo is not None and expected_repo != self.repo:
+            raise ActionError("origin changed", 409)
+        created = datetime(2026, 1, 1, tzinfo=UTC)
+        return self.repo, VouchSubject(
+            number=number,
+            node_id=f"I_{self.repo}_{number}",
+            title=self.issue_title,
+            body=self.issue_body,
+            author=self.author,
+            state=self.remote_state,
+            labels=self.labels,
+            created_at=created,
+            updated_at=created,
+            edits=self.edits,
+            timeline=self.timeline,
+        )
+
+    async def issue_pull_landed(self, project_id: str, repo: str, pull_url: str, source_sha: str, base: str) -> bool:
+        return self.landed_sha == source_sha
+
+    async def open_pull_request(
+        self,
+        project_id: str,
+        head: str,
+        base: str,
+        title: str,
+        body: str,
+        *,
+        expected_repo: str | None = None,
+        before_write: Callable[[], Awaitable[None]] | None = None,
+    ) -> str:
+        if before_write is not None:
+            await before_write()
         self.pulls.append((project_id, head, base, title))
         return f"https://github.com/o/r/pull/{len(self.pulls)}"
 
@@ -432,12 +480,12 @@ async def test_open_pr_pushes_the_branch_and_records_the_url(
     remote = git.init(tmp_path / "remote.git", bare=True)
     git(alpha, "remote", "add", "origin", str(remote))
     await discovery.add_project(PathInput(path=str(alpha)))
-    await jobs.wait((await agents.delegate_issue(DelegateInput(project_id="alpha", issue_number=3))).job_id)
+    await jobs.wait((await agents.update_dependencies(UpdateDepsInput(project_id="alpha"))).job_id)
     [run] = (await agents.branch_runs(BranchRunsInput(project_id="alpha"))).runs
     opened = await agents.open_pr(OpenPrInput(run_id=run.id))
     assert opened.state is BranchRunState.PR_OPENED and opened.pr_url == "https://github.com/o/r/pull/1"
     assert git(remote, "branch", "--list", run.branch).strip() == run.branch
-    assert github.pulls == [("alpha", run.branch, "main", "Issue #3: Add a greeting")]
+    assert github.pulls == [("alpha", run.branch, "main", "Update dependencies")]
 
 
 async def test_failed_and_missing_harness_runs_are_recorded(
@@ -505,6 +553,421 @@ async def test_worktree_commits_use_the_repo_identity_or_the_dashboards(tmp_path
 
 
 AgentsEnv = tuple[AgentsService, ProjectsService, DiscoveryService, JobsService, FakeGitHub, Runtime]
+
+
+async def choose_issue(agents: AgentsService, number: int = 7) -> IssueRef:
+    request = IssueRef(project_id="alpha", number=number)
+    result = await agents.issue_lifecycle(request)
+    assert result.lifecycle is not None and result.lifecycle.stage is IssueStage.UNTRUSTED
+    return request
+
+
+def pinned_approval(generation: int) -> DelegateInput:
+    return DelegateInput(
+        project_id="alpha",
+        issue_number=7,
+        issue_generation=IssueGeneration(repo="o/r", number=7, generation=generation),
+    )
+
+
+async def test_approval_for_one_origin_cannot_dispatch_another(
+    agents_env: AgentsEnv, make_project: Callable[..., Path]
+) -> None:
+    agents, _projects, discovery, _jobs, github, _runtime = agents_env
+    await discovery.add_project(PathInput(path=str(make_project("Alpha"))))
+    issue = await choose_issue(agents)
+    old = (await agents.issue_lifecycle(issue)).lifecycle
+    assert old is not None and old.ref.repo == "o/r" and old.ref.generation == 1
+    github.repo = "o/another-repo"
+    with pytest.raises(ActionError, match="changed since generation 1"):
+        await agents.delegate_issue(pinned_approval(1))
+    new = (await agents.issue_lifecycle(issue)).lifecycle
+    assert new is not None and new.stage is IssueStage.UNTRUSTED and new.ref.generation == 1
+
+
+async def configure_issue_policy(runtime: Runtime, *, retries: int = 0, queue: bool = False) -> RepoAutomationPolicy:
+    policy = RepoAutomationPolicy(
+        repo="o/r",
+        owner="owner",
+        provider_route="codex",
+        enabled=True,
+        issue_check_retries=retries,
+        automatic_actions=("queue-issue",) if queue else (),
+    )
+    automation = runtime.services["automation"]
+    assert isinstance(automation, AutomationService)
+    await automation.update_config(AutomationConfig(repositories=(policy,)))
+    return policy
+
+
+async def test_issue_branch_reaches_advisory_review_after_checks(
+    agents_env: AgentsEnv,
+    make_project: Callable[..., Path],
+    git: Git,
+    isolated_harness: None,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    agents, _projects, discovery, jobs, _github, runtime = agents_env
+    repo = make_project("Alpha")
+    git(repo, "remote", "add", "origin", "https://github.com/o/r.git")
+    await discovery.add_project(PathInput(path=str(repo)))
+    automation = cast(AutomationService, runtime.services["automation"])
+    policy = RepoAutomationPolicy(
+        repo="o/r",
+        owner="owner",
+        provider_route="codex",
+        enabled=True,
+        automatic_actions=("review-branch",),
+    )
+    await automation.update_config(AutomationConfig(repositories=(policy,)))
+    submitted: list[BranchRun] = []
+
+    async def record_review(run: BranchRun, *, automatic: bool) -> JobRef:
+        assert automatic
+        submitted.append(run)
+        return JobRef(job_id="fixture-review", kind="agents.review", title="Review")
+
+    monkeypatch.setattr(agents, "_submit_review", record_review)
+    completed = await jobs.wait((await agents.delegate_issue(pinned_approval(1))).job_id)
+    assert completed.status is JobStatus.ATTENTION
+    [reviewed] = submitted
+    assert reviewed.state is BranchRunState.READY and reviewed.issue_generation == pinned_approval(1).issue_generation
+    assert reviewed.checked_sha == git(repo, "rev-parse", reviewed.branch)
+
+
+@pytest.mark.parametrize("passes_on_retry", [True, False])
+async def test_issue_checks_retry_once_and_gate_landing(
+    agents_env: AgentsEnv,
+    make_project: Callable[..., Path],
+    git: Git,
+    isolated_harness: None,
+    passes_on_retry: bool,
+) -> None:
+    agents, _projects, discovery, jobs, github, runtime = agents_env
+    check_code = (
+        "from pathlib import Path; attempt = Path('.gate-attempt'); "
+        f"passed = {passes_on_retry!r} and attempt.exists(); attempt.touch(); raise SystemExit(0 if passed else 1)"
+    )
+    manifest = (
+        MANIFEST
+        + f"""
+[[checks]]
+id = "fix-gate"
+label = "Fix gate"
+argv = ["/usr/bin/python3", "-c", {json.dumps(check_code)}]
+"""
+    )
+    repo = make_project("Alpha", manifest=manifest)
+    (repo / ".gitignore").write_text(".gate-attempt\n", encoding="utf-8")
+    git(repo, "add", ".gitignore")
+    git(repo, "commit", "-m", "Ignore the gate fixture marker")
+    await discovery.add_project(PathInput(path=str(repo)))
+    await configure_issue_policy(runtime, retries=1)
+    issue = await choose_issue(agents)
+    approval = pinned_approval(1)
+    first, duplicate = await asyncio.gather(agents.delegate_issue(approval), agents.delegate_issue(approval))
+    assert first.job_id == duplicate.job_id
+    final = await jobs.wait(first.job_id)
+    [run] = (await agents.branch_runs(BranchRunsInput(project_id="alpha"))).runs
+    assert run.agent_attempts == 2 and len(run.agent_run_ids) == 2
+    second_attempt = await agents.transcript(TranscriptInput(run_id=run.agent_run_ids[1]))
+    assert second_attempt.prompt is not None and "checks failing: Fix gate" in second_attempt.prompt
+    observed = (await agents.issue_lifecycle(issue)).lifecycle
+    assert observed is not None and observed.approval == "maintainer" and observed.ref.generation == 1
+    if passes_on_retry:
+        assert final.status is JobStatus.ATTENTION and run.state is BranchRunState.READY
+        assert observed.stage is IssueStage.IN_PROGRESS and observed.failure is None
+        await agents.merge_branch(BranchRunInput(run_id=run.id))
+        done = (await agents.issue_lifecycle(issue)).lifecycle
+        assert done is not None and done.stage is IssueStage.DONE
+        assert (repo / "AGENT_WAS_HERE.md").exists()
+    else:
+        assert final.status is JobStatus.FAILED and run.state is BranchRunState.FAILED
+        assert observed.stage is IssueStage.TRIAGED and observed.failure == "checks failing: Fix gate"
+        with pytest.raises(ActionError, match="not ready"):
+            await agents.merge_branch(BranchRunInput(run_id=run.id))
+        assert not (repo / "AGENT_WAS_HERE.md").exists()
+    assert github.labels == ("maintainer-label",)
+
+
+async def test_edit_and_revert_discard_an_investigation_and_both_landing_actions(
+    agents_env: AgentsEnv,
+    make_project: Callable[..., Path],
+    isolated_harness: None,
+) -> None:
+    agents, _projects, discovery, jobs, github, _runtime = agents_env
+    repo = make_project("Alpha")
+    await discovery.add_project(PathInput(path=str(repo)))
+    issue = await choose_issue(agents)
+    ref = await agents.begin_issue_investigation(issue.project_id, "o/r", issue.number)
+    stamp = datetime(2026, 1, 1, tzinfo=UTC)
+    github.edits = (
+        ContentEdit(id="write", edited_at=stamp),
+        ContentEdit(id="revert", edited_at=stamp),
+    )
+    with pytest.raises(ActionError, match="changed since generation 1"):
+        await agents.propose_issue("alpha", ref, IssueProposal(summary="Use the old content", disposition="triage"))
+    observed = (await agents.issue_lifecycle(issue)).lifecycle
+    assert observed is not None and observed.ref.generation == 3
+    assert observed.stage is IssueStage.UNTRUSTED and observed.proposal is None
+
+    current = await agents.begin_issue_investigation("alpha", "o/r", 7)
+    offered = await agents.propose_issue("alpha", current, IssueProposal(summary="Fix it", disposition="triage"))
+    assert offered.stage is IssueStage.PROPOSED
+    assert (await agents.apply_issue_proposal("alpha", current)).stage is IssueStage.TRIAGED
+    final = await jobs.wait((await agents.delegate_issue(pinned_approval(3))).job_id)
+    assert final.status is JobStatus.ATTENTION
+    [run] = (await agents.branch_runs(BranchRunsInput(project_id="alpha"))).runs
+    assert run.state is BranchRunState.READY
+    github.edits += (
+        ContentEdit(id="write-again", edited_at=stamp),
+        ContentEdit(id="revert-again", edited_at=stamp),
+    )
+    with pytest.raises(ActionError, match="changed since generation 3"):
+        await agents.merge_branch(BranchRunInput(run_id=run.id))
+    with pytest.raises(ActionError, match="changed since generation 3"):
+        await agents.open_pr(OpenPrInput(run_id=run.id))
+    with pytest.raises(ActionError, match="changed since generation 3"):
+        await agents.delegate_issue(pinned_approval(3))
+    observed = (await agents.issue_lifecycle(issue)).lifecycle
+    assert observed is not None and observed.ref.generation == 5 and observed.approval is None
+    assert not (repo / "AGENT_WAS_HERE.md").exists() and not github.pulls
+
+
+async def test_reopen_during_implementation_discards_the_result(
+    agents_env: AgentsEnv,
+    make_project: Callable[..., Path],
+    isolated_harness: None,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    agents, _projects, discovery, jobs, github, _runtime = agents_env
+    await discovery.add_project(PathInput(path=str(make_project("Alpha"))))
+    issue = await choose_issue(agents)
+    run_agent = agents.run_agent
+
+    async def run_then_reopen(*args: object, **kwargs: object) -> AgentRun:
+        result = await run_agent(*args, **kwargs)  # type: ignore[arg-type]
+        github.timeline = (TimelineEvent(id="reopened", event="reopened"),)
+        return result
+
+    monkeypatch.setattr(agents, "run_agent", run_then_reopen)
+    job = await agents.delegate_issue(pinned_approval(1))
+    final = await jobs.wait(job.job_id)
+    assert final.status is JobStatus.FAILED and "changed since generation 1" in (final.error or "")
+    [run] = (await agents.branch_runs(BranchRunsInput(project_id="alpha"))).runs
+    assert run.state is BranchRunState.FAILED and run.checked_sha is None
+    observed = (await agents.issue_lifecycle(issue)).lifecycle
+    assert observed is not None and (observed.ref.generation, observed.stage) == (2, IssueStage.UNTRUSTED)
+
+
+async def test_a_label_change_during_push_preflight_prevents_the_push(
+    agents_env: AgentsEnv,
+    make_project: Callable[..., Path],
+    git: Git,
+    tmp_path: Path,
+    isolated_harness: None,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    agents, _projects, discovery, jobs, github, _runtime = agents_env
+    repo = make_project("Alpha")
+    remote = git.init(tmp_path / "remote.git", bare=True)
+    git(repo, "remote", "add", "origin", str(remote))
+    await discovery.add_project(PathInput(path=str(repo)))
+    outcome = await jobs.wait((await agents.delegate_issue(DelegateInput(project_id="alpha", issue_number=7))).job_id)
+    assert outcome.status is JobStatus.ATTENTION
+    [run] = (await agents.branch_runs(BranchRunsInput(project_id="alpha"))).runs
+    check_url = write_broker._check_pinned_url
+
+    async def label_issue(*args: object, **kwargs: object) -> None:
+        await check_url(*args, **kwargs)  # type: ignore[arg-type]
+        github.labels = (*github.labels, "investigated")
+        github.timeline = (TimelineEvent(id="label", event="labeled", label="investigated"),)
+
+    with pytest.raises(ActionError, match="Push destination differs"):
+        await agents.open_pr(OpenPrInput(run_id=run.id))
+    monkeypatch.setattr(write_broker, "parse_github_slug", lambda _url: "o/r")
+    monkeypatch.setattr(write_broker, "_check_pinned_url", label_issue)
+    with pytest.raises(ActionError, match="changed since generation 1"):
+        await agents.open_pr(OpenPrInput(run_id=run.id))
+    assert not git(remote, "branch", "--list", run.branch)
+    assert not github.pulls and github.labels == ("maintainer-label", "investigated")
+
+
+async def test_a_pr_merge_marks_only_its_checked_generation_done(
+    agents_env: AgentsEnv,
+    make_project: Callable[..., Path],
+    git: Git,
+    tmp_path: Path,
+    isolated_harness: None,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    agents, projects, discovery, jobs, github, _runtime = agents_env
+    repo = make_project("Alpha")
+    remote = git.init(tmp_path / "remote.git", bare=True)
+    git(repo, "remote", "add", "origin", str(remote))
+    await discovery.add_project(PathInput(path=str(repo)))
+    outcome = await jobs.wait((await agents.delegate_issue(DelegateInput(project_id="alpha", issue_number=7))).job_id)
+    assert outcome.status is JobStatus.ATTENTION
+    [run] = (await agents.branch_runs(BranchRunsInput(project_id="alpha"))).runs
+    monkeypatch.setattr(write_broker, "parse_github_slug", lambda _url: "o/r")
+    opened = await agents.open_pr(OpenPrInput(run_id=run.id))
+    assert opened.state is BranchRunState.PR_OPENED and run.checked_sha is not None
+    issue = IssueRef(project_id="alpha", number=7)
+    github.landed_sha = "f" * 40
+    await agents.sync_issues(projects.record("alpha"), "o/r", _repo_snapshot())
+    unmerged = (await agents.issue_lifecycle(issue)).lifecycle
+    assert unmerged is not None and unmerged.stage is IssueStage.IN_PROGRESS
+    github.landed_sha = run.checked_sha
+    github.remote_state = "closed"
+    landed = (await agents.issue_lifecycle(issue)).lifecycle
+    assert landed is not None and landed.stage is IssueStage.DONE and landed.ref.generation == 1
+    await agents.sync_issues(projects.record("alpha"), "o/r", _repo_snapshot())
+    assert (await agents.issue_lifecycle(issue)).lifecycle == landed
+    github.remote_state = "open"
+    github.timeline = (TimelineEvent(id="reopen", event="reopened"),)
+    reopened = (await agents.issue_lifecycle(issue)).lifecycle
+    assert reopened is not None and (reopened.stage, reopened.ref.generation) == (IssueStage.UNTRUSTED, 2)
+
+
+async def test_a_branch_changed_after_checks_cannot_land(
+    agents_env: AgentsEnv,
+    make_project: Callable[..., Path],
+    git: Git,
+    isolated_harness: None,
+) -> None:
+    agents, _projects, discovery, jobs, github, _runtime = agents_env
+    repo = make_project("Alpha")
+    await discovery.add_project(PathInput(path=str(repo)))
+    outcome = await jobs.wait((await agents.delegate_issue(pinned_approval(1))).job_id)
+    assert outcome.status is JobStatus.ATTENTION
+    [run] = (await agents.branch_runs(BranchRunsInput(project_id="alpha"))).runs
+    worktree = Path(run.worktree)
+    (worktree / "unchecked.txt").write_text("unchecked edit", encoding="utf-8")
+    git.commit_all(worktree, "Change the checked branch")
+    with pytest.raises(ActionError, match="branch changed after checks passed"):
+        await agents.merge_branch(BranchRunInput(run_id=run.id))
+    with pytest.raises(ActionError, match="branch changed after checks passed"):
+        git(repo, "remote", "add", "origin", "https://github.com/o/r.git")
+        await agents.open_pr(OpenPrInput(run_id=run.id))
+    assert not github.pulls
+    await agents.discard_branch(BranchRunInput(run_id=run.id))
+    tracked = (await agents.issue_lifecycle(IssueRef(project_id="alpha", number=7))).lifecycle
+    assert tracked is not None and tracked.stage is IssueStage.TRIAGED and tracked.failure == "Issue branch discarded"
+
+
+async def test_an_interrupted_queued_job_can_be_approved_again(
+    agents_env: AgentsEnv,
+    make_project: Callable[..., Path],
+    isolated_harness: None,
+) -> None:
+    agents, projects, discovery, jobs, _github, runtime = agents_env
+    await discovery.add_project(PathInput(path=str(make_project("Alpha"))))
+    release = asyncio.Event()
+    held = asyncio.Event()
+
+    async def hold_agent(_context: JobContext) -> JobOutcome:
+        held.set()
+        await release.wait()
+        return JobOutcome()
+
+    hold = await jobs.submit(kind="fixture", title="Hold the agent slot", work=hold_agent, resources=["agent"])
+    await held.wait()
+    try:
+        dispatched = await agents.delegate_issue(pinned_approval(1))
+        await agents.sync_issues(projects.record("alpha"), "o/r", _repo_snapshot())
+        observed = (await agents.issue_lifecycle(IssueRef(project_id="alpha", number=7))).lifecycle
+        assert observed is not None and observed.stage is IssueStage.QUEUED
+        previous = await agents.issue_store.get("o/r", 7)
+        assert previous is not None
+        # Simulate the same SQLite state left by JobsService.start after a restart.
+        await jobs.cancel(JobIdInput(job_id=dispatched.job_id))
+        await jobs.wait(dispatched.job_id)
+        await agents.issue_store.save(previous)
+        await runtime.db.execute(
+            "UPDATE jobs SET ended_at = 1, error = 'interrupted' WHERE id = ?", (dispatched.job_id,)
+        )
+        await agents.sync_issues(projects.record("alpha"), "o/r", _repo_snapshot())
+        observed = (await agents.issue_lifecycle(IssueRef(project_id="alpha", number=7))).lifecycle
+        assert observed is not None and observed.stage is IssueStage.TRIAGED and observed.failure == "interrupted"
+        retried = await agents.delegate_issue(pinned_approval(1))
+        assert retried.job_id != dispatched.job_id
+    finally:
+        release.set()
+        await jobs.wait(hold.job_id)
+    assert (await jobs.wait(retried.job_id)).status is JobStatus.ATTENTION
+
+
+async def test_delegation_requires_auditable_history(agents_env: AgentsEnv, make_project: Callable[..., Path]) -> None:
+    agents, _projects, discovery, _jobs, github, _runtime = agents_env
+    await discovery.add_project(PathInput(path=str(make_project("Alpha"))))
+    github.edits = None
+    assert (await agents.issue_lifecycle(IssueRef(project_id="alpha", number=7))).lifecycle is None
+    with pytest.raises(ActionError, match="requires authenticated GitHub edit and timeline history"):
+        await agents.delegate_issue(DelegateInput(project_id="alpha", issue_number=7))
+
+
+def _repo_snapshot(*issues: int) -> RepoSnapshot:
+    payload = RepoPayload(
+        full_name="o/r",
+        html_url="https://github.com/o/r",
+        default_branch="main",
+        private=False,
+        fork=False,
+        archived=False,
+        open_issues_count=len(issues),
+    )
+    return RepoSnapshot(
+        repo=payload,
+        open_issues=len(issues),
+        open_prs=0,
+        pulls=[],
+        workflows=[],
+        latest_runs=[],
+        milestone=None,
+        listed_issues=[
+            IssuePayload.model_validate(
+                {
+                    "number": number,
+                    "title": f"Issue {number}",
+                    "state": "open",
+                    "user": {"login": "owner"},
+                    "html_url": f"https://github.com/o/r/issues/{number}",
+                    "created_at": "2026-01-01T00:00:00Z",
+                    "updated_at": "2026-01-01T00:00:00Z",
+                }
+            )
+            for number in issues
+        ],
+    )
+
+
+async def test_owner_auto_approval_uses_local_agent_provenance(
+    agents_env: AgentsEnv,
+    make_project: Callable[..., Path],
+) -> None:
+    agents, projects, discovery, _jobs, github, runtime = agents_env
+    await discovery.add_project(PathInput(path=str(make_project("Alpha"))))
+    github.author = "owner"
+    await configure_issue_policy(runtime, queue=True)
+    await runtime.db.execute(
+        "INSERT INTO remote_write_audit (intent, fingerprint, action, destination, target, "
+        "approval, phase, ts, receipt)"
+        " VALUES ('test', 'test', 'create-issue', 'o/r', '/issues', 'policy', 'done', 0, 8)"
+    )
+    for _ in range(2):
+        await agents.sync_issues(projects.record("alpha"), "o/r", _repo_snapshot(7, 8))
+    owner = (await agents.issue_lifecycle(IssueRef(project_id="alpha", number=7))).lifecycle
+    generated = (await agents.issue_lifecycle(IssueRef(project_id="alpha", number=8))).lifecycle
+    assert owner is not None and owner.stage is IssueStage.QUEUED and owner.approval == "owner"
+    assert generated is not None and generated.stage is IssueStage.UNTRUSTED and generated.approval is None
+    assert owner.ref.generation == generated.ref.generation == 1
+    assert await runtime.writes.was_created_by_dashboard(
+        "o/r", 9, "<!-- forge-dashboard-write:abandoned-before-receipt -->"
+    )
+    github.edits = (ContentEdit(id="outsider-edit", edited_at=datetime(2026, 1, 1, tzinfo=UTC), editor="other"),)
+    await agents.sync_issues(projects.record("alpha"), "o/r", _repo_snapshot(7))
+    edited = (await agents.issue_lifecycle(IssueRef(project_id="alpha", number=7))).lifecycle
+    assert edited is not None and edited.stage is IssueStage.UNTRUSTED and edited.ref.generation == 2
 
 
 @pytest.fixture
@@ -729,7 +1192,10 @@ report = "junit"
         assert (Path(run.worktree) / "change.txt").read_text() == "safe worktree edit"
         assert not list(Path(run.worktree).glob(".forge-report-*"))
 
-        opened = await agents.open_pr(OpenPrInput(run_id=run.id))
+        with monkeypatch.context() as transport:
+            # The fixture's bare remote stands in for the GitHub-origin push destination.
+            transport.setattr("forge_dashboard.write_broker.parse_github_slug", lambda _url: "o/r")
+            opened = await agents.open_pr(OpenPrInput(run_id=run.id))
         assert opened.state is BranchRunState.PR_OPENED
         assert git(remote, "show", f"{run.branch}:change.txt") == "safe worktree edit"
         assert not host_write.exists() and not hook_log.exists()

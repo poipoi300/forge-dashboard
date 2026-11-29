@@ -123,6 +123,8 @@ export function makeBranchRun(id: number, overrides: Partial<BranchRun> = {}): B
     created_at: NOW_SECONDS - 7200,
     updated_at: NOW_SECONDS - 3600,
     job_id: null,
+    issue_generation: null,
+    checked_sha: null,
     agent_run_ids: [],
     summary: null,
     checks: [],

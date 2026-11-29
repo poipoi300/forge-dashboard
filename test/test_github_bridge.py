@@ -1,13 +1,12 @@
 """The bridge turns GitHub service calls into what agents and forks ask for."""
 
+from collections.abc import Awaitable, Callable
+
 from forge_dashboard.github.bridge import GitHubBridge
 from forge_dashboard.github.models import (
     CreatePullRequestInput,
-    GitHubIssue,
-    GitHubIssueDetail,
     GitHubPull,
     GitHubRepoInfo,
-    IssueRef,
 )
 
 
@@ -16,18 +15,13 @@ class StubGitHub:
         self.info = info
         self.created: list[CreatePullRequestInput] = []
 
-    async def issue(self, request: IssueRef) -> GitHubIssueDetail:
-        issue = GitHubIssue(
-            number=request.number,
-            title="Fix it",
-            state="open",
-            created_at=0,
-            updated_at=0,
-            html_url="https://github.com/o/r/issues/5",
-        )
-        return GitHubIssueDetail(issue=issue, body="Details", comments=[])
-
-    async def create_pull_request(self, request: CreatePullRequestInput) -> GitHubPull:
+    async def open_pull_request_for_branch(
+        self,
+        request: CreatePullRequestInput,
+        *,
+        expected_repo: str | None = None,
+        before_write: Callable[[], Awaitable[None]] | None = None,
+    ) -> GitHubPull:
         self.created.append(request)
         return GitHubPull(
             number=9,
@@ -50,16 +44,9 @@ def _info(fork: bool, parent: str | None) -> GitHubRepoInfo:
     )
 
 
-async def test_issue_briefs_and_pull_requests_come_from_the_github_service() -> None:
+async def test_pull_request_creation_uses_the_github_service() -> None:
     stub = StubGitHub(None)
     bridge = GitHubBridge(stub)
-    brief = await bridge.issue_brief("p", 5)
-    assert (brief.number, brief.title, brief.body, brief.url) == (
-        5,
-        "Fix it",
-        "Details",
-        "https://github.com/o/r/issues/5",
-    )
     url = await bridge.open_pull_request("p", "topic", "main", "Title", "Body")
     assert url == "https://github.com/o/r/pull/9"
     assert (stub.created[0].head, stub.created[0].base, stub.created[0].body) == ("topic", "main", "Body")

@@ -1983,6 +1983,26 @@ export interface paths {
         patch?: never;
         trace?: never;
     };
+    "/api/services/agents/actions/issue-lifecycle": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        /**
+         * Issue lifecycle
+         * @description The current local issue generation, approval, and work status.
+         */
+        post: operations["agents_issue_lifecycle"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
     "/api/services/agents/actions/merge-branch": {
         parameters: {
             query?: never;
@@ -3806,6 +3826,9 @@ export interface components {
             updated_at: number;
             /** Job Id */
             job_id: string | null;
+            issue_generation: components["schemas"]["IssueGeneration"] | null;
+            /** Checked Sha */
+            checked_sha: string | null;
             /** Agent Run Ids */
             agent_run_ids: string[];
             /** Summary */
@@ -4305,6 +4328,8 @@ export interface components {
          * @description One recorded edit from GitHub GraphQL `userContentEdits`.
          */
         ContentEdit: {
+            /** Id */
+            id: string | null;
             /** Editor */
             editor: string | null;
             /** Editor Id */
@@ -4387,6 +4412,7 @@ export interface components {
             project_id: string;
             /** Issue Number */
             issue_number: number;
+            issue_generation?: components["schemas"]["IssueGeneration"] | null;
             /** Instructions */
             instructions?: string | null;
         };
@@ -5861,6 +5887,17 @@ export interface components {
             /** Overrides */
             overrides?: components["schemas"]["IntervalOverride"][];
         };
+        /** IssueBrief */
+        IssueBrief: {
+            /** Number */
+            number: number;
+            /** Title */
+            title: string;
+            /** Body */
+            body: string;
+            /** Url */
+            url: string | null;
+        };
         /** IssueFacts */
         IssueFacts: {
             /**
@@ -5886,6 +5923,41 @@ export interface components {
             /** Milestone Closed */
             milestone_closed: number | null;
         };
+        /** IssueGeneration */
+        IssueGeneration: {
+            /** Repo */
+            repo: string;
+            /** Number */
+            number: number;
+            /** Generation */
+            generation: number;
+        };
+        /** IssueLifecycle */
+        IssueLifecycle: {
+            ref: components["schemas"]["IssueGeneration"];
+            stage: components["schemas"]["IssueStage"];
+            proposal: components["schemas"]["IssueProposal"] | null;
+            /** Approval */
+            approval: ("maintainer" | "owner" | "vouch") | null;
+            /** Vouch Key */
+            vouch_key: string | null;
+            /** Job Id */
+            job_id: string | null;
+            /** Branch Run Id */
+            branch_run_id: number | null;
+            /**
+             * Attempts
+             * @default 0
+             */
+            attempts: number;
+            /** Failure */
+            failure: string | null;
+        };
+        /** IssueLifecycleResult */
+        IssueLifecycleResult: {
+            lifecycle: components["schemas"]["IssueLifecycle"] | null;
+            issue: components["schemas"]["IssueBrief"] | null;
+        };
         /** IssueListInput */
         IssueListInput: {
             /** Project Id */
@@ -5908,6 +5980,19 @@ export interface components {
              */
             limit: number;
         };
+        /**
+         * IssueProposal
+         * @description A disposition bound to the generation under investigation.
+         */
+        IssueProposal: {
+            /** Summary */
+            summary: string;
+            /**
+             * Disposition
+             * @enum {string}
+             */
+            disposition: "triage" | "close";
+        };
         /** IssueRef */
         IssueRef: {
             /** Project Id */
@@ -5915,6 +6000,11 @@ export interface components {
             /** Number */
             number: number;
         };
+        /**
+         * IssueStage
+         * @enum {string}
+         */
+        IssueStage: "untrusted" | "investigating" | "proposed" | "triaged" | "closed" | "queued" | "in-progress" | "done";
         /** JUnitReport */
         JUnitReport: {
             /** Tests */
@@ -7133,6 +7223,12 @@ export interface components {
              * @default 1
              */
             quota_weight: number;
+            /**
+             * Issue Check Retries
+             * @description Extra implementation attempts after failed issue checks.
+             * @default 0
+             */
+            issue_check_retries: number;
             /**
              * Vouched label
              * @description GitHub label marking an issue or PR as approved for automated pickup.
@@ -11798,6 +11894,39 @@ export interface operations {
                 };
                 content: {
                     "application/json": components["schemas"]["HarnessStatus"];
+                };
+            };
+            /** @description Validation Error */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["HTTPValidationError"];
+                };
+            };
+        };
+    };
+    agents_issue_lifecycle: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["IssueRef"];
+            };
+        };
+        responses: {
+            /** @description Successful Response */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["IssueLifecycleResult"];
                 };
             };
             /** @description Validation Error */

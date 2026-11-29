@@ -509,7 +509,7 @@ async def vouched_env(
     github = GitHubService(runtime, projects, jobs)
     vouched = VouchedPickupService(runtime, projects, automation, github, agents)
     bridge = GitHubBridge(github)
-    agents.connect_github(bridge, bridge)
+    agents.connect_github(github, bridge)
     runtime.register(
         [
             events,
@@ -561,6 +561,7 @@ def _vouch_gql_node(
     reviews: list[dict[str, object]] | None = None,
 ) -> dict[str, object]:
     node: dict[str, object] = {
+        "id": f"I_{number}",
         "number": number,
         "state": state,
         "title": title,
@@ -584,7 +585,10 @@ def _vouch_gql_node(
                 }
             ],
         },
-        "userContentEdits": {"pageInfo": {"hasNextPage": edits_has_next}, "nodes": edits or []},
+        "userContentEdits": {
+            "pageInfo": {"hasNextPage": edits_has_next},
+            "nodes": [{"id": f"CE_{i}", **edit} for i, edit in enumerate(edits or [])],
+        },
         "comments": {"pageInfo": {"hasPreviousPage": False}, "nodes": comments or []},
     }
     if head_ref_oid is not None:
@@ -1153,10 +1157,11 @@ argv = ["/usr/bin/python3", "-c", {json.dumps(check_code)}]
     scan = await vouched_env.vouched.scan(ProjectRef(project_id="widget"))
     assert scan.dispatched == 1 and scan.records[0].job_id is not None
     final = await vouched_env.jobs.wait(scan.records[0].job_id)
-    assert final.status is JobStatus.ATTENTION
+    assert final.status is JobStatus.FAILED
     # Symlink-redirected check cannot escape Bubblewrap into `outside` (R14).
     assert not marker.exists()
     [branch_run] = (await vouched_env.agents.branch_runs(BranchRunsInput(project_id="widget"))).runs
+    assert branch_run.state is BranchRunState.FAILED
     assert len(branch_run.checks) == 1 and branch_run.checks[0].outcome in ("failed", "error")
     # Comment with schema-valid null databaseId was accepted and included (R15).
     transcript = await vouched_env.agents.transcript(TranscriptInput(run_id=branch_run.agent_run_ids[0]))
@@ -1552,9 +1557,11 @@ async def test_missing_issue_in_repo_named_repository_skips_cleanly(
     await vouched_env.automation.update_config(AutomationConfig(repositories=(make_policy(repo=slug),)))
     await vouched_env.discovery.add_project(PathInput(path=str(repo)))
     scan = await vouched_env.vouched.scan(ProjectRef(project_id="repotools"))
-    assert (scan.dispatched, scan.skipped) == (1, 1) and scan.records[0].issue_number == 31
-    assert scan.records[0].job_id is not None
-    final = await vouched_env.jobs.wait(scan.records[0].job_id)
+    assert scan.skipped == 1 and scan.dispatched + scan.already_dispatched == 1
+    await wait_for(lambda: any(row.issue_number == 31 and row.job_id for row in vouched_env.vouched.state.records))
+    [pickup] = [row for row in vouched_env.vouched.state.records if row.issue_number == 31]
+    assert pickup.job_id is not None
+    final = await vouched_env.jobs.wait(pickup.job_id)
     assert final.status is JobStatus.ATTENTION
 
 

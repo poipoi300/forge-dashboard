@@ -33,7 +33,7 @@ from forge_dashboard.github.client import NotFoundError, RateLimitedError, Unava
 from forge_dashboard.github.fetch import RepoSnapshot
 from forge_dashboard.github.models import IssueRef
 from forge_dashboard.github.remote import origin_github_slug
-from forge_dashboard.services.agents import AgentsConfig, AgentsService, IssueBrief, provider_route_of
+from forge_dashboard.services.agents import AgentsConfig, AgentsService, IssueAlreadyDispatched, provider_route_of
 from forge_dashboard.services.automation import AutomationService, RepoAutomationPolicy
 from forge_dashboard.services.github import GitHubService
 from forge_dashboard.services.projects import ProjectRecord, ProjectsService
@@ -349,6 +349,10 @@ class VouchedPickupService(Service[NoInput, VouchedState]):
                 await self._reserve_dispatch(policy.repo, number, verdict.vouch_key)
                 try:
                     job = await self._dispatch_verified(record, policy.repo, subject, verdict)
+                except IssueAlreadyDispatched:
+                    await self._release_dispatch(policy.repo, number, verdict.vouch_key)
+                    already += 1
+                    continue
                 except BaseException:
                     await self._release_dispatch(policy.repo, number, verdict.vouch_key)
                     raise
@@ -394,7 +398,6 @@ class VouchedPickupService(Service[NoInput, VouchedState]):
     async def _dispatch_verified(
         self, record: ProjectRecord, expected_repo: str, subject: VouchSubject, verdict: VouchVerdict
     ) -> JobRef:
-        brief = IssueBrief(number=subject.number, title=subject.title, body=subject.body, url=subject.html_url)
         instructions = render_vouched_instructions(subject, verdict)
         verified_subject: VouchSubject = subject
 
@@ -445,9 +448,12 @@ class VouchedPickupService(Service[NoInput, VouchedState]):
             if verdict.vouch_key is not None and _is_transient_preflight_error(error):
                 await self._release_dispatch(expected_repo, subject.number, verdict.vouch_key)
 
+        assert verdict.vouch_key is not None
         return await self._agents.delegate_verified_issue(
             record,
-            brief,
+            expected_repo,
+            subject,
+            verdict.vouch_key,
             instructions=instructions,
             before_start=revalidate_before_start,
             assert_still_allowed=assert_still_allowed,

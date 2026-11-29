@@ -23,6 +23,7 @@ from forge_dashboard import gitops, landing, worktrees
 from forge_dashboard.core.db import Database
 from forge_dashboard.core.service import ActionError
 from forge_dashboard.core.ui import ui
+from forge_dashboard.domain.issue_lifecycle import IssueGeneration
 from forge_dashboard.process.tree import minimal_env
 
 BranchRunKind = Literal["standards", "adopt", "delegate", "update-deps"]
@@ -126,6 +127,8 @@ class BranchRun(BaseModel):
     created_at: float = Field(json_schema_extra=ui(format="relative-time"))
     updated_at: float = Field(json_schema_extra=ui(format="relative-time"))
     job_id: str | None = Field(None, json_schema_extra=ui(hidden=True))
+    issue_generation: IssueGeneration | None = Field(None, json_schema_extra=ui(hidden=True))
+    checked_sha: str | None = Field(None, json_schema_extra=ui(hidden=True))
     agent_run_ids: list[str] = Field(default_factory=list, json_schema_extra=ui(hidden=True))
     summary: str | None = None
     checks: list[CheckOutcomeBrief] = Field(default_factory=list, json_schema_extra=ui(columns=["label", "outcome"]))
@@ -179,6 +182,7 @@ class BranchWork:
         branch_prefix: str,
         base_branch: str,
         job_id: str,
+        issue_generation: IssueGeneration | None = None,
     ) -> tuple[BranchRun, worktrees.Worktree]:
         """Create the worktree on a fresh branch from `base_branch` and record the run."""
         base_sha = (await gitops.output(repo, "rev-parse", f"refs/heads/{base_branch}")).strip()
@@ -201,6 +205,7 @@ class BranchWork:
                 created_at=now,
                 updated_at=now,
                 job_id=job_id,
+                issue_generation=issue_generation,
             )
             run_id = await self._db.execute(
                 "INSERT INTO branch_runs (project_id, kind, job_id, started_at, state, record) VALUES (?,?,?,?,?,?)",
@@ -350,7 +355,9 @@ class BranchWork:
             )
         return await gitops.diff(repo, f"{run.base_sha}...{run.branch}")
 
-    async def merge(self, run: BranchRun, repo: Path) -> BranchRun:
+    async def merge(
+        self, run: BranchRun, repo: Path, *, before_write: Callable[[], Awaitable[None]] | None = None
+    ) -> BranchRun:
         """Fast-forward the base branch to the run's branch, then remove the worktree and branch.
 
         Raises:
@@ -361,7 +368,11 @@ class BranchWork:
         if run.state is not BranchRunState.READY:
             raise ActionError(f"run is {run.state.value}, not ready to merge", status=409)
         tip = (await gitops.output(repo, "rev-parse", f"refs/heads/{run.branch}")).strip()
-        result = await landing.land(repo, run.base_branch, tip, untrusted=run.kind == "delegate")
+        if run.checked_sha is not None and tip != run.checked_sha:
+            raise ActionError("The issue branch changed after checks passed", 409)
+        result = await landing.land(
+            repo, run.base_branch, tip, untrusted=run.kind == "delegate", before_write=before_write
+        )
         if result.outcome == "dirty":
             raise ActionError(
                 f"{run.base_branch} is checked out with local changes at {result.checkout}; "
