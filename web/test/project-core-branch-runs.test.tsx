@@ -11,6 +11,7 @@ const BRANCH_DIFF = "/api/services/agents/actions/branch-diff" as const;
 const MERGE = "/api/services/agents/actions/merge-branch" as const;
 const OPEN_PR = "/api/services/agents/actions/open-pr" as const;
 const DISCARD = "/api/services/agents/actions/discard-branch" as const;
+const REVIEW = "/api/services/agents/actions/review-branch" as const;
 
 const EMPTY_MESSAGE = "Delegate an issue first.";
 
@@ -212,6 +213,33 @@ describe("BranchRuns card content", () => {
 });
 
 describe("BranchRuns decisions", () => {
+  test("offers a fresh review alongside merge even when the prior verdict is stale", async () => {
+    const run = makeBranchRun(7, {
+      agent_run_ids: ["writer"],
+      review: {
+        status: "stale",
+        base_sha: "0123456789abcdef0123456789abcdef01234567",
+        head_sha: "9876543210abcdef0123456789abcdef01234567",
+        verdict: "Check the retry behavior.",
+        error: null,
+      },
+    });
+    const { api, user } = renderRuns([run, makeBranchRun(8)]);
+    api.action(REVIEW, {
+      job_id: "review-job",
+      title: "Review Branch run 7",
+      kind: "agents.review-branch",
+    });
+    expect(await screen.findByText("Review stale")).toBeTruthy();
+    expect(screen.getByText("01234567 → 98765432")).toBeTruthy();
+    expect(screen.getByText("Check the retry behavior.")).toBeTruthy();
+    expect(within(card("Branch run 7")).getByRole("button", { name: "Merge" })).toBeTruthy();
+    expect(within(card("Branch run 8")).queryByRole("button", { name: "Review" })).toBeNull();
+    await user.click(within(card("Branch run 7")).getByRole("button", { name: "Review" }));
+    await screen.findByText("Started: Review Branch run 7");
+    expect(api.sent(REVIEW)).toEqual([{ run_id: 7 }]);
+  });
+
   test("merging asks for confirmation and then sends the run id", async () => {
     const run = makeBranchRun(7);
     const { api, user } = renderRuns([run]);

@@ -7,8 +7,10 @@ import shutil
 import socket
 import sys
 import threading
+import time
 from collections.abc import AsyncIterator, Callable
 from pathlib import Path
+from typing import cast
 
 import httpx
 import pytest
@@ -18,13 +20,14 @@ from respx import MockRouter
 from testing_support import FAKE_HARNESS, fake_harness_config, wait_for
 
 from forge_dashboard import gitops, worktrees
-from forge_dashboard.branchwork import INTERRUPTED, BranchRunState
+from forge_dashboard.branchwork import INTERRUPTED, BranchReview, BranchRunState
 from forge_dashboard.core.paths import DataPaths
 from forge_dashboard.core.runtime import Runtime
 from forge_dashboard.core.service import ActionError, NoInput, ProjectRef
 from forge_dashboard.domain import claude_sessions, harness
+from forge_dashboard.domain.admission import SOURCES, ProviderRoute, QuotaPolicy, QuotaSnapshot, QuotaWindow
 from forge_dashboard.domain.harness import HarnessConfig, RunKindSettings
-from forge_dashboard.process import sandbox
+from forge_dashboard.process import sandbox, tree
 from forge_dashboard.process.delegate_model import KEY_ENV
 from forge_dashboard.services.agents import (
     AgentsConfig,
@@ -39,6 +42,12 @@ from forge_dashboard.services.agents import (
     TranscriptInput,
     UpdateDepsInput,
     base_branch_of,
+)
+from forge_dashboard.services.automation import (
+    AutomationConfig,
+    AutomationService,
+    ModelAdmissionError,
+    RepoAutomationPolicy,
 )
 from forge_dashboard.services.checks import ChecksService
 from forge_dashboard.services.discovery import DiscoveryService, PathInput
@@ -135,7 +144,9 @@ class FakeGitHub:
 
 @pytest.fixture
 async def agents_env(
-    data_paths: DataPaths, tmp_path: Path
+    data_paths: DataPaths,
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
 ) -> AsyncIterator[tuple[AgentsService, ProjectsService, DiscoveryService, JobsService, FakeGitHub, Runtime]]:
     runtime = Runtime(data_paths)
     jobs = JobsService(runtime)
@@ -145,10 +156,26 @@ async def agents_env(
     projects = ProjectsService(runtime, discovery, manifests)
     git = GitService(runtime, projects, jobs)
     checks = ChecksService(runtime, projects, git, jobs, scheduler)
-    agents = AgentsService(runtime, projects, jobs, checks)
+
+    async def quota_feed(provider: ProviderRoute) -> QuotaSnapshot:
+        now = time.time()
+        return QuotaSnapshot(
+            source=SOURCES[provider],
+            observed_at=now,
+            windows=(
+                QuotaWindow(label="codex/primary (300m)", used_percent=2, resets_at=now + 1800, window_seconds=18000),
+                QuotaWindow(
+                    label="codex/secondary (10080m)", used_percent=2, resets_at=now + 1800, window_seconds=604800
+                ),
+            ),
+        )
+
+    monkeypatch.setattr("forge_dashboard.services.automation.refresh_usage", quota_feed)
+    automation = AutomationService(runtime)
+    agents = AgentsService(runtime, projects, jobs, checks, automation)
     github = FakeGitHub()
     agents.connect_github(github, github)
-    runtime.register([jobs, scheduler, manifests, projects, git, checks, agents, discovery])
+    runtime.register([jobs, scheduler, manifests, projects, git, checks, automation, agents, discovery])
     await runtime.open()
     await runtime.db.kv_put("config", "discovery", {"roots": [str(tmp_path / "none")]})
     config = AgentsConfig(harness=fake_harness_config(), claude_projects_dir=str(tmp_path / "claude-projects"))
@@ -246,6 +273,151 @@ async def test_dirty_checkouts_keep_the_branch_and_discard_removes_it(
     discarded = await agents.discard_branch(BranchRunInput(run_id=run.id))
     assert discarded.state is BranchRunState.DISCARDED
     assert not Path(run.worktree).exists() and git(alpha, "branch", "--list", "forge-deps/*") == ""
+
+
+@pytest.mark.parametrize("ref_name", ["base", "head"])
+@pytest.mark.parametrize("move_during_review", [False, True])
+async def test_independent_branch_review_is_bound_to_both_commits(
+    agents_env: tuple[AgentsService, ProjectsService, DiscoveryService, JobsService, FakeGitHub, Runtime],
+    make_project: Callable[..., Path],
+    git: Git,
+    monkeypatch: pytest.MonkeyPatch,
+    ref_name: str,
+    move_during_review: bool,
+) -> None:
+    agents, _projects, discovery, jobs, _github, _runtime = agents_env
+    alpha = make_project("Alpha")
+    await discovery.add_project(PathInput(path=str(alpha)))
+    await jobs.wait((await agents.update_dependencies(UpdateDepsInput(project_id="alpha"))).job_id)
+    [run] = (await agents.branch_runs(BranchRunsInput(project_id="alpha"))).runs
+    request = BranchRunInput(run_id=run.id)
+    head_sha = git(alpha, "rev-parse", run.branch)
+
+    def move_ref() -> None:
+        checkout = alpha if ref_name == "base" else Path(run.worktree)
+        (checkout / "later.txt").write_text("a later change", encoding="utf-8")
+        git.commit_all(checkout, "Move a reviewed ref")
+
+    stream = tree.stream
+
+    async def review_harness(
+        argv: list[str],
+        cwd: Path,
+        env: dict[str, str],
+        on_line: Callable[[str], None],
+        *,
+        timeout_s: float,
+        stdin: bytes | None = None,
+        pass_fds: tuple[int, ...] = (),
+    ) -> tree.CompletedRun:
+        assert argv[0] == "claude" and argv[argv.index("--tools") + 1] == ""
+        assert "--no-session-persistence" in argv
+        if move_during_review:
+            move_ref()
+        return await stream(
+            fake_harness_config().command, cwd, env, on_line, timeout_s=timeout_s, stdin=stdin, pass_fds=pass_fds
+        )
+
+    monkeypatch.setattr(tree, "stream", review_harness)
+    review_job = await agents.review_branch(request)
+    assert (await jobs.wait(review_job.job_id)).status is JobStatus.SUCCEEDED
+    [reviewer, writer] = (await agents.runs(RunsInput(project_id="alpha"))).runs
+    writer_output = (await agents.transcript(TranscriptInput(run_id=writer.id))).records
+    assert writer_output[-1]["result"] == "first verdict marker"
+    review = (await agents.transcript(TranscriptInput(run_id=reviewer.id))).prompt
+    assert review and "# Independent branch review" in review and "AGENT_WAS_HERE.md" in review
+    assert "first verdict marker" not in review and writer.id not in review
+    assert "later.txt" not in review
+
+    async def branch_review() -> BranchReview:
+        [branch] = (await agents.branch_runs(BranchRunsInput(project_id="alpha"))).runs
+        assert branch.review is not None
+        return branch.review
+
+    result = await branch_review()
+    assert (result.base_sha, result.head_sha) == (run.base_sha, head_sha)
+    assert result.verdict == "No issues found in the supplied diff."
+    assert result.status == ("stale" if move_during_review else "completed")
+    if not move_during_review:
+        move_ref()
+    assert (await branch_review()).status == "stale"
+
+
+@pytest.mark.parametrize("review_policy", ["not-enabled", "denied", "admitted"])
+async def test_ready_agent_branch_queues_an_opted_in_advisory_review(
+    agents_env: tuple[AgentsService, ProjectsService, DiscoveryService, JobsService, FakeGitHub, Runtime],
+    make_project: Callable[..., Path],
+    git: Git,
+    monkeypatch: pytest.MonkeyPatch,
+    review_policy: str,
+) -> None:
+    agents, _projects, discovery, jobs, _github, runtime = agents_env
+    alpha = make_project("Alpha")
+    git(alpha, "remote", "add", "origin", "https://github.com/team/widget.git")
+    await discovery.add_project(PathInput(path=str(alpha)))
+    automation = cast(AutomationService, runtime.services["automation"])
+    opted_in = review_policy != "not-enabled"
+    admitted = review_policy == "admitted"
+    policy = RepoAutomationPolicy(
+        repo="team/widget",
+        owner="maintainer",
+        enabled=True,
+        provider_route="codex",
+        automatic_actions=("review-branch",) if opted_in else (),
+    )
+    quota = QuotaPolicy(ceiling_percent=90 if admitted else 1, interactive_reserve_percent=0)
+    await automation.update_config(AutomationConfig(repositories=(policy,), codex_quota=quota))
+    monkeypatch.setattr("forge_dashboard.services.automation.provider_executable", lambda _route: "codex-fixture")
+
+    stream = tree.stream
+    spawned = False
+
+    async def stream_review(
+        argv: list[str],
+        cwd: Path,
+        env: dict[str, str],
+        on_line: Callable[[str], None],
+        *,
+        timeout_s: float,
+        stdin: bytes | None = None,
+        pass_fds: tuple[int, ...] = (),
+    ) -> tree.CompletedRun:
+        nonlocal spawned
+        if argv[0] != "codex-fixture":
+            return await stream(argv, cwd, env, on_line, timeout_s=timeout_s, stdin=stdin, pass_fds=pass_fds)
+        spawned = True
+        assert "read-only" in argv and "--ephemeral" in argv and "shell_tool" in argv
+        assert not any(cwd.iterdir())
+        assert stdin and b"AGENT_WAS_HERE.md" in stdin and b"first verdict marker" not in stdin
+        on_line('{"type":"item.completed","item":{"type":"agent_message","text":"Check the retry."}}')
+        on_line('{"type":"turn.completed"}')
+        return tree.CompletedRun(tuple(argv), 0, "", "", False, 0)
+
+    monkeypatch.setattr(tree, "stream", stream_review)
+    writer = await agents.update_dependencies(UpdateDepsInput(project_id="alpha"))
+    assert (await jobs.wait(writer.job_id)).status is JobStatus.ATTENTION
+    review_jobs = await runtime.db.fetch_all("SELECT id FROM jobs WHERE kind = 'agents.review-branch'")
+    if not opted_in:
+        assert review_jobs == [] and not spawned
+        with pytest.raises(ModelAdmissionError, match="automatic branch review is disabled"):
+            async with automation.model_call(
+                _projects.record("alpha"), call_id="review", job_id=writer.job_id, kind="review"
+            ):
+                pytest.fail("a review without permission was admitted")
+        return
+    [job] = review_jobs
+    outcome = await jobs.wait(job["id"])
+    assert outcome.status == (JobStatus.SUCCEEDED if admitted else JobStatus.FAILED), outcome.error
+    assert spawned is admitted
+    [run] = (await agents.branch_runs(BranchRunsInput(project_id="alpha"))).runs
+    assert run.review is not None
+    if admitted:
+        assert run.review.status == "completed" and run.review.verdict == "Check the retry."
+    else:
+        assert run.review.status == "failed" and run.review.error and "model admission denied" in run.review.error
+    merged = await agents.merge_branch(BranchRunInput(run_id=run.id))
+    assert merged.state is BranchRunState.MERGED
+    assert merged.review is not None and merged.review.status == ("stale" if admitted else "failed")
 
 
 async def test_open_pr_pushes_the_branch_and_records_the_url(

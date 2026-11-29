@@ -4296,6 +4296,48 @@
         }
       }
     },
+    "/api/services/agents/actions/review-branch": {
+      "post": {
+        "tags": [
+          "agents"
+        ],
+        "summary": "Review",
+        "description": "Run a fresh advisory review of the current committed base and head.",
+        "operationId": "agents_review_branch",
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/BranchRunInput"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "description": "Successful Response",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/JobRef"
+                }
+              }
+            }
+          },
+          "422": {
+            "description": "Validation Error",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
     "/api/services/agents/actions/runs": {
       "post": {
         "tags": [
@@ -8000,7 +8042,7 @@
                 "grok": "Grok"
               },
               "group": "Harness",
-              "help": "Explicit automation provider route served by this harness; defaults to the harness executable name.",
+              "help": "Provider served by the harness. Manual review uses this route, the executable name, or Claude.",
               "widget": "select"
             }
           },
@@ -8487,6 +8529,73 @@
         ],
         "title": "BranchInput"
       },
+      "BranchReview": {
+        "properties": {
+          "base_sha": {
+            "type": "string",
+            "title": "Base Sha",
+            "x-ui": {
+              "format": "code"
+            }
+          },
+          "head_sha": {
+            "type": "string",
+            "title": "Head Sha",
+            "x-ui": {
+              "format": "code"
+            }
+          },
+          "status": {
+            "type": "string",
+            "enum": [
+              "running",
+              "completed",
+              "stale",
+              "failed"
+            ],
+            "title": "Status",
+            "x-ui": {
+              "format": "badge",
+              "tones": {
+                "failed": "bad",
+                "running": "info",
+                "stale": "warn"
+              }
+            }
+          },
+          "verdict": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Verdict"
+          },
+          "error": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Error"
+          }
+        },
+        "type": "object",
+        "required": [
+          "base_sha",
+          "head_sha",
+          "status",
+          "verdict",
+          "error"
+        ],
+        "title": "BranchReview"
+      },
       "BranchRun": {
         "properties": {
           "id": {
@@ -8719,6 +8828,16 @@
               }
             ],
             "title": "Hooks Installed"
+          },
+          "review": {
+            "anyOf": [
+              {
+                "$ref": "#/components/schemas/BranchReview"
+              },
+              {
+                "type": "null"
+              }
+            ]
           }
         },
         "type": "object",
@@ -8747,7 +8866,8 @@
           "compliance_after",
           "still_failing",
           "deterministic_fixes",
-          "hooks_installed"
+          "hooks_installed",
+          "review"
         ],
         "title": "BranchRun"
       },
@@ -20250,7 +20370,8 @@
                 "reopen-issue",
                 "set-labels",
                 "rerun-failed-jobs",
-                "queue-issue"
+                "queue-issue",
+                "review-branch"
               ],
               "x-ui": {
                 "enum_labels": {
@@ -20263,6 +20384,7 @@
                   "queue-issue": "Queue issue",
                   "reopen-issue": "Reopen issue",
                   "rerun-failed-jobs": "Re-run failed jobs",
+                  "review-branch": "Review agent branches",
                   "set-labels": "Set labels"
                 }
               }
@@ -20909,6 +21031,12 @@
             "$ref": "#/components/schemas/RunKindSettings",
             "x-ui": {
               "group": "Update dependencies"
+            }
+          },
+          "review": {
+            "$ref": "#/components/schemas/RunKindSettings",
+            "x-ui": {
+              "group": "Branch review"
             }
           }
         },

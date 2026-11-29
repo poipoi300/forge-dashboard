@@ -136,6 +136,7 @@ export function makeBranchRun(id: number, overrides: Partial<BranchRun> = {}): B
     still_failing: [],
     deterministic_fixes: [],
     hooks_installed: null,
+    review: null,
     ...overrides,
   };
 }

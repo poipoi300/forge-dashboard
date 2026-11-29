@@ -1,7 +1,7 @@
 // Agent work that lands on a branch (standards bring-up, adopt, delegated
 // issues, dependency updates): what it changed, how the checks went, and
 // the merge / open PR / discard decision, which stays with the maintainer.
-import { GitMerge, GitPullRequest, Trash2 } from "lucide-react";
+import { GitMerge, GitPullRequest, MessageSquare, Trash2 } from "lucide-react";
 import { useState } from "react";
 import type { Schemas } from "@/api/client";
 import { useAction } from "@/api/query";
@@ -21,6 +21,20 @@ const STATE_TONE: Record<string, Tone> = {
   merged: "good",
   "pr-opened": "good",
   discarded: "neutral",
+  failed: "bad",
+};
+
+const REVIEW_LABEL = {
+  running: "Review running",
+  completed: "Review complete",
+  stale: "Review stale",
+  failed: "Review unavailable",
+} as const;
+
+const REVIEW_TONE: Record<keyof typeof REVIEW_LABEL, Tone> = {
+  running: "info",
+  completed: "neutral",
+  stale: "warn",
   failed: "bad",
 };
 
@@ -85,7 +99,40 @@ function RunCard({ run }: { run: BranchRun }) {
           ))}
         </div>
       ) : null}
+      {run.review ? (
+        <div className="space-y-1 rounded-sm border border-rule px-2 py-1.5">
+          <div className="flex flex-wrap items-center gap-2">
+            <StatusMark tone={REVIEW_TONE[run.review.status]}>
+              {REVIEW_LABEL[run.review.status]}
+            </StatusMark>
+            <code
+              className="text-2xs text-ink-3"
+              title={`${run.review.base_sha} → ${run.review.head_sha}`}
+            >
+              {run.review.base_sha.slice(0, 8)} → {run.review.head_sha.slice(0, 8)}
+            </code>
+          </div>
+          {run.review.verdict ? (
+            <p className="whitespace-pre-wrap break-words text-xs text-ink-2">
+              {run.review.verdict}
+            </p>
+          ) : null}
+          {run.review.error ? <p className="text-xs text-signal-ink">{run.review.error}</p> : null}
+        </div>
+      ) : null}
       <div className="flex flex-wrap gap-1.5">
+        {(run.state === "ready" || run.state === "pr-opened") &&
+        run.agent_run_ids.length > 0 &&
+        run.review?.status !== "running" ? (
+          <ActionButton
+            service="agents"
+            action="review-branch"
+            context={context}
+            input={{ run_id: run.id }}
+            size="xs"
+            icon={<MessageSquare />}
+          />
+        ) : null}
         {run.state === "ready" ? (
           <>
             <ActionButton
@@ -153,7 +200,7 @@ export function BranchRuns({
   const runs = useAction(
     "/api/services/agents/actions/branch-runs",
     { project_id: projectId, kind: null },
-    { follow: ["agents"] },
+    { follow: ["agents", "git"] },
   );
   return (
     <QueryState query={runs}>

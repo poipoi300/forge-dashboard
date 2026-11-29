@@ -668,6 +668,7 @@ export function makeBranchRun(
     still_failing: [],
     deterministic_fixes: [],
     hooks_installed: null,
+    review: null,
     ...overrides,
   };
 }

@@ -14,6 +14,7 @@ from collections.abc import AsyncIterator, Awaitable, Callable
 from contextlib import asynccontextmanager
 from enum import StrEnum
 from pathlib import Path
+from sqlite3 import Row
 from typing import Literal
 
 from pydantic import BaseModel, Field
@@ -22,9 +23,12 @@ from forge_dashboard import gitops, landing, worktrees
 from forge_dashboard.core.db import Database
 from forge_dashboard.core.service import ActionError
 from forge_dashboard.core.ui import ui
+from forge_dashboard.process.tree import minimal_env
 
 BranchRunKind = Literal["standards", "adopt", "delegate", "update-deps"]
 INTERRUPTED = "interrupted by a dashboard restart"
+MAX_REVIEW_DIFF_CHARS = 100_000
+REVIEW_GIT_ENV = {"GIT_NO_REPLACE_OBJECTS": "1", "GIT_NO_LAZY_FETCH": "1"}
 
 
 class BranchRunState(StrEnum):
@@ -67,6 +71,48 @@ class Score(BaseModel):
     total: int
 
 
+class ReviewCommits(BaseModel):
+    base_sha: str = Field(json_schema_extra=ui(format="code"))
+    head_sha: str = Field(json_schema_extra=ui(format="code"))
+
+    @classmethod
+    def of(cls, run: BranchRun, tips: dict[str, str]) -> ReviewCommits | None:
+        base = tips.get(f"refs/heads/{run.base_branch}")
+        head = tips.get(f"refs/heads/{run.branch}")
+        return cls(base_sha=base, head_sha=head) if base and head else None
+
+    async def diff(self, repo: Path) -> str:
+        """Read only the pinned trees. Git replacement refs and diff drivers cannot change the patch."""
+        diff = await gitops.diff(
+            repo,
+            "--no-textconv",
+            "--submodule=short",
+            "--ignore-submodules=none",
+            self.base_sha,
+            self.head_sha,
+            "--",
+            env=minimal_env(REVIEW_GIT_ENV),
+        )
+        if len(diff) > MAX_REVIEW_DIFF_CHARS:
+            raise ActionError("the branch diff is too large for an independent review", status=409)
+        return diff
+
+
+class BranchReview(ReviewCommits):
+    status: Literal["running", "completed", "stale", "failed"] = Field(
+        json_schema_extra=ui(format="badge", tones={"running": "info", "stale": "warn", "failed": "bad"})
+    )
+    verdict: str | None = None
+    error: str | None = None
+
+    def check_tips(self, commits: ReviewCommits | None) -> BranchReview:
+        if self.status == "completed" and (
+            commits is None or (self.base_sha, self.head_sha) != (commits.base_sha, commits.head_sha)
+        ):
+            return self.model_copy(update={"status": "stale"})
+        return self
+
+
 class BranchRun(BaseModel):
     id: int = Field(json_schema_extra=ui(hidden=True))
     project_id: str
@@ -93,6 +139,18 @@ class BranchRun(BaseModel):
     still_failing: list[str] = Field(default_factory=list, json_schema_extra=ui(help="Compliance checks left failing."))
     deterministic_fixes: list[str] = Field(default_factory=list)
     hooks_installed: bool | None = None
+    review: BranchReview | None = None
+
+    @property
+    def can_review(self) -> bool:
+        return self.state in (BranchRunState.READY, BranchRunState.PR_OPENED) and bool(self.agent_run_ids)
+
+    @classmethod
+    def from_row(cls, row: Row) -> BranchRun:
+        run = cls.model_validate_json(row["record"])
+        if row["review"] is not None:
+            run.review = BranchReview.model_validate_json(row["review"])
+        return run
 
 
 async def unique_branch(repo: Path, wanted: str) -> str:
@@ -146,7 +204,7 @@ class BranchWork:
             )
             run_id = await self._db.execute(
                 "INSERT INTO branch_runs (project_id, kind, job_id, started_at, state, record) VALUES (?,?,?,?,?,?)",
-                (project_id, kind, job_id, now, run.state, run.model_dump_json()),
+                (project_id, kind, job_id, now, run.state, run.model_dump_json(exclude={"review"})),
             )
             run = await self.save(run.model_copy(update={"id": run_id}))
         except BaseException:
@@ -200,6 +258,11 @@ class BranchWork:
         for row in rows:
             run = BranchRun.model_validate_json(row["record"])
             await self.save(run.model_copy(update={"state": BranchRunState.FAILED, "error": INTERRUPTED}))
+        await self._db.execute(
+            "UPDATE branch_runs SET review = json_set(review, '$.status', 'failed', '$.error', ?) "
+            "WHERE json_extract(review, '$.status') = 'running'",
+            (INTERRUPTED,),
+        )
 
     async def referenced_worktrees(self) -> list[Path]:
         """Worktree directories that runs still own: every run not yet merged or discarded."""
@@ -213,15 +276,29 @@ class BranchWork:
         stamped = run.model_copy(update={"updated_at": time.time()})
         await self._db.execute(
             "UPDATE branch_runs SET state = ?, record = ? WHERE id = ?",
-            (stamped.state, stamped.model_dump_json(), run.id),
+            (stamped.state, stamped.model_dump_json(exclude={"review"}), run.id),
         )
-        return stamped
+        return await self.get(run.id)
+
+    async def save_review(self, run_id: int, review: BranchReview) -> None:
+        """Update the review independently of landing, which writes the branch record."""
+        await self._db.execute("UPDATE branch_runs SET review = ? WHERE id = ?", (review.model_dump_json(), run_id))
+
+    @staticmethod
+    async def review_tips(repo: Path) -> dict[str, str]:
+        try:
+            refs = await gitops.output(
+                repo, "for-each-ref", "--format=%(refname) %(objectname)", "refs/heads", env=minimal_env(REVIEW_GIT_ENV)
+            )
+        except gitops.GitError:
+            return {}
+        return dict(line.split(" ", 1) for line in refs.removesuffix("\n").split("\n") if line)
 
     async def get(self, run_id: int) -> BranchRun:
-        row = await self._db.fetch_one("SELECT record FROM branch_runs WHERE id = ?", (run_id,))
+        row = await self._db.fetch_one("SELECT record, review FROM branch_runs WHERE id = ?", (run_id,))
         if row is None:
             raise ActionError(f"no branch run {run_id}", status=404)
-        return BranchRun.model_validate_json(row["record"])
+        return BranchRun.from_row(row)
 
     async def recent(self, project_id: str | None = None, kind: str | None = None, limit: int = 50) -> list[BranchRun]:
         clauses: list[str] = []
@@ -234,9 +311,9 @@ class BranchWork:
             params.append(kind)
         where = f"WHERE {' AND '.join(clauses)}" if clauses else ""
         rows = await self._db.fetch_all(
-            f"SELECT record FROM branch_runs {where} ORDER BY started_at DESC LIMIT ?", (*params, limit)
+            f"SELECT record, review FROM branch_runs {where} ORDER BY started_at DESC LIMIT ?", (*params, limit)
         )
-        return [BranchRun.model_validate_json(row["record"]) for row in rows]
+        return [BranchRun.from_row(row) for row in rows]
 
     async def finish(
         self, run: BranchRun, repo: Path, *, summary: str, error: str | None = None, empty_error: str | None = None

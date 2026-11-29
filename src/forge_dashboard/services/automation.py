@@ -32,6 +32,7 @@ AutomationAction = Annotated[
         "set-labels",
         "rerun-failed-jobs",
         "queue-issue",
+        "review-branch",
     ],
     Field(
         json_schema_extra=ui(
@@ -46,6 +47,7 @@ AutomationAction = Annotated[
                 "set-labels": "Set labels",
                 "rerun-failed-jobs": "Re-run failed jobs",
                 "queue-issue": "Queue issue",
+                "review-branch": "Review agent branches",
             }
         )
     ),
@@ -208,6 +210,8 @@ class AutomationService(Service[AutomationConfig, NoInput]):
         policy = await self.policy_for_project(record)
         if policy is None or not policy.enabled:
             raise ModelAdmissionError("model admission denied: repository automation is disabled", status=409)
+        if kind == "review" and not policy.allows_automatic("review-branch"):
+            raise ModelAdmissionError("model admission denied: automatic branch review is disabled", status=409)
         provider = policy.provider_route
         config = self.config
         dispatched = False

@@ -21512,6 +21512,12 @@
               "x-ui": {
                 "group": "Update dependencies"
               }
+            },
+            "review": {
+              "$ref": "#/$defs/RunKindSettings",
+              "x-ui": {
+                "group": "Branch review"
+              }
             }
           },
           "title": "RunKinds",
@@ -21549,7 +21555,7 @@
               "grok": "Grok"
             },
             "group": "Harness",
-            "help": "Explicit automation provider route served by this harness; defaults to the harness executable name.",
+            "help": "Provider served by the harness. Manual review uses this route, the executable name, or Claude.",
             "widget": "select"
           }
         },
@@ -21761,6 +21767,73 @@
             "transcript_path"
           ],
           "title": "AgentRunRecord",
+          "type": "object"
+        },
+        "BranchReview": {
+          "properties": {
+            "base_sha": {
+              "title": "Base Sha",
+              "type": "string",
+              "x-ui": {
+                "format": "code"
+              }
+            },
+            "head_sha": {
+              "title": "Head Sha",
+              "type": "string",
+              "x-ui": {
+                "format": "code"
+              }
+            },
+            "status": {
+              "enum": [
+                "running",
+                "completed",
+                "stale",
+                "failed"
+              ],
+              "title": "Status",
+              "type": "string",
+              "x-ui": {
+                "format": "badge",
+                "tones": {
+                  "failed": "bad",
+                  "running": "info",
+                  "stale": "warn"
+                }
+              }
+            },
+            "verdict": {
+              "anyOf": [
+                {
+                  "type": "string"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "default": null,
+              "title": "Verdict"
+            },
+            "error": {
+              "anyOf": [
+                {
+                  "type": "string"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "default": null,
+              "title": "Error"
+            }
+          },
+          "required": [
+            "base_sha",
+            "head_sha",
+            "status"
+          ],
+          "title": "BranchReview",
           "type": "object"
         },
         "BranchRun": {
@@ -22002,6 +22075,17 @@
               ],
               "default": null,
               "title": "Hooks Installed"
+            },
+            "review": {
+              "anyOf": [
+                {
+                  "$ref": "#/$defs/BranchReview"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "default": null
             }
           },
           "required": [
@@ -22255,6 +22339,73 @@
         },
         "output_schema": {
           "$defs": {
+            "BranchReview": {
+              "properties": {
+                "base_sha": {
+                  "title": "Base Sha",
+                  "type": "string",
+                  "x-ui": {
+                    "format": "code"
+                  }
+                },
+                "head_sha": {
+                  "title": "Head Sha",
+                  "type": "string",
+                  "x-ui": {
+                    "format": "code"
+                  }
+                },
+                "status": {
+                  "enum": [
+                    "running",
+                    "completed",
+                    "stale",
+                    "failed"
+                  ],
+                  "title": "Status",
+                  "type": "string",
+                  "x-ui": {
+                    "format": "badge",
+                    "tones": {
+                      "failed": "bad",
+                      "running": "info",
+                      "stale": "warn"
+                    }
+                  }
+                },
+                "verdict": {
+                  "anyOf": [
+                    {
+                      "type": "string"
+                    },
+                    {
+                      "type": "null"
+                    }
+                  ],
+                  "default": null,
+                  "title": "Verdict"
+                },
+                "error": {
+                  "anyOf": [
+                    {
+                      "type": "string"
+                    },
+                    {
+                      "type": "null"
+                    }
+                  ],
+                  "default": null,
+                  "title": "Error"
+                }
+              },
+              "required": [
+                "base_sha",
+                "head_sha",
+                "status"
+              ],
+              "title": "BranchReview",
+              "type": "object"
+            },
             "BranchRun": {
               "properties": {
                 "id": {
@@ -22494,6 +22645,17 @@
                   ],
                   "default": null,
                   "title": "Hooks Installed"
+                },
+                "review": {
+                  "anyOf": [
+                    {
+                      "$ref": "#/$defs/BranchReview"
+                    },
+                    {
+                      "type": "null"
+                    }
+                  ],
+                  "default": null
                 }
               },
               "required": [
@@ -22639,6 +22801,73 @@
         },
         "output_schema": {
           "$defs": {
+            "BranchReview": {
+              "properties": {
+                "base_sha": {
+                  "title": "Base Sha",
+                  "type": "string",
+                  "x-ui": {
+                    "format": "code"
+                  }
+                },
+                "head_sha": {
+                  "title": "Head Sha",
+                  "type": "string",
+                  "x-ui": {
+                    "format": "code"
+                  }
+                },
+                "status": {
+                  "enum": [
+                    "running",
+                    "completed",
+                    "stale",
+                    "failed"
+                  ],
+                  "title": "Status",
+                  "type": "string",
+                  "x-ui": {
+                    "format": "badge",
+                    "tones": {
+                      "failed": "bad",
+                      "running": "info",
+                      "stale": "warn"
+                    }
+                  }
+                },
+                "verdict": {
+                  "anyOf": [
+                    {
+                      "type": "string"
+                    },
+                    {
+                      "type": "null"
+                    }
+                  ],
+                  "default": null,
+                  "title": "Verdict"
+                },
+                "error": {
+                  "anyOf": [
+                    {
+                      "type": "string"
+                    },
+                    {
+                      "type": "null"
+                    }
+                  ],
+                  "default": null,
+                  "title": "Error"
+                }
+              },
+              "required": [
+                "base_sha",
+                "head_sha",
+                "status"
+              ],
+              "title": "BranchReview",
+              "type": "object"
+            },
             "BranchRun": {
               "properties": {
                 "id": {
@@ -22878,6 +23107,17 @@
                   ],
                   "default": null,
                   "title": "Hooks Installed"
+                },
+                "review": {
+                  "anyOf": [
+                    {
+                      "$ref": "#/$defs/BranchReview"
+                    },
+                    {
+                      "type": "null"
+                    }
+                  ],
+                  "default": null
                 }
               },
               "required": [
@@ -23082,6 +23322,73 @@
         },
         "output_schema": {
           "$defs": {
+            "BranchReview": {
+              "properties": {
+                "base_sha": {
+                  "title": "Base Sha",
+                  "type": "string",
+                  "x-ui": {
+                    "format": "code"
+                  }
+                },
+                "head_sha": {
+                  "title": "Head Sha",
+                  "type": "string",
+                  "x-ui": {
+                    "format": "code"
+                  }
+                },
+                "status": {
+                  "enum": [
+                    "running",
+                    "completed",
+                    "stale",
+                    "failed"
+                  ],
+                  "title": "Status",
+                  "type": "string",
+                  "x-ui": {
+                    "format": "badge",
+                    "tones": {
+                      "failed": "bad",
+                      "running": "info",
+                      "stale": "warn"
+                    }
+                  }
+                },
+                "verdict": {
+                  "anyOf": [
+                    {
+                      "type": "string"
+                    },
+                    {
+                      "type": "null"
+                    }
+                  ],
+                  "default": null,
+                  "title": "Verdict"
+                },
+                "error": {
+                  "anyOf": [
+                    {
+                      "type": "string"
+                    },
+                    {
+                      "type": "null"
+                    }
+                  ],
+                  "default": null,
+                  "title": "Error"
+                }
+              },
+              "required": [
+                "base_sha",
+                "head_sha",
+                "status"
+              ],
+              "title": "BranchReview",
+              "type": "object"
+            },
             "BranchRunState": {
               "enum": [
                 "running",
@@ -23384,6 +23691,17 @@
               ],
               "default": null,
               "title": "Hooks Installed"
+            },
+            "review": {
+              "anyOf": [
+                {
+                  "$ref": "#/$defs/BranchReview"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "default": null
             }
           },
           "required": [
@@ -23474,6 +23792,73 @@
         },
         "output_schema": {
           "$defs": {
+            "BranchReview": {
+              "properties": {
+                "base_sha": {
+                  "title": "Base Sha",
+                  "type": "string",
+                  "x-ui": {
+                    "format": "code"
+                  }
+                },
+                "head_sha": {
+                  "title": "Head Sha",
+                  "type": "string",
+                  "x-ui": {
+                    "format": "code"
+                  }
+                },
+                "status": {
+                  "enum": [
+                    "running",
+                    "completed",
+                    "stale",
+                    "failed"
+                  ],
+                  "title": "Status",
+                  "type": "string",
+                  "x-ui": {
+                    "format": "badge",
+                    "tones": {
+                      "failed": "bad",
+                      "running": "info",
+                      "stale": "warn"
+                    }
+                  }
+                },
+                "verdict": {
+                  "anyOf": [
+                    {
+                      "type": "string"
+                    },
+                    {
+                      "type": "null"
+                    }
+                  ],
+                  "default": null,
+                  "title": "Verdict"
+                },
+                "error": {
+                  "anyOf": [
+                    {
+                      "type": "string"
+                    },
+                    {
+                      "type": "null"
+                    }
+                  ],
+                  "default": null,
+                  "title": "Error"
+                }
+              },
+              "required": [
+                "base_sha",
+                "head_sha",
+                "status"
+              ],
+              "title": "BranchReview",
+              "type": "object"
+            },
             "BranchRunState": {
               "enum": [
                 "running",
@@ -23776,6 +24161,17 @@
               ],
               "default": null,
               "title": "Hooks Installed"
+            },
+            "review": {
+              "anyOf": [
+                {
+                  "$ref": "#/$defs/BranchReview"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "default": null
             }
           },
           "required": [
@@ -23851,6 +24247,73 @@
         },
         "output_schema": {
           "$defs": {
+            "BranchReview": {
+              "properties": {
+                "base_sha": {
+                  "title": "Base Sha",
+                  "type": "string",
+                  "x-ui": {
+                    "format": "code"
+                  }
+                },
+                "head_sha": {
+                  "title": "Head Sha",
+                  "type": "string",
+                  "x-ui": {
+                    "format": "code"
+                  }
+                },
+                "status": {
+                  "enum": [
+                    "running",
+                    "completed",
+                    "stale",
+                    "failed"
+                  ],
+                  "title": "Status",
+                  "type": "string",
+                  "x-ui": {
+                    "format": "badge",
+                    "tones": {
+                      "failed": "bad",
+                      "running": "info",
+                      "stale": "warn"
+                    }
+                  }
+                },
+                "verdict": {
+                  "anyOf": [
+                    {
+                      "type": "string"
+                    },
+                    {
+                      "type": "null"
+                    }
+                  ],
+                  "default": null,
+                  "title": "Verdict"
+                },
+                "error": {
+                  "anyOf": [
+                    {
+                      "type": "string"
+                    },
+                    {
+                      "type": "null"
+                    }
+                  ],
+                  "default": null,
+                  "title": "Error"
+                }
+              },
+              "required": [
+                "base_sha",
+                "head_sha",
+                "status"
+              ],
+              "title": "BranchReview",
+              "type": "object"
+            },
             "BranchRunState": {
               "enum": [
                 "running",
@@ -24153,6 +24616,17 @@
               ],
               "default": null,
               "title": "Hooks Installed"
+            },
+            "review": {
+              "anyOf": [
+                {
+                  "$ref": "#/$defs/BranchReview"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "default": null
             }
           },
           "required": [
@@ -24174,6 +24648,55 @@
         "long_running": false,
         "danger": false,
         "confirm": true,
+        "query": false
+      },
+      {
+        "id": "review-branch",
+        "title": "Review",
+        "description": "Run a fresh advisory review of the current committed base and head.",
+        "input_schema": {
+          "properties": {
+            "run_id": {
+              "title": "Run Id",
+              "type": "integer",
+              "x-ui": {
+                "hidden": true
+              }
+            }
+          },
+          "required": [
+            "run_id"
+          ],
+          "title": "BranchRunInput",
+          "type": "object"
+        },
+        "output_schema": {
+          "description": "Handle to a long-running action; progress is reported by the jobs service.",
+          "properties": {
+            "job_id": {
+              "title": "Job Id",
+              "type": "string"
+            },
+            "kind": {
+              "title": "Kind",
+              "type": "string"
+            },
+            "title": {
+              "title": "Title",
+              "type": "string"
+            }
+          },
+          "required": [
+            "job_id",
+            "kind",
+            "title"
+          ],
+          "title": "JobRef",
+          "type": "object"
+        },
+        "long_running": true,
+        "danger": false,
+        "confirm": false,
         "query": false
       },
       {
@@ -33597,7 +34120,8 @@
                   "reopen-issue",
                   "set-labels",
                   "rerun-failed-jobs",
-                  "queue-issue"
+                  "queue-issue",
+                  "review-branch"
                 ],
                 "type": "string",
                 "x-ui": {
@@ -33611,6 +34135,7 @@
                     "queue-issue": "Queue issue",
                     "reopen-issue": "Reopen issue",
                     "rerun-failed-jobs": "Re-run failed jobs",
+                    "review-branch": "Review agent branches",
                     "set-labels": "Set labels"
                   }
                 }

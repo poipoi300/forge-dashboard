@@ -2023,6 +2023,26 @@ export interface paths {
         patch?: never;
         trace?: never;
     };
+    "/api/services/agents/actions/review-branch": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        /**
+         * Review
+         * @description Run a fresh advisory review of the current committed base and head.
+         */
+        post: operations["agents_review_branch"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
     "/api/services/agents/actions/runs": {
         parameters: {
             query?: never;
@@ -3742,6 +3762,22 @@ export interface components {
              */
             switch: boolean;
         };
+        /** BranchReview */
+        BranchReview: {
+            /** Base Sha */
+            base_sha: string;
+            /** Head Sha */
+            head_sha: string;
+            /**
+             * Status
+             * @enum {string}
+             */
+            status: "running" | "completed" | "stale" | "failed";
+            /** Verdict */
+            verdict: string | null;
+            /** Error */
+            error: string | null;
+        };
         /** BranchRun */
         BranchRun: {
             /** Id */
@@ -3803,6 +3839,7 @@ export interface components {
             deterministic_fixes: string[];
             /** Hooks Installed */
             hooks_installed: boolean | null;
+            review: components["schemas"]["BranchReview"] | null;
         };
         /** BranchRunInput */
         BranchRunInput: {
@@ -7083,7 +7120,7 @@ export interface components {
              * @description Actions allowed automatically when automation is enabled. All other actions require approval.
              * @default []
              */
-            automatic_actions: ("push" | "open-pull-request" | "merge-branch" | "create-issue" | "comment" | "close-issue" | "reopen-issue" | "set-labels" | "rerun-failed-jobs" | "queue-issue")[];
+            automatic_actions: ("push" | "open-pull-request" | "merge-branch" | "create-issue" | "comment" | "close-issue" | "reopen-issue" | "set-labels" | "rerun-failed-jobs" | "queue-issue" | "review-branch")[];
             /**
              * Provider route
              * @description Provider account to use for this repository's automated model calls.
@@ -7276,6 +7313,7 @@ export interface components {
             adopt?: components["schemas"]["RunKindSettings"];
             delegate?: components["schemas"]["RunKindSettings"];
             update_deps?: components["schemas"]["RunKindSettings"];
+            review?: components["schemas"]["RunKindSettings"];
         };
         /** RunListInput */
         RunListInput: {
@@ -11826,6 +11864,39 @@ export interface operations {
                 };
                 content: {
                     "application/json": components["schemas"]["BranchRun"];
+                };
+            };
+            /** @description Validation Error */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["HTTPValidationError"];
+                };
+            };
+        };
+    };
+    agents_review_branch: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["BranchRunInput"];
+            };
+        };
+        responses: {
+            /** @description Successful Response */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["JobRef"];
                 };
             };
             /** @description Validation Error */

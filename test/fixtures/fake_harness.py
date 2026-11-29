@@ -13,6 +13,7 @@ Modes, chosen by markers the dashboard's briefs carry:
   markers) over the project's, append forge's .gitignore lines, add a README
   setup section, and set [forge].template_revision.
 - "# Adopt": write forge.project.toml (invalid first when sabotaged).
+- "# Independent branch review": return a verdict from an empty directory.
 - anything else: write AGENT_WAS_HERE.md.
 With --exit-code <n> it exits with that code after printing an error result.
 """
@@ -63,8 +64,13 @@ CONFLICT = re.compile(r"^<<<<<<< [^\n]*\n(.*?)^=======\n(.*?)^>>>>>>> [^\n]*\n",
 
 emit({"type": "system", "subtype": "init", "model": "fake-harness", "session_id": "fake"})
 sabotage = options.sabotage_first and "Previous attempt" not in prompt
+result = "done"
 
-if "# Conflict brief" in prompt:
+if prompt.startswith("# Independent branch review\n"):
+    assert not any(cwd.iterdir())
+    result = "No issues found in the supplied diff."
+    say(result)
+elif "# Conflict brief" in prompt:
     say("Resolving conflicts by keeping both sides.")
     for path in re.findall(r"^### File: (.+)$", prompt, flags=re.MULTILINE):
         target = cwd / path.strip()
@@ -116,6 +122,8 @@ elif "# Adopt" in prompt:
     tool("Write", "forge.project.toml")
 else:
     say("Implementing the request.")
+    if prompt.startswith("Update this repository's dependencies"):
+        result = "first verdict marker"
     (cwd / "AGENT_WAS_HERE.md").write_text("# Done\n\n" + prompt.splitlines()[0] + "\n", encoding="utf-8", newline="\n")
     tool("Write", "AGENT_WAS_HERE.md")
 
@@ -128,7 +136,7 @@ emit(
         "num_turns": max(turns, 1),
         "duration_ms": int((time.time() - started) * 1000),
         "total_cost_usd": 0.0123,
-        "result": "done",
+        "result": result,
         "session_id": "fake",
     }
 )

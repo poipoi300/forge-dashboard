@@ -113,9 +113,12 @@ class RunKinds(BaseModel):
     update_deps: RunKindSettings = Field(
         default_factory=_with_project_commands, json_schema_extra=ui(group="Update dependencies")
     )
+    review: RunKindSettings = Field(
+        default_factory=lambda: RunKindSettings(permission_mode="plan"), json_schema_extra=ui(group="Branch review")
+    )
 
 
-RunKind = Literal["fork_sync", "standards", "adopt", "delegate", "update_deps"]
+RunKind = Literal["fork_sync", "standards", "adopt", "delegate", "update_deps", "review"]
 
 
 def render_argv(harness: HarnessConfig, settings: RunKindSettings, prompt: str, prompt_path: str) -> list[str]:
@@ -146,7 +149,13 @@ def render_stdin(harness: HarnessConfig, prompt: str, prompt_path: str) -> bytes
 
 
 def subscription_command(
-    provider: ProviderRoute, executable: str, settings: RunKindSettings, prompt: str, prompt_path: str
+    provider: ProviderRoute,
+    executable: str,
+    settings: RunKindSettings,
+    prompt: str,
+    prompt_path: str,
+    *,
+    review: bool = False,
 ) -> tuple[list[str], bytes | None]:
     """Launch a native account without custom profiles or provider endpoint overrides."""
     if provider == "claude":
@@ -154,11 +163,19 @@ def subscription_command(
         config.command[0] = executable
         config.command += [
             "--setting-sources",
-            "user",
+            "" if review else "user",
             "--strict-mcp-config",
             "--mcp-config",
             '{"mcpServers":{}}',
         ]
+        if review:
+            config.command += ["--safe-mode", "--no-session-persistence", "--tools", ""]
+            return render_argv(
+                config,
+                RunKindSettings(model=settings.model, permission_mode="plan", max_turns=settings.max_turns),
+                prompt,
+                prompt_path,
+            ), prompt.encode()
         settings = settings.model_copy(
             update={
                 "disallowed_tools": [*settings.disallowed_tools, "Agent", "Task"],
@@ -182,11 +199,14 @@ def subscription_command(
             "multi_agent",
             "--disable",
             "multi_agent_v2",
-            *(["--disable", "shell_tool"] if "Bash" in settings.disallowed_tools else []),
+            *(["--disable", "shell_tool"] if review or "Bash" in settings.disallowed_tools else []),
+            *(["--disable", "apps", "-c", 'web_search="disabled"'] if review else []),
             "exec",
             "--ephemeral",
+            *(["--ignore-user-config", "--skip-git-repo-check"] if review else []),
+            *(["--model", settings.model] if review and settings.model else []),
             "--sandbox",
-            "workspace-write",
+            "read-only" if review else "workspace-write",
             "--json",
             "-",
         ], prompt.encode()
@@ -195,13 +215,31 @@ def subscription_command(
         "--prompt-file",
         prompt_path,
         "--output-format",
-        "streaming-json",
+        "streaming-messages-json" if review else "streaming-json",
         "--permission-mode",
-        "acceptEdits",
+        "plan" if review else "acceptEdits",
         "--no-subagents",
         "--disable-web-search",
         "--no-memory",
-        *(["--tools", "Read,Edit,Write,Glob,Grep"] if "Bash" in settings.disallowed_tools else []),
+        *(
+            [
+                "--tools",
+                "todo_write",
+                "--disallowed-tools",
+                "todo_write,search_tool,use_tool",
+                "--deny",
+                "MCPTool",
+                "--no-auto-update",
+                "--sandbox",
+                "strict",
+            ]
+            if review
+            else ["--tools", "Read,Edit,Write,Glob,Grep"]
+            if "Bash" in settings.disallowed_tools
+            else []
+        ),
+        *(["--model", settings.model] if review and settings.model else []),
+        *(["--max-turns", str(settings.max_turns)] if review and settings.max_turns is not None else []),
     ], None
 
 
@@ -314,3 +352,12 @@ def result_of(record: Mapping[str, JsonValue]) -> RunResult:
         duration_ms=int(duration) if duration is not None else None,
         session_id=session if isinstance(session, str) else None,
     )
+
+
+def codex_message(record: Mapping[str, JsonValue]) -> str | None:
+    """Final assistant messages in Codex exec's JSON stream."""
+    item = record.get("item")
+    if record.get("type") == "item.completed" and isinstance(item, dict) and item.get("type") == "agent_message":
+        text = item.get("text")
+        return text if isinstance(text, str) else None
+    return None

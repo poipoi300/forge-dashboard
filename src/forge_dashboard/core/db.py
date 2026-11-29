@@ -160,6 +160,7 @@ MIGRATIONS: tuple[str, ...] = (
         done INTEGER NOT NULL DEFAULT 0
     );
     """,
+    "ALTER TABLE branch_runs ADD COLUMN review TEXT;",
 )
 
 

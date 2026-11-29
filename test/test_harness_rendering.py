@@ -58,3 +58,18 @@ def test_issue_driven_runs_may_run_project_tools_but_not_arbitrary_commands() ->
         assert not any(tool.startswith("Bash(git") for tool in settings.allowed_tools)
         assert {"WebFetch", "WebSearch"} <= set(settings.disallowed_tools)
     assert not any(tool.startswith("Bash") for tool in kinds.fork_sync.allowed_tools)
+
+
+def test_claude_branch_review_disables_tools_and_session_persistence() -> None:
+    argv, stdin = harness.subscription_command("claude", "claude", RunKinds().review, "diff", "/p", review=True)
+    assert argv[argv.index("--tools") + 1] == ""
+    assert "--safe-mode" in argv and "--no-session-persistence" in argv and "--strict-mcp-config" in argv
+    assert stdin == b"diff"
+
+
+def test_grok_branch_review_disables_builtin_and_mcp_tools() -> None:
+    argv, stdin = harness.subscription_command("grok", "grok", RunKinds().review, "diff", "/p", review=True)
+    assert argv[argv.index("--tools") + 1] == "todo_write"
+    assert argv[argv.index("--disallowed-tools") + 1].split(",") == ["todo_write", "search_tool", "use_tool"]
+    assert {"MCPTool", "strict", "streaming-messages-json", "--no-memory", "--no-subagents"} <= set(argv)
+    assert argv[argv.index("--prompt-file") + 1] == "/p" and stdin is None
