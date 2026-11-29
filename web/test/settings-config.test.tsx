@@ -343,6 +343,7 @@ describe("SettingsPage service sections", () => {
       formField("codex_quota").getByRole("spinbutton", { name: "Quota ceiling (%)" }),
       "75",
     );
+    await user.type(formField("trusted_vouchers").getByRole("textbox"), "grok-triage{Enter}");
     await user.click(saveButton());
     await screen.findByText("Automation settings saved");
     expect(api.callsTo("PUT", "/api/services/automation/config").map((call) => call.body)).toEqual([
@@ -355,6 +356,9 @@ describe("SettingsPage service sections", () => {
             automatic_actions: ["queue-issue"],
             provider_route: "codex",
             quota_weight: 1,
+            vouched_label: "vouched",
+            trusted_vouchers: ["grok-triage"],
+            trusted_voucher_ids: [],
           },
         ],
         claude_quota: quota,

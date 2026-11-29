@@ -25,6 +25,7 @@ from forge_dashboard.services.projects import ProjectsService
 from forge_dashboard.services.scheduler import SchedulerService
 from forge_dashboard.services.settings import SettingsService
 from forge_dashboard.services.standards import StandardsService
+from forge_dashboard.services.vouched import VouchedPickupService
 
 
 def build_runtime(paths: DataPaths) -> Runtime:
@@ -45,6 +46,7 @@ def build_runtime(paths: DataPaths) -> Runtime:
     agents = AgentsService(runtime, projects, jobs, checks, automation)
     forks = ForksService(runtime, projects, git, jobs, scheduler, checks, agents)
     github = GitHubService(runtime, projects, jobs)
+    vouched = VouchedPickupService(runtime, projects, automation, github, agents)
     bridge = GitHubBridge(github)
     agents.connect_github(bridge, bridge)
     forks.connect_github(bridge.parent_clone_url)
@@ -69,6 +71,7 @@ def build_runtime(paths: DataPaths) -> Runtime:
             ForgeRunsService(runtime, projects),
             GalleryService(runtime, jobs),
             automation,
+            vouched,
             SettingsService(runtime, projects),
             ActionsService(runtime, projects, jobs, project_services.url_for),
             discovery,

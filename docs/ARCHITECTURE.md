@@ -203,6 +203,30 @@ to their section.
   at least the reserve when a feed rounds or delays usage. Limits govern
   dashboard dispatch using these estimates, and provider usage is shared
   with interactive sessions.
+- **Vouched pickup fails closed against post-vouch tampering.**
+  `fetch_vouch_subject` reads issue/PR content, labels, timeline events
+  (including PR commits and head/base mutations), GraphQL `userContentEdits`
+  (requiring explicit pagination flags and node lists), comment edit histories,
+  and PR reviews in one atomic GraphQL query with `followRenames: false` and
+  canonical `nameWithOwner` verification against the live git origin.
+  `domain/vouch.py` verifies the item is open, the active vouch label came from
+  the maintainer or a configured `trusted_vouchers` login (or immutable
+  `trusted_voucher_ids`), no untrusted edit or title rename landed at or after
+  vouching, comment edits belong solely to trusted vouchers, and PR heads have
+  no post-vouch commits/force-pushes/base changes and carry a strictly
+  pre-vouch (`< vouched_at`) trusted `APPROVED` review or unedited-after-vouch
+  `vouch-sha:` attestation for the exact head SHA. `VouchedPickupService`
+  reserves dispatch keys independently of skip history before queueing
+  (releasing only confirmed transient preflight failures before worktree
+  creation, including GraphQL 200 rate limits and HTTP 502/503/504, and cleaning
+  up any partially created worktree/ref first), classifies missing subjects vs
+  missing repositories via typed `NotFoundError.resource`, enforces
+  `policy.provider_route`, acquires the agent slot before revalidating live
+  policy, bound harness config, and issue state (re-checking full vouch
+  authorization synchronously after GitHub awaits, before worktree creation,
+  and immediately before harness spawn), runs inside Bubblewrap isolation with
+  `gitops.without_project_code` (including credential-helper lockdown), and
+  lands strictly on local worktree review branches.
 
 ## Projects, launch, and logs
 

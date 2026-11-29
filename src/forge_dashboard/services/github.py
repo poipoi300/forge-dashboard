@@ -14,7 +14,7 @@ from __future__ import annotations
 import asyncio
 import contextlib
 import time
-from collections.abc import Iterator
+from collections.abc import Awaitable, Callable, Iterator
 from dataclasses import dataclass
 from typing import TYPE_CHECKING, ClassVar, Literal, override
 
@@ -26,6 +26,7 @@ from forge_dashboard.core.service import ActionError, Done, NoInput, ProjectRef,
 from forge_dashboard.core.tasks import BackgroundTasks, repeat
 from forge_dashboard.core.ui import ui
 from forge_dashboard.domain.summary import CiFacts, GitHubLink, IssueFacts
+from forge_dashboard.domain.vouch import VouchSubject
 from forge_dashboard.github.auth import (
     AuthSource,
     GitHubAuth,
@@ -39,6 +40,7 @@ from forge_dashboard.github.client import (
     NotFoundError,
     RateLimitedError,
     UnauthorizedError,
+    UnavailableError,
     validate_list,
     validate_payload,
 )
@@ -46,6 +48,7 @@ from forge_dashboard.github.facts import ci_facts, has_active_run, issue_facts, 
 from forge_dashboard.github.fetch import (
     RepoSnapshot,
     fetch_pulls,
+    fetch_vouch_subject,
     find_milestone,
     pull_checks_rollup,
     take_snapshot,
@@ -337,6 +340,10 @@ def _action_status(error: GitHubError) -> int:
     match error:
         case RateLimitedError():
             return 429
+        case UnavailableError(status=status) if status in (503, 504):
+            return status
+        case UnavailableError():
+            return 503
         case NotFoundError():
             return 404
         case UnauthorizedError():
@@ -363,9 +370,61 @@ class GitHubService(Service[GitHubConfig, GitHubState], ProjectListener):
         self._api_client: GitHubClient | None = None
         self._auth_lock = asyncio.Lock()
         self._announced: set[str] = set()
+        self._snapshot_listeners: list[Callable[[ProjectRecord, str, RepoSnapshot], Awaitable[None]]] = []
         self._wakeup = asyncio.Event()
         self._background = BackgroundTasks()
         projects.listen(self)
+
+    def add_snapshot_listener(self, listener: Callable[[ProjectRecord, str, RepoSnapshot], Awaitable[None]]) -> None:
+        """Register an async callback notified whenever a repository snapshot succeeds."""
+        self._snapshot_listeners.append(listener)
+
+    async def _verified_reader(self, project_id: str, expected_repo: str | None) -> tuple[GitHubClient, str]:
+        """Resolve the live origin remote so an origin change cannot read the wrong repository."""
+        record = self._projects.record(project_id)
+        live_slug = await self._origin_slug(record)
+        if live_slug is None:
+            raise ActionError(f"{project_id} is not on GitHub: its origin remote is not a github.com repository", 409)
+        if expected_repo is not None and live_slug.lower() != expected_repo.lower():
+            raise ActionError(
+                f"{project_id} origin is now {live_slug!r}, not expected {expected_repo!r}",
+                status=409,
+            )
+        return await self._api(), live_slug
+
+    async def vouch_subject(
+        self,
+        project_id: str,
+        number: int,
+        *,
+        expected_repo: str | None = None,
+        is_pull_request: bool = False,
+        essential: bool = False,
+    ) -> VouchSubject:
+        """Fetch an atomic issue or PR snapshot for vouch verification against the live origin repo."""
+        api, slug = await self._verified_reader(project_id, expected_repo)
+        with self._github_errors():
+            return await fetch_vouch_subject(api, slug, number, is_pull_request=is_pull_request, essential=essential)
+
+    async def open_issues_with_label(
+        self,
+        project_id: str,
+        label: str,
+        *,
+        expected_repo: str | None = None,
+        essential: bool = False,
+    ) -> list[IssuePayload]:
+        """All open non-PR issues carrying `label` for a project's live origin repository (exhausts pagination)."""
+        api, slug = await self._verified_reader(project_id, expected_repo)
+        with self._github_errors():
+            page = await api.get_pages(
+                f"/repos/{slug}/issues",
+                IssuePayload,
+                {"state": "open", "labels": label, "sort": "created", "direction": "asc"},
+                max_pages=None,
+                essential=essential,
+            )
+            return [item for item in page.items if not item.is_pull_request]
 
     # --- lifecycle ---
 
@@ -515,9 +574,17 @@ class GitHubService(Service[GitHubConfig, GitHubState], ProjectListener):
                 rate_limit_wait_s = error.reset_at - time.time()
         else:
             self._record_snapshot(tracked, tracked.slug, snapshot)
+            await self._notify_snapshot(tracked.record, tracked.slug, snapshot)
         interval_s = self.config.active_poll_s if tracked.ci_active else self.config.idle_poll_s
         tracked.due_at = time.monotonic() + max(interval_s, rate_limit_wait_s)
         self._publish_state()
+
+    async def _notify_snapshot(self, record: ProjectRecord, slug: str, snapshot: RepoSnapshot) -> None:
+        for listener in self._snapshot_listeners:
+            try:
+                await listener(record, slug, snapshot)
+            except Exception:
+                self.runtime.log.exception("GitHub snapshot listener failed for %s", record.id)
 
     def _record_snapshot(self, tracked: _Tracked, slug: str, snapshot: RepoSnapshot) -> None:
         milestone_title = _milestone_title(tracked.record)

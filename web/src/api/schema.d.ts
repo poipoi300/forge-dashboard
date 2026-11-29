@@ -2753,6 +2753,121 @@ export interface paths {
         patch?: never;
         trace?: never;
     };
+    "/api/services/vouched/config": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /** Endpoint */
+        get: operations["vouched_get_config"];
+        /** Endpoint */
+        put: operations["vouched_put_config"];
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/services/vouched/state": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /** Endpoint */
+        get: operations["vouched_get_state"];
+        put?: never;
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/services/vouched/actions/check-issue": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        /**
+         * Check issue vouch
+         * @description Evaluate whether one GitHub issue passes the repository's vouch policy.
+         */
+        post: operations["vouched_check_issue"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/services/vouched/actions/check-pull": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        /**
+         * Check pull request vouch
+         * @description Evaluate whether one GitHub pull request passes the repository's vouch and head-SHA guards.
+         */
+        post: operations["vouched_check_pull"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/services/vouched/actions/pickups": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        /**
+         * Vouched pickup history
+         * @description Recent vouched pickup and skip decisions, newest first.
+         */
+        post: operations["vouched_pickups"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/services/vouched/actions/scan": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        /**
+         * Scan vouched issues
+         * @description Scan open issues carrying the repo's vouched label and queue verified ones on local branches.
+         */
+        post: operations["vouched_scan"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
     "/api/services/settings/config": {
         parameters: {
             query?: never;
@@ -3479,6 +3594,8 @@ export interface components {
         /** AgentsConfig */
         AgentsConfig: {
             harness?: components["schemas"]["HarnessConfig"];
+            /** Harness Route */
+            harness_route?: ("claude" | "codex" | "grok") | null;
             kinds?: components["schemas"]["RunKinds"];
             /** Claude Projects Dir */
             claude_projects_dir?: string | null;
@@ -4145,6 +4262,21 @@ export interface components {
             conflicted_files: string[];
             /** Checked At */
             checked_at: number;
+        };
+        /**
+         * ContentEdit
+         * @description One recorded edit from GitHub GraphQL `userContentEdits`.
+         */
+        ContentEdit: {
+            /** Editor */
+            editor: string | null;
+            /** Editor Id */
+            editor_id: number | null;
+            /**
+             * Edited At
+             * Format: date-time
+             */
+            edited_at: string;
         };
         /** CoverageReport */
         CoverageReport: {
@@ -6415,6 +6547,21 @@ export interface components {
             /** Path */
             path: string;
         };
+        /** Pickups */
+        Pickups: {
+            /** Records */
+            records: components["schemas"]["VouchedPickupRecord"][];
+        };
+        /** PickupsInput */
+        PickupsInput: {
+            /** Project Id */
+            project_id?: string | null;
+            /**
+             * Limit
+             * @default 50
+             */
+            limit: number;
+        };
         /** PinnedMetric */
         PinnedMetric: {
             /** Id */
@@ -6949,6 +7096,24 @@ export interface components {
              * @default 1
              */
             quota_weight: number;
+            /**
+             * Vouched label
+             * @description GitHub label marking an issue or PR as approved for automated pickup.
+             * @default vouched
+             */
+            vouched_label: string;
+            /**
+             * Trusted vouchers
+             * @description Additional GitHub logins (including app bots like name[bot]) allowed to apply the vouched label alongside the maintainer.
+             * @default []
+             */
+            trusted_vouchers: string[];
+            /**
+             * Trusted voucher IDs
+             * @description Optional immutable GitHub user/bot database IDs. When set, vouch checks require an ID match instead of relying on mutable logins.
+             * @default []
+             */
+            trusted_voucher_ids: number[];
         };
         /** RepoState */
         RepoState: {
@@ -7810,6 +7975,155 @@ export interface components {
             input: unknown;
             /** Context */
             ctx: Record<string, never>;
+        };
+        /**
+         * VouchCheckResult
+         * @description Inspection result for one issue or PR against the repository's vouch policy.
+         */
+        VouchCheckResult: {
+            /** Repo */
+            repo: string;
+            /** Number */
+            number: number;
+            /** Is Pull Request */
+            is_pull_request: boolean;
+            /** Policy Enabled */
+            policy_enabled: boolean;
+            /** Auto Pickup Allowed */
+            auto_pickup_allowed: boolean;
+            verdict: components["schemas"]["VouchVerdict"];
+        };
+        /**
+         * VouchComment
+         * @description One comment on the issue or pull request, together with its edit audit trail.
+         */
+        VouchComment: {
+            /** Id */
+            id: string | number;
+            /** Author */
+            author: string | null;
+            /** Author Id */
+            author_id: number | null;
+            /** Body */
+            body: string;
+            /**
+             * Created At
+             * Format: date-time
+             */
+            created_at: string;
+            /** Last Edited At */
+            last_edited_at: string | null;
+            /** Edits */
+            edits: components["schemas"]["ContentEdit"][] | null;
+            /**
+             * Edits Complete
+             * @default true
+             */
+            edits_complete: boolean;
+        };
+        /**
+         * VouchScanResult
+         * @description Summary of scanning one project's open vouched issues.
+         */
+        VouchScanResult: {
+            /** Project Id */
+            project_id: string;
+            /** Repo */
+            repo: string | null;
+            /**
+             * Dispatched
+             * @default 0
+             */
+            dispatched: number;
+            /**
+             * Skipped
+             * @default 0
+             */
+            skipped: number;
+            /**
+             * Already Dispatched
+             * @default 0
+             */
+            already_dispatched: number;
+            /** Records */
+            records: components["schemas"]["VouchedPickupRecord"][];
+        };
+        /**
+         * VouchVerdict
+         * @description Outcome of verifying one issue or pull request against a repository policy.
+         */
+        VouchVerdict: {
+            /** Approved */
+            approved: boolean;
+            /**
+             * Reason
+             * @enum {string}
+             */
+            reason: "vouched" | "not-open" | "missing-label" | "labels-incomplete" | "timeline-incomplete" | "comments-incomplete" | "untrusted-voucher" | "untrusted-title-rename" | "untrusted-edit-after-vouch" | "unverified-edit-history" | "missing-pr-sha" | "pr-head-changed-after-vouch" | "unattested-pr-sha" | "provider-route-mismatch";
+            /** Vouched By */
+            vouched_by: string | null;
+            /** Vouched At */
+            vouched_at: string | null;
+            /** Vouch Key */
+            vouch_key: string | null;
+            /**
+             * Trusted Comments
+             * @default []
+             */
+            trusted_comments: components["schemas"]["VouchComment"][];
+            /**
+             * Detail
+             * @default
+             */
+            detail: string;
+        };
+        /**
+         * VouchedPickupRecord
+         * @description Persisted UI history outcome for one vouched issue candidate.
+         */
+        VouchedPickupRecord: {
+            /** Repo */
+            repo: string;
+            /** Project Id */
+            project_id: string;
+            /** Issue Number */
+            issue_number: number;
+            /** Issue Title */
+            issue_title: string;
+            /**
+             * Status
+             * @enum {string}
+             */
+            status: "dispatched" | "skipped";
+            /**
+             * Reason
+             * @enum {string}
+             */
+            reason: "vouched" | "not-open" | "missing-label" | "labels-incomplete" | "timeline-incomplete" | "comments-incomplete" | "untrusted-voucher" | "untrusted-title-rename" | "untrusted-edit-after-vouch" | "unverified-edit-history" | "missing-pr-sha" | "pr-head-changed-after-vouch" | "unattested-pr-sha" | "provider-route-mismatch";
+            /** Vouched By */
+            vouched_by: string | null;
+            /** Vouch Key */
+            vouch_key: string | null;
+            /** Job Id */
+            job_id: string | null;
+            /**
+             * Detail
+             * @default
+             */
+            detail: string;
+            /** Updated At */
+            updated_at: number;
+        };
+        /** VouchedState */
+        VouchedState: {
+            /** Records */
+            records: components["schemas"]["VouchedPickupRecord"][];
+        };
+        /** VouchedStateSnapshot */
+        VouchedStateSnapshot: {
+            /** Rev */
+            rev: number;
+            state: components["schemas"]["VouchedState"];
         };
         /** WebhookTarget */
         WebhookTarget: {
@@ -12817,6 +13131,211 @@ export interface operations {
                 };
                 content: {
                     "application/json": components["schemas"]["NoInputSnapshot"];
+                };
+            };
+        };
+    };
+    vouched_get_config: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Successful Response */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["NoInput"];
+                };
+            };
+        };
+    };
+    vouched_put_config: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["NoInput"];
+            };
+        };
+        responses: {
+            /** @description Successful Response */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["NoInput"];
+                };
+            };
+            /** @description Validation Error */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["HTTPValidationError"];
+                };
+            };
+        };
+    };
+    vouched_get_state: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Successful Response */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["VouchedStateSnapshot"];
+                };
+            };
+        };
+    };
+    vouched_check_issue: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["IssueRef"];
+            };
+        };
+        responses: {
+            /** @description Successful Response */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["VouchCheckResult"];
+                };
+            };
+            /** @description Validation Error */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["HTTPValidationError"];
+                };
+            };
+        };
+    };
+    vouched_check_pull: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["IssueRef"];
+            };
+        };
+        responses: {
+            /** @description Successful Response */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["VouchCheckResult"];
+                };
+            };
+            /** @description Validation Error */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["HTTPValidationError"];
+                };
+            };
+        };
+    };
+    vouched_pickups: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["PickupsInput"];
+            };
+        };
+        responses: {
+            /** @description Successful Response */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["Pickups"];
+                };
+            };
+            /** @description Validation Error */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["HTTPValidationError"];
+                };
+            };
+        };
+    };
+    vouched_scan: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["ProjectRef"];
+            };
+        };
+        responses: {
+            /** @description Successful Response */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["VouchScanResult"];
+                };
+            };
+            /** @description Validation Error */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["HTTPValidationError"];
                 };
             };
         };
