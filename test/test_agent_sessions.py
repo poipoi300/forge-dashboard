@@ -1,0 +1,606 @@
+"""Multi-provider session and process insight across Claude, Codex, Grok, OpenCode, and T3."""
+
+import json
+import sqlite3
+from collections.abc import Iterator
+from contextlib import closing, contextmanager
+from pathlib import Path
+from urllib.parse import quote
+
+import psutil
+import pytest
+
+from forge_dashboard.domain import agent_sessions
+from forge_dashboard.domain.agent_sessions import (
+    AgentProcess,
+    AgentSessionIndex,
+    SessionSources,
+    active_agent_processes,
+    codex_sessions_for_project,
+    detect_agent_provider,
+    grok_sessions_for_project,
+    opencode_sessions_for_project,
+    resolve_sources,
+    running_agent_processes,
+    sessions_for_project,
+    t3_sessions_for_project,
+)
+from forge_dashboard.domain.claude_sessions import encode_project_path
+
+
+@pytest.fixture
+def project(tmp_path: Path) -> Path:
+    path = tmp_path / "work" / "My App"
+    path.mkdir(parents=True)
+    return path
+
+
+def _write_codex_rollout(path: Path, session_id: str, cwd: Path, prompt: str, *, include_wrapper: bool = True) -> None:
+    path.parent.mkdir(parents=True, exist_ok=True)
+    records: list[dict[str, object]] = [
+        {
+            "timestamp": "2026-11-20T10:00:00.000Z",
+            "type": "session_meta",
+            "payload": {"id": session_id, "cwd": str(cwd), "timestamp": "2026-11-20T10:00:00.000Z"},
+        }
+    ]
+    if include_wrapper:
+        records.append(
+            {
+                "timestamp": "2026-11-20T10:00:01.000Z",
+                "type": "response_item",
+                "payload": {
+                    "type": "message",
+                    "role": "user",
+                    "content": [{"type": "input_text", "text": "# AGENTS.md instructions for /repo\n\nrules"}],
+                },
+            }
+        )
+    records.extend(
+        [
+            {
+                "timestamp": "2026-11-20T10:01:00.000Z",
+                "type": "response_item",
+                "payload": {"type": "message", "role": "user", "content": [{"type": "input_text", "text": prompt}]},
+            },
+            {
+                "timestamp": "2026-11-20T10:04:00.000Z",
+                "type": "response_item",
+                "payload": {"type": "message", "role": "assistant", "content": [{"type": "output_text", "text": "ok"}]},
+            },
+        ]
+    )
+    path.write_text("\n".join(json.dumps(r) for r in records) + "\n", encoding="utf-8")
+
+
+def _write_opencode_db(
+    db_path: Path, rows: list[tuple[str, str, str, int, int, int, int | None]], *, wal: bool = False
+) -> None:
+    db_path.parent.mkdir(parents=True, exist_ok=True)
+    with closing(sqlite3.connect(db_path)) as conn:
+        if wal:
+            conn.execute("PRAGMA journal_mode=WAL")
+        conn.executescript(
+            """
+            CREATE TABLE session (
+                id TEXT PRIMARY KEY,
+                directory TEXT NOT NULL,
+                title TEXT NOT NULL,
+                time_created INTEGER NOT NULL,
+                time_updated INTEGER NOT NULL,
+                time_archived INTEGER
+            );
+            CREATE TABLE message (
+                id TEXT PRIMARY KEY,
+                session_id TEXT NOT NULL
+            );
+            """
+        )
+        for sid, directory, title, created_ms, updated_ms, msg_count, archived in rows:
+            conn.execute(
+                "INSERT INTO session VALUES (?,?,?,?,?,?)",
+                (sid, directory, title, created_ms, updated_ms, archived),
+            )
+            for idx in range(msg_count):
+                conn.execute("INSERT INTO message VALUES (?,?)", (f"{sid}-m{idx}", sid))
+        conn.commit()
+
+
+def _write_t3_db(
+    db_path: Path, rows: list[tuple[str, str, str, str, str, int, str | None]], *, wal: bool = False
+) -> None:
+    db_path.parent.mkdir(parents=True, exist_ok=True)
+    with closing(sqlite3.connect(db_path)) as conn:
+        if wal:
+            conn.execute("PRAGMA journal_mode=WAL")
+        conn.executescript(
+            """
+            CREATE TABLE projection_projects (
+                project_id TEXT PRIMARY KEY,
+                workspace_root TEXT NOT NULL,
+                deleted_at TEXT
+            );
+            CREATE TABLE orchestration_v2_projection_threads (
+                thread_id TEXT PRIMARY KEY,
+                project_id TEXT NOT NULL,
+                title TEXT NOT NULL,
+                created_at TEXT NOT NULL,
+                updated_at TEXT NOT NULL,
+                deleted_at TEXT
+            );
+            CREATE TABLE orchestration_v2_projection_thread_item_counts (
+                thread_id TEXT PRIMARY KEY,
+                item_count INTEGER NOT NULL
+            );
+            """
+        )
+        seen_projects: set[str] = set()
+        for tid, workspace_root, title, created_at, updated_at, count, deleted_at in rows:
+            pid = f"p-{abs(hash(workspace_root))}"
+            if pid not in seen_projects:
+                conn.execute("INSERT INTO projection_projects VALUES (?,?,NULL)", (pid, workspace_root))
+                seen_projects.add(pid)
+            conn.execute(
+                "INSERT INTO orchestration_v2_projection_threads VALUES (?,?,?,?,?,?)",
+                (tid, pid, title, created_at, updated_at, deleted_at),
+            )
+            conn.execute("INSERT INTO orchestration_v2_projection_thread_item_counts VALUES (?,?)", (tid, count))
+        conn.commit()
+
+
+def test_default_paths_respect_provider_environment_overrides(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> None:
+    monkeypatch.setenv("CLAUDE_CONFIG_DIR", str(tmp_path / "cl"))
+    monkeypatch.setenv("CODEX_HOME", str(tmp_path / "cx"))
+    monkeypatch.setenv("GROK_HOME", str(tmp_path / "gk"))
+    monkeypatch.setenv("XDG_DATA_HOME", str(tmp_path / "xdg"))
+    monkeypatch.setenv("T3CODE_HOME", str(tmp_path / "t3"))
+
+    sources = resolve_sources()
+    assert sources == SessionSources(
+        claude_projects_dir=tmp_path / "cl" / "projects",
+        codex_sessions_dir=tmp_path / "cx" / "sessions",
+        grok_sessions_dir=tmp_path / "gk" / "sessions",
+        opencode_db_path=tmp_path / "xdg" / "opencode" / "opencode.db",
+        t3_state_db_path=tmp_path / "t3" / "userdata" / "statev2.sqlite",
+    )
+
+
+def test_codex_reader_skips_instruction_wrappers_and_revalidates_populated_rollout(
+    tmp_path: Path, project: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    codex_dir = tmp_path / "codex" / "sessions"
+    other = tmp_path / "work" / "Other"
+    other.mkdir()
+    rollout = codex_dir / "2026" / "11" / "20" / "rollout-1.jsonl"
+    _write_codex_rollout(rollout, "cx-1", project / "sub", "Fix the retry loop\nmore details")
+    _write_codex_rollout(codex_dir / "2026" / "11" / "20" / "rollout-other.jsonl", "cx-2", other, "Unrelated")
+
+    # R14: a rollout scanned before line 1 is written becomes visible once populated on the same index.
+    late = codex_dir / "2026" / "11" / "20" / "rollout-late.jsonl"
+    late.write_text("", encoding="utf-8")
+
+    index = AgentSessionIndex()
+    [found] = codex_sessions_for_project(codex_dir, project, index=index)
+    assert (found.id, found.provider, found.first_prompt, found.message_count, found.duration_s) == (
+        "cx-1",
+        "codex",
+        "Fix the retry loop",
+        3,
+        240.0,
+    )
+    assert codex_sessions_for_project(codex_dir, project, index=index)[0] is found
+
+    _write_codex_rollout(late, "cx-late", project, "Late arrival", include_wrapper=False)
+    ids = {session.id for session in codex_sessions_for_project(codex_dir, project, index=index)}
+    assert ids == {"cx-1", "cx-late"}
+
+    parsed_paths: list[Path] = []
+    original_parse = agent_sessions._parse_codex_file
+
+    def spy_parse(path: Path) -> agent_sessions.AgentSession | None:
+        parsed_paths.append(path)
+        return original_parse(path)
+
+    fresh = AgentSessionIndex()
+    monkeypatch.setattr(agent_sessions, "_parse_codex_file", spy_parse)
+    codex_sessions_for_project(codex_dir, project, index=fresh)
+    assert set(parsed_paths) == {rollout, late}
+    rollout.unlink()
+    late.unlink()
+    assert codex_sessions_for_project(codex_dir, project, index=index) == []
+
+
+def test_grok_reader_decodes_workspace_dirs_and_nanosecond_timestamps(tmp_path: Path, project: Path) -> None:
+    grok_dir = tmp_path / "grok" / "sessions"
+    encoded = quote(str(project), safe="")
+    session_dir = grok_dir / encoded / "gk-1"
+    session_dir.mkdir(parents=True)
+    (session_dir / "chat_history.jsonl").write_text("{}\n", encoding="utf-8")
+    (session_dir / "summary.json").write_text(
+        json.dumps(
+            {
+                "created_at": "2026-11-21T07:22:31.886252222Z",
+                "updated_at": "2026-11-21T07:23:31.886252222Z",
+                "num_chat_messages": 6,
+                "generated_title": "Audit parser edge cases",
+            }
+        ),
+        encoding="utf-8",
+    )
+    bad = grok_dir / encoded / "gk-bad"
+    bad.mkdir(parents=True)
+    (bad / "summary.json").write_text("{corrupt", encoding="utf-8")
+
+    index = AgentSessionIndex()
+    [found] = grok_sessions_for_project(grok_dir, project, index=index)
+    assert (found.id, found.provider, found.first_prompt, found.message_count, found.duration_s) == (
+        "gk-1",
+        "grok",
+        "Audit parser edge cases",
+        6,
+        60.0,
+    )
+    assert found.transcript_path.endswith("chat_history.jsonl")
+    assert grok_sessions_for_project(grok_dir, project, index=index)[0] is found
+
+
+def test_opencode_and_t3_sqlite_readers_leave_closed_wal_source_dirs_untouched(tmp_path: Path, project: Path) -> None:
+    other = tmp_path / "work" / "Other"
+    other.mkdir()
+    oc_dir = tmp_path / "oc_store"
+    oc_db = oc_dir / "opencode.db"
+    _write_opencode_db(
+        oc_db,
+        [
+            ("ses-1", str(project), "Verify strip mode", 1_795_000_000_000, 1_795_000_120_000, 4, None),
+            ("ses-archived", str(project), "Archived", 1_795_000_000_000, 1_795_000_010_000, 2, 1_795_000_020_000),
+            ("ses-other", str(other), "Other", 1_795_000_000_000, 1_795_000_010_000, 2, None),
+        ],
+        wal=True,
+    )
+    before_oc = set(oc_dir.iterdir())
+    index = AgentSessionIndex()
+    [oc] = opencode_sessions_for_project(oc_db, project, index=index)
+    # R13: reading a closed WAL-mode database must not create -wal/-shm sidecars in the source directory.
+    assert set(oc_dir.iterdir()) == before_oc
+    assert (oc.id, oc.provider, oc.first_prompt, oc.message_count, oc.duration_s) == (
+        "ses-1",
+        "opencode",
+        "Verify strip mode",
+        4,
+        120.0,
+    )
+
+    t3_dir = tmp_path / "t3_store"
+    t3_db = t3_dir / "statev2.sqlite"
+    _write_t3_db(
+        t3_db,
+        [
+            (
+                "thr-1",
+                str(project),
+                "Multi-provider adapters",
+                "2026-11-28T10:00:00Z",
+                "2026-11-28T10:05:00Z",
+                12,
+                None,
+            ),
+            (
+                "thr-del",
+                str(project),
+                "Deleted",
+                "2026-11-28T09:00:00Z",
+                "2026-11-28T09:05:00Z",
+                2,
+                "2026-11-28T09:10:00Z",
+            ),
+            ("thr-other", str(other), "Elsewhere", "2026-11-28T10:00:00Z", "2026-11-28T10:05:00Z", 3, None),
+        ],
+        wal=True,
+    )
+    before_t3 = set(t3_dir.iterdir())
+    [t3] = t3_sessions_for_project(t3_db, project, index=index)
+    assert set(t3_dir.iterdir()) == before_t3
+    assert (t3.id, t3.provider, t3.first_prompt, t3.message_count, t3.duration_s) == (
+        "thr-1",
+        "t3",
+        "Multi-provider adapters",
+        12,
+        300.0,
+    )
+
+    corrupt = tmp_path / "corrupt.db"
+    corrupt.write_text("not sqlite", encoding="utf-8")
+    assert opencode_sessions_for_project(corrupt, project, index=index) == []
+    assert t3_sessions_for_project(corrupt, project, index=index) == []
+
+
+def test_transient_sqlite_snapshot_failure_is_not_cached_as_empty(
+    tmp_path: Path, project: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from forge_dashboard.domain import agent_sessions
+
+    oc_db = tmp_path / "opencode.db"
+    _write_opencode_db(oc_db, [("ses-retry", str(project), "Retry me", 1_795_000_000_000, 1_795_000_010_000, 1, None)])
+    t3_db = tmp_path / "statev2.sqlite"
+    _write_t3_db(
+        t3_db, [("thr-retry", str(project), "Retry T3", "2026-11-28T10:00:00Z", "2026-11-28T10:05:00Z", 1, None)]
+    )
+
+    real_open = agent_sessions._open_sqlite_snapshot
+    failed_once: set[Path] = set()
+
+    @contextmanager
+    def flaky_open(path: Path) -> Iterator[sqlite3.Connection]:
+        if path not in failed_once:
+            failed_once.add(path)
+            raise OSError("transient copy failure")
+        with real_open(path) as conn:
+            yield conn
+
+    monkeypatch.setattr(agent_sessions, "_open_sqlite_snapshot", flaky_open)
+    index = AgentSessionIndex()
+    # R19: first read fails transiently, second read on the SAME unchanged DB and index succeeds.
+    assert opencode_sessions_for_project(oc_db, project, index=index) == []
+    assert [s.id for s in opencode_sessions_for_project(oc_db, project, index=index)] == ["ses-retry"]
+    assert t3_sessions_for_project(t3_db, project, index=index) == []
+    assert [s.id for s in t3_sessions_for_project(t3_db, project, index=index)] == ["thr-retry"]
+
+
+def test_combined_sessions_merge_every_provider_newest_first(tmp_path: Path, project: Path) -> None:
+    claude_dir = tmp_path / "claude"
+    exact = claude_dir / encode_project_path(project)
+    exact.mkdir(parents=True)
+    (exact / "cl-1.jsonl").write_text(
+        json.dumps(
+            {
+                "type": "user",
+                "timestamp": "2026-11-20T09:00:00Z",
+                "cwd": str(project),
+                "message": {"role": "user", "content": "Claude work"},
+            }
+        )
+        + "\n",
+        encoding="utf-8",
+    )
+    codex_dir = tmp_path / "codex"
+    _write_codex_rollout(codex_dir / "rollout.jsonl", "cx-1", project, "Codex work", include_wrapper=False)
+    t3_db = tmp_path / "t3.sqlite"
+    _write_t3_db(
+        t3_db,
+        [("thr-1", str(project), "T3 work", "2026-11-28T10:00:00Z", "2026-11-28T10:05:00Z", 5, None)],
+    )
+
+    sources = SessionSources(
+        claude_projects_dir=claude_dir,
+        codex_sessions_dir=codex_dir,
+        grok_sessions_dir=tmp_path / "missing-grok",
+        opencode_db_path=tmp_path / "missing-opencode.db",
+        t3_state_db_path=t3_db,
+    )
+    found = sessions_for_project(sources, project, index=AgentSessionIndex())
+    assert [(s.provider, s.id) for s in found] == [("t3", "thr-1"), ("codex", "cx-1"), ("claude", "cl-1")]
+
+
+@pytest.mark.parametrize(
+    ("name", "cmdline", "expected"),
+    [
+        ("claude", ["claude", "-p"], "claude"),
+        ("codex.exe", ["codex.exe", "exec"], "codex"),
+        ("grok", ["grok"], "grok"),
+        ("opencode", ["opencode", "run"], "opencode"),
+        ("t3", ["t3", "thread", "start", ".", "-"], "t3"),
+        ("t3code", ["t3code"], "t3"),
+        ("node", ["node", "/usr/lib/@anthropic-ai/claude-code/cli.js"], "claude"),
+        ("node", ["node", "/opt/@openai/codex/bin/codex.js"], "codex"),
+        ("bun", ["bun", "/home/u/.opencode/opencode/index.js"], "opencode"),
+        ("node", ["node", "/opt/t3code/apps/server/dist/bin.mjs", "thread", "start"], "t3"),
+        ("node", ["node", "vite.js"], None),
+        ("python", ["python", "codex"], None),
+    ],
+)
+def test_detect_agent_provider_recognises_all_supported_agents_including_t3(
+    name: str, cmdline: list[str], expected: str | None
+) -> None:
+    assert detect_agent_provider(name, cmdline) == expected
+
+
+class _FakeProcess:
+    def __init__(
+        self, pid: int, name: str, cmdline: list[str], cwd: str | Exception, create_time: float = 100.0
+    ) -> None:
+        self.pid = pid
+        self.info = {"pid": pid, "name": name}
+        self._name = name
+        self._cmdline = cmdline
+        self._cwd = cwd
+        self._create_time = create_time
+
+    @contextmanager
+    def oneshot(self) -> Iterator[None]:
+        yield
+
+    def name(self) -> str:
+        return self._name
+
+    def cmdline(self) -> list[str]:
+        return self._cmdline
+
+    def create_time(self) -> float:
+        return self._create_time
+
+    def cwd(self) -> str:
+        if isinstance(self._cwd, Exception):
+            raise self._cwd
+        return self._cwd
+
+
+def test_running_and_active_agent_processes_tag_t3_and_omit_raw_argv(
+    monkeypatch: pytest.MonkeyPatch, project: Path
+) -> None:
+    # R5 & R10: detect all providers including T3, and never publish raw argv (secrets like -p or -c token=...).
+    table = [
+        _FakeProcess(12, "codex", ["codex", "-c", "token=supersecret", "exec"], str(project)),
+        _FakeProcess(5, "grok", ["grok", "-p"], str(project / "src")),
+        _FakeProcess(8, "t3", ["t3", "thread", "start", ".", "-"], str(project)),
+        _FakeProcess(15, "opencode", ["opencode", "run", "-p", "basic-auth-pw"], str(project)),
+        _FakeProcess(20, "claude", ["claude"], str(project.parent / "Other")),
+        _FakeProcess(30, "opencode", ["opencode"], psutil.AccessDenied(pid=30)),
+        _FakeProcess(40, "node", ["node", "server.js"], str(project)),
+    ]
+    monkeypatch.setattr(psutil, "process_iter", lambda _attrs=None: iter(table))
+
+    all_running = running_agent_processes()
+    assert [(p.pid, p.provider) for p in all_running] == [
+        (5, "grok"),
+        (8, "t3"),
+        (12, "codex"),
+        (15, "opencode"),
+        (20, "claude"),
+    ]
+    assert "cmdline" not in AgentProcess.model_fields
+    dumped = json.dumps([p.model_dump() for p in all_running])
+    assert "supersecret" not in dumped and "basic-auth-pw" not in dumped
+
+    inside = active_agent_processes(project)
+    assert [(p.pid, p.provider) for p in inside] == [(5, "grok"), (8, "t3"), (12, "codex"), (15, "opencode")]
+    assert agent_sessions.agent_facts([], inside).active is True
+
+
+def test_sqlite_insight_reads_closed_and_active_wal_without_copying_db(
+    tmp_path: Path, project: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    # R25: neither idle WAL stores nor live `-wal`+`-shm` stores should trigger full-DB copies.
+    db_path = tmp_path / "t3-state.sqlite"
+    conn = sqlite3.connect(db_path)
+    try:
+        conn.execute("PRAGMA journal_mode=WAL")
+        conn.execute("CREATE TABLE projection_projects (project_id TEXT, workspace_root TEXT, deleted_at TEXT)")
+        conn.execute(
+            "CREATE TABLE orchestration_v2_projection_threads "
+            "(thread_id TEXT, project_id TEXT, title TEXT, created_at TEXT, updated_at TEXT, deleted_at TEXT)"
+        )
+        conn.execute("CREATE TABLE orchestration_v2_projection_thread_item_counts (thread_id TEXT, item_count INTEGER)")
+        conn.execute("INSERT INTO projection_projects VALUES ('p1', ?, NULL)", (str(project),))
+        conn.execute(
+            "INSERT INTO orchestration_v2_projection_threads VALUES "
+            "('t1', 'p1', 'Idle row', '2026-11-28T10:00:00Z', '2026-11-28T10:05:00Z', NULL)"
+        )
+        conn.execute("INSERT INTO orchestration_v2_projection_thread_item_counts VALUES ('t1', 3)")
+        conn.commit()
+        conn.execute("PRAGMA wal_checkpoint(TRUNCATE)")
+    finally:
+        conn.close()
+
+    def forbid_copy(*_args: object, **_kwargs: object) -> None:
+        raise AssertionError("shutil.copy2 must not run for idle or active WAL databases")
+
+    monkeypatch.setattr("shutil.copy2", forbid_copy)
+    before_entries = sorted(p.name for p in tmp_path.iterdir())
+    idx = AgentSessionIndex()
+    idle_found = t3_sessions_for_project(db_path, project, index=idx)
+    assert [s.id for s in idle_found] == ["t1"]
+    assert sorted(p.name for p in tmp_path.iterdir()) == before_entries
+
+    # Open an active WAL writer (`-wal` + `-shm` present) and verify zero-copy read sees the live commit.
+    writer = sqlite3.connect(db_path)
+    try:
+        writer.execute("PRAGMA wal_autocheckpoint=0")
+        writer.execute(
+            "INSERT INTO orchestration_v2_projection_threads VALUES "
+            "('t2', 'p1', 'Live WAL row', '2026-11-28T11:00:00Z', '2026-11-28T11:10:00Z', NULL)"
+        )
+        writer.execute("INSERT INTO orchestration_v2_projection_thread_item_counts VALUES ('t2', 5)")
+        writer.commit()
+        assert Path(f"{db_path}-wal").stat().st_size > 0 and Path(f"{db_path}-shm").is_file()
+        live_found = t3_sessions_for_project(db_path, project, index=idx)
+        assert [s.id for s in live_found] == ["t2", "t1"]
+    finally:
+        writer.close()
+
+    # Orphan non-empty `-wal` without `-shm`: copies into a temp dir when within limit, keeping source dir untouched.
+    orphan_dir = tmp_path / "orphan-wal"
+    orphan_dir.mkdir()
+    orphan_db = orphan_dir / "t3-state.sqlite"
+    writer2 = sqlite3.connect(orphan_db)
+    try:
+        writer2.execute("PRAGMA journal_mode=WAL")
+        writer2.execute("PRAGMA wal_autocheckpoint=0")
+        writer2.execute("CREATE TABLE projection_projects (project_id TEXT, workspace_root TEXT, deleted_at TEXT)")
+        writer2.execute(
+            "CREATE TABLE orchestration_v2_projection_threads "
+            "(thread_id TEXT, project_id TEXT, title TEXT, created_at TEXT, updated_at TEXT, deleted_at TEXT)"
+        )
+        writer2.execute(
+            "CREATE TABLE orchestration_v2_projection_thread_item_counts (thread_id TEXT, item_count INTEGER)"
+        )
+        writer2.execute("INSERT INTO projection_projects VALUES ('p1', ?, NULL)", (str(project),))
+        writer2.execute(
+            "INSERT INTO orchestration_v2_projection_threads VALUES "
+            "('t1', 'p1', 'Base row', '2026-11-28T10:00:00Z', '2026-11-28T10:05:00Z', NULL)"
+        )
+        writer2.commit()
+        writer2.execute("PRAGMA wal_checkpoint(TRUNCATE)")
+        writer2.execute(
+            "INSERT INTO orchestration_v2_projection_threads VALUES "
+            "('t3', 'p1', 'Orphan WAL row', '2026-11-28T12:00:00Z', '2026-11-28T12:05:00Z', NULL)"
+        )
+        writer2.commit()
+        wal_bytes = Path(f"{orphan_db}-wal").read_bytes()
+    finally:
+        writer2.close()
+    # Recreate an uncheckpointed orphan `-wal` (no `-shm` present).
+    Path(f"{orphan_db}-shm").unlink(missing_ok=True)
+    Path(f"{orphan_db}-wal").write_bytes(wal_bytes)
+    monkeypatch.undo()
+    orphan_before = sorted(p.name for p in orphan_dir.iterdir())
+    orphan_found = t3_sessions_for_project(orphan_db, project, index=AgentSessionIndex())
+    assert {s.id for s in orphan_found} >= {"t1"}
+    assert sorted(p.name for p in orphan_dir.iterdir()) == orphan_before
+
+    # When the DB exceeds `_MAX_WAL_RECOVERY_COPY_BYTES`, orphan-WAL falls back to `immutable=1` without copying.
+    monkeypatch.setattr(agent_sessions, "_MAX_WAL_RECOVERY_COPY_BYTES", 1)
+    monkeypatch.setattr("shutil.copy2", forbid_copy)
+    oversized_found = t3_sessions_for_project(orphan_db, project, index=AgentSessionIndex())
+    assert [s.id for s in oversized_found] == ["t3", "t1"]
+
+
+def test_session_scanners_ignore_missing_stores_and_malformed_entries(tmp_path: Path, project: Path) -> None:
+    # Missing DBs return empty cleanly.
+    assert opencode_sessions_for_project(tmp_path / "missing-opencode.db", project, index=AgentSessionIndex()) == []
+    assert t3_sessions_for_project(tmp_path / "missing-t3.sqlite", project, index=AgentSessionIndex()) == []
+
+    # Grok scanner skips stray files, non-matching workspaces, malformed JSON, and zero-message summaries.
+    grok_dir = tmp_path / "grok-edge"
+    grok_dir.mkdir()
+    (grok_dir / "not-a-dir.txt").write_text("x", encoding="utf-8")
+    ws = grok_dir / str(project).replace("/", "%2F")
+    ws.mkdir()
+    (ws / "stray-file").write_text("x", encoding="utf-8")
+    (ws / "empty-session").mkdir()
+    bad_json = ws / "bad-json"
+    bad_json.mkdir()
+    (bad_json / "summary.json").write_text("{not-json", encoding="utf-8")
+    not_obj = ws / "not-obj"
+    not_obj.mkdir()
+    (not_obj / "summary.json").write_text("[]", encoding="utf-8")
+    zero_msgs = ws / "zero-msgs"
+    zero_msgs.mkdir()
+    (zero_msgs / "summary.json").write_text(
+        json.dumps({"created_at": "2026-11-28T10:00:00Z", "num_chat_messages": 0}), encoding="utf-8"
+    )
+    assert grok_sessions_for_project(grok_dir, project, index=AgentSessionIndex()) == []
+
+    # Codex scanner skips malformed lines and sessions with no valid timestamps or cwd.
+    codex_dir = tmp_path / "codex-edge"
+    codex_dir.mkdir()
+    bad_rollout = codex_dir / "bad.jsonl"
+    bad_rollout.write_text(
+        "not-json\n"
+        + json.dumps({"type": "session_meta", "payload": {"cwd": str(project)}})
+        + "\n"
+        + json.dumps({"type": "response_item", "payload": {"type": "message", "role": "user", "content": "hi"}})
+        + "\n",
+        encoding="utf-8",
+    )
+    assert codex_sessions_for_project(codex_dir, project, index=AgentSessionIndex()) == []

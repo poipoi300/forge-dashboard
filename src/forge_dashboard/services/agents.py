@@ -1,15 +1,15 @@
-"""Agent runs through the configurable harness, their transcripts and history, and Claude Code insight.
+"""Agent runs through the configurable harness, their transcripts and history, and multi-provider agent insight.
 
 Every agent run:
-- streams a live transcript from stream-json into the job log and a file;
-- records cost, turns, and duration;
+- streams a live transcript from normalized JSONL into the job log and a file;
+- records provider, cost, turns, and duration;
 - is cancellable (the job kills its process tree) and logged;
 - holds the `agent` resource, so one runs at a time by default;
 - runs only inside a dashboard worktree, never on a user's working tree.
 
 The service also owns branch runs (work landed on a worktree branch for
 review), the delegate-issue and update-dependencies flows, and read-only
-insight into Claude Code sessions and running `claude` processes per project.
+insight into agent sessions and running agent processes per project.
 """
 
 from __future__ import annotations
@@ -17,16 +17,17 @@ from __future__ import annotations
 import asyncio
 import contextlib
 import json
+import os
 import shutil
 import time
 import uuid
-from collections.abc import Awaitable, Callable
+from collections.abc import Awaitable, Callable, Iterable
 from contextlib import AbstractAsyncContextManager
 from dataclasses import dataclass
 from pathlib import Path
 from typing import TYPE_CHECKING, ClassVar, Literal, Protocol, override
 
-from pydantic import BaseModel, Field, JsonValue
+from pydantic import BaseModel, Field, JsonValue, ValidationError
 
 from forge_dashboard import gitops, worktrees
 from forge_dashboard.branchwork import BranchRun, BranchRunState, BranchWork, CheckOutcomeBrief
@@ -34,9 +35,9 @@ from forge_dashboard.core.events import Event, Severity
 from forge_dashboard.core.service import ActionError, JobRef, NoInput, ProjectRef, Service, action
 from forge_dashboard.core.tasks import repeat
 from forge_dashboard.core.ui import ui
-from forge_dashboard.domain import claude_sessions, harness
-from forge_dashboard.domain.claude_sessions import ClaudeProcess, ClaudeSession
-from forge_dashboard.domain.harness import HarnessConfig, RunKind, RunKinds, RunResult
+from forge_dashboard.domain import agent_sessions, harness
+from forge_dashboard.domain.agent_sessions import AgentProcess, AgentSession
+from forge_dashboard.domain.harness import HarnessConfig, HarnessProvider, RunKind, RunKinds, RunResult
 from forge_dashboard.process import tree
 from forge_dashboard.process.delegate_model import DelegateModel
 from forge_dashboard.process.sandbox import PROMPT, Sandbox
@@ -85,6 +86,7 @@ class AgentRunRecord(BaseModel):
     id: str = Field(json_schema_extra=ui(format="code", hidden=True))
     job_id: str = Field(json_schema_extra=ui(hidden=True))
     kind: str = Field(json_schema_extra=ui(format="badge"))
+    provider: str = Field("claude", json_schema_extra=ui(format="badge"))
     project_id: str | None = Field(None, json_schema_extra=ui(short_label="project"))
     started_at: float = Field(json_schema_extra=ui(format="relative-time", short_label="started"))
     ended_at: float | None = Field(None, json_schema_extra=ui(format="relative-time", hidden=True))
@@ -116,26 +118,67 @@ class AgentsConfig(BaseModel):
     claude_projects_dir: str | None = Field(
         None,
         json_schema_extra=ui(
-            widget="path-dir", advanced=True, help="Claude Code transcripts; defaults to ~/.claude/projects."
+            widget="path-dir",
+            group="Session insight",
+            advanced=True,
+            help="Claude Code transcripts; defaults to ~/.claude/projects.",
+        ),
+    )
+    codex_sessions_dir: str | None = Field(
+        None,
+        json_schema_extra=ui(
+            widget="path-dir",
+            group="Session insight",
+            advanced=True,
+            help="Codex rollout transcripts; defaults to ~/.codex/sessions.",
+        ),
+    )
+    grok_sessions_dir: str | None = Field(
+        None,
+        json_schema_extra=ui(
+            widget="path-dir",
+            group="Session insight",
+            advanced=True,
+            help="Grok CLI session directories; defaults to ~/.grok/sessions.",
+        ),
+    )
+    opencode_db_path: str | None = Field(
+        None,
+        json_schema_extra=ui(
+            group="Session insight",
+            advanced=True,
+            help="OpenCode SQLite database; defaults to ~/.local/share/opencode/opencode.db.",
+        ),
+    )
+    t3_state_db_path: str | None = Field(
+        None,
+        json_schema_extra=ui(
+            group="Session insight",
+            advanced=True,
+            help="T3 Code SQLite state store; defaults to ~/.t3/userdata/statev2.sqlite.",
         ),
     )
 
 
 class ProjectInsight(BaseModel):
     project_id: str
-    active_processes: list[ClaudeProcess] = Field(
-        default_factory=list, json_schema_extra=ui(columns=["pid", "started_at"])
+    active_processes: list[AgentProcess] = Field(
+        default_factory=list, json_schema_extra=ui(columns=["provider", "pid", "started_at"])
     )
     session_count: int = 0
     last_session_at: float | None = Field(None, json_schema_extra=ui(format="relative-time"))
 
 
 class AgentsState(BaseModel):
+    harness_provider: HarnessProvider = Field("claude", json_schema_extra=ui(format="badge"))
     harness_available: bool = Field(False, json_schema_extra=ui(help="Whether the harness executable is on PATH."))
     harness_executable: str = Field("claude", json_schema_extra=ui(format="code"))
+    harness_error: str | None = Field(
+        None, json_schema_extra=ui(help="Targeted error when a saved harness configuration must be updated.")
+    )
     runs: list[AgentRunRecord] = Field(
         default_factory=list,
-        json_schema_extra=ui(columns=["kind", "project_id", "outcome", "cost_usd", "turns", "started_at"]),
+        json_schema_extra=ui(columns=["kind", "provider", "project_id", "outcome", "cost_usd", "turns", "started_at"]),
     )
     branch_runs: list[BranchRun] = Field(
         default_factory=list,
@@ -174,15 +217,15 @@ class RunsInput(BaseModel):
 
 class Runs(BaseModel):
     runs: list[AgentRunRecord] = Field(
-        json_schema_extra=ui(columns=["kind", "outcome", "cost_usd", "turns", "started_at"])
+        json_schema_extra=ui(columns=["kind", "provider", "outcome", "cost_usd", "turns", "started_at"])
     )
 
 
 class Sessions(BaseModel):
-    sessions: list[ClaudeSession] = Field(
-        json_schema_extra=ui(columns=["start", "duration_s", "first_prompt", "message_count"])
+    sessions: list[AgentSession] = Field(
+        json_schema_extra=ui(columns=["provider", "start", "duration_s", "first_prompt", "message_count"])
     )
-    processes: list[ClaudeProcess] = Field(json_schema_extra=ui(columns=["pid", "started_at", "cwd"]))
+    processes: list[AgentProcess] = Field(json_schema_extra=ui(columns=["provider", "pid", "started_at", "cwd"]))
 
 
 class BranchRunInput(BaseModel):
@@ -224,6 +267,7 @@ class HarnessStatus(BaseModel):
     available: bool
     executable: str
     resolved: str | None
+    error: str | None = None
 
 
 class AgentRunFinished(Event):
@@ -287,7 +331,7 @@ class AgentsService(Service[AgentsConfig, AgentsState], ProjectListener):
     id = "agents"
     title = "Agents"
     description = (
-        "Agent runs through the harness with live transcripts, cost, and history; branch work; Claude Code insight."
+        "Agent runs through the harness with live transcripts, cost, and history; branch work; multi-provider insight."
     )
     Config = AgentsConfig
     State = AgentsState
@@ -309,8 +353,9 @@ class AgentsService(Service[AgentsConfig, AgentsState], ProjectListener):
         self._issues: IssueSource | None = None
         self._pulls: PullRequestOpener | None = None
         self._insight_task: asyncio.Task[None] | None = None
-        self._index = claude_sessions.TranscriptIndex()
+        self._index = agent_sessions.AgentSessionIndex()
         self._branch_work: BranchWork | None = None
+        self._harness_error: str | None = None
         projects.listen(self)
 
     def connect_github(self, issues: IssueSource, pulls: PullRequestOpener) -> None:
@@ -324,6 +369,32 @@ class AgentsService(Service[AgentsConfig, AgentsState], ProjectListener):
         return self._branch_work
 
     # --- lifecycle ---
+
+    @override
+    async def load_config(self) -> None:
+        """Preserve surrounding `kinds` and insight paths if a saved custom harness needs migration."""
+        self._harness_error = None
+        stored = await self.runtime.db.kv_get("config", self.id)
+        if stored is None:
+            return
+        try:
+            self.config = self.Config.model_validate(stored)
+            return
+        except ValidationError as error:
+            if isinstance(stored, dict) and "harness" in stored:
+                recovered: dict[str, object] = {**stored, "harness": {"provider": "custom", "command": []}}
+                try:
+                    self.config = self.Config.model_validate(recovered)
+                except ValidationError:
+                    pass
+                else:
+                    detail = "; ".join(item["msg"] for item in error.errors())
+                    self._harness_error = (
+                        f"Saved harness configuration is incompatible and disabled until updated: {detail}"
+                    )
+                    self.runtime.log.warning("agents harness disabled pending migration: %s", detail)
+                    return
+            self.runtime.log.warning("config for %s no longer validates, using defaults: %s", self.id, error)
 
     @override
     async def start(self) -> None:
@@ -346,40 +417,51 @@ class AgentsService(Service[AgentsConfig, AgentsState], ProjectListener):
 
     @override
     async def on_config_changed(self, previous: AgentsConfig) -> None:
+        self._harness_error = None
         self._refresh_harness()
 
     @override
     async def project_upserted(self, record: ProjectRecord) -> None:
-        await self._insight_for([record], await asyncio.to_thread(claude_sessions.running_claude_processes))
+        await self._insight_for([record], await asyncio.to_thread(agent_sessions.running_agent_processes))
 
     def _refresh_harness(self) -> None:
-        executable = self.config.harness.command[0] if self.config.harness.command else ""
-        self.update_state(harness_executable=executable, harness_available=shutil.which(executable) is not None)
+        executable = harness.executable_of(self.config.harness)
+        self.update_state(
+            harness_provider=harness.effective_provider(self.config.harness),
+            harness_executable=executable,
+            harness_available=self._harness_error is None and bool(executable) and shutil.which(executable) is not None,
+            harness_error=self._harness_error,
+        )
 
     async def _refresh_lists(self) -> None:
         rows = await self.runtime.db.fetch_all("SELECT * FROM agent_runs ORDER BY started_at DESC LIMIT 50")
         runs = [AgentRunRecord.model_validate(dict(row)) for row in rows]
         self.update_state(runs=runs, branch_runs=await self.branch_work.recent(limit=50))
 
-    # --- Claude Code insight ---
+    # --- multi-provider session insight ---
 
-    def _projects_dir(self) -> Path:
-        configured = self.config.claude_projects_dir
-        return Path(configured) if configured else claude_sessions.default_projects_dir()
+    def _session_sources(self) -> agent_sessions.SessionSources:
+        return agent_sessions.resolve_sources(
+            claude_projects_dir=self.config.claude_projects_dir,
+            codex_sessions_dir=self.config.codex_sessions_dir,
+            grok_sessions_dir=self.config.grok_sessions_dir,
+            opencode_db_path=self.config.opencode_db_path,
+            t3_state_db_path=self.config.t3_state_db_path,
+        )
 
     async def _insight_once(self) -> None:
-        processes = await asyncio.to_thread(claude_sessions.running_claude_processes)
+        processes = await asyncio.to_thread(agent_sessions.running_agent_processes)
         await self._insight_for(self._projects.records(), processes)
 
-    async def _insight_for(self, records: list[ProjectRecord], processes: list[ClaudeProcess]) -> None:
-        projects_dir = self._projects_dir()
+    async def _insight_for(self, records: list[ProjectRecord], processes: list[AgentProcess]) -> None:
+        sources = self._session_sources()
         current = {item.project_id: item for item in self.state.insight}
         for record in records:
             sessions = await asyncio.to_thread(
-                claude_sessions.sessions_for_project, projects_dir, record.path, index=self._index
+                agent_sessions.sessions_for_project, sources, record.path, index=self._index
             )
-            inside = claude_sessions.processes_inside(processes, record.path)
-            facts = claude_sessions.agent_facts(sessions, inside)
+            inside = agent_sessions.processes_inside(processes, record.path)
+            facts = agent_sessions.agent_facts(sessions, inside)
             self._projects.put(record.id, facts)
             current[record.id] = ProjectInsight(
                 project_id=record.id,
@@ -427,42 +509,77 @@ class AgentsService(Service[AgentsConfig, AgentsState], ProjectListener):
             raise ActionError("Issue delegation requires Bubblewrap", status=409)
         if context.automated and delegation is not None:
             raise ModelAdmissionError("automated issue delegation requires a quota-backed sandbox route", status=409)
+        if not context.automated and self._harness_error is not None:
+            raise ActionError(self._harness_error, status=409)
         settings = getattr(self.config.kinds, kind)
+        active_harness = delegation.harness if delegation is not None else self.config.harness
+        model = delegation.model if delegation is not None else None
+        provider: HarnessProvider = "claude" if model is not None else harness.effective_provider(active_harness)
         run_id = f"{time.strftime('%Y%m%d-%H%M%S')}-{uuid.uuid4().hex[:6]}"
         transcript_path = self.runtime.paths.transcripts / f"{run_id}.jsonl"
         prompt_path = self.runtime.paths.transcripts / f"{run_id}.prompt.md"
-        model = delegation.model if delegation else None
+        opencode_agent = f"forge-dashboard-{run_id}"
+        runtime_secrets: tuple[str, ...]
+        start_manual: Callable[[Callable[[str], None]], Awaitable[tree.CompletedRun]]
+        if context.automated:
+            runtime_secrets = harness.collect_runtime_secrets({}, os.environ)
 
-        async def start_manual(on_line: Callable[[str], None]) -> tree.CompletedRun:
-            if delegation is None:
-                argv = harness.render_argv(self.config.harness, settings, prompt, str(prompt_path))
-                stdin = harness.render_stdin(self.config.harness, prompt, str(prompt_path))
-                return await tree.stream(
-                    argv, cwd, tree.minimal_env(), on_line, timeout_s=settings.timeout_s, stdin=stdin
+            async def start_manual(_on_line: Callable[[str], None]) -> tree.CompletedRun:
+                raise AssertionError("automated runs dispatch through quota admission")
+        elif delegation is None:
+            try:
+                argv = harness.render_argv(
+                    active_harness, settings, prompt, str(prompt_path), cwd=str(cwd), opencode_agent=opencode_agent
                 )
-            if model is not None:
+                env_overrides = harness.render_env(
+                    active_harness, settings, cwd=str(cwd), opencode_agent=opencode_agent
+                )
+            except ValueError as error:
+                raise ActionError(str(error), status=409) from error
+            stdin = harness.render_stdin(active_harness, prompt, str(prompt_path), cwd=str(cwd))
+            run_env = tree.minimal_env(env_overrides)
+            runtime_secrets = harness.collect_runtime_secrets(run_env, os.environ)
+
+            async def start_manual(on_line: Callable[[str], None]) -> tree.CompletedRun:
+                return await tree.stream(argv, cwd, run_env, on_line, timeout_s=settings.timeout_s, stdin=stdin)
+        elif model is not None:
+            runtime_secrets = (model.api_key,)
+
+            async def start_manual(on_line: Callable[[str], None]) -> tree.CompletedRun:
                 return await model.run(delegation.sandbox, cwd, prompt, on_line, timeout_s=settings.timeout_s)
-            argv = harness.render_argv(delegation.harness, settings, prompt, str(PROMPT))
-            stdin = harness.render_stdin(delegation.harness, prompt, str(PROMPT))
-            executable = Path(tree.resolve_executable(argv[0])).resolve()
-            mounts = {prompt_path: PROMPT}
-            if not executable.is_relative_to("/usr"):
-                mounts[executable] = Path("/run/forge-harness")
-            command = delegation.sandbox.command(
-                cwd, [str(mounts.get(executable, executable)), *argv[1:]], read_only=mounts
-            )
-            return await tree.stream(command, Path("/"), {}, on_line, timeout_s=settings.timeout_s, stdin=stdin)
+        else:
+            try:
+                argv = harness.render_argv(
+                    delegation.harness, settings, prompt, str(PROMPT), cwd="/workspace", opencode_agent=opencode_agent
+                )
+            except ValueError as error:
+                raise ActionError(str(error), status=409) from error
+            stdin = harness.render_stdin(delegation.harness, prompt, str(PROMPT), cwd="/workspace")
+            runtime_secrets = harness.collect_runtime_secrets({}, os.environ)
+
+            async def start_manual(on_line: Callable[[str], None]) -> tree.CompletedRun:
+                executable = Path(tree.resolve_executable(argv[0])).resolve()
+                mounts = {prompt_path: PROMPT}
+                if not executable.is_relative_to("/usr"):
+                    mounts[executable] = Path("/run/forge-harness")
+                command = delegation.sandbox.command(
+                    cwd, [str(mounts.get(executable, executable)), *argv[1:]], read_only=mounts
+                )
+                return await tree.stream(command, Path("/"), {}, on_line, timeout_s=settings.timeout_s, stdin=stdin)
 
         record = AgentRunRecord(
             id=run_id,
             job_id=context.job_id,
             kind=kind,
+            provider=provider,
             project_id=project_id,
             started_at=time.time(),
             model=model.model if model else settings.model,
             transcript_path=str(transcript_path),
         )
+        closed = False
         async with context.hold("agent"), self._model_call(context, project_id, kind, run_id) as dispatch:
+            active_provider: HarnessProvider = dispatch.provider if dispatch is not None else provider
 
             async def start(on_line: Callable[[str], None]) -> tree.CompletedRun:
                 if dispatch is None:
@@ -481,32 +598,55 @@ class AgentsService(Service[AgentsConfig, AgentsState], ProjectListener):
                     pass_fds=dispatch.pass_fds,
                 )
 
-            if dispatch is not None and dispatch.provider != "claude":
-                record = record.model_copy(update={"model": None})
+            if dispatch is not None:
+                record = record.model_copy(
+                    update={
+                        "provider": active_provider,
+                        "model": None if dispatch.provider != "claude" else record.model,
+                    }
+                )
             transcript_path.parent.mkdir(parents=True, exist_ok=True)
             prompt_path.write_text(prompt, encoding="utf-8")
             await self._insert_run(record)
-            context.log(f"agent: {kind.replace('_', ' ')} run {run_id} in {cwd}")
+            context.log(f"agent: {active_provider} {kind.replace('_', ' ')} run {run_id} in {cwd}")
             try:
-                outcome = await self._stream(context, record, transcript_path, start)
-            except ModelAdmissionError:
-                await self._close_run(AgentRun(run_id=record.id, outcome="failed"), record)
+                outcome = await self._stream(
+                    context,
+                    record,
+                    active_provider,
+                    transcript_path,
+                    start,
+                    extra_secrets=runtime_secrets,
+                )
+            except asyncio.CancelledError:
+                await self._close_run(AgentRun(run_id=record.id, outcome="cancelled"), record)
+                closed = True
                 raise
-        await self._close_run(outcome, record)
+            except Exception:
+                await self._close_run(AgentRun(run_id=record.id, outcome="failed"), record)
+                closed = True
+                raise
+        if not closed:
+            await self._close_run(outcome, record)
         return outcome
 
     async def _stream(
         self,
         context: JobContext,
         record: AgentRunRecord,
+        provider: HarnessProvider,
         transcript_path: Path,
         start: Callable[[Callable[[str], None]], Awaitable[tree.CompletedRun]],
+        *,
+        extra_secrets: Iterable[str] = (),
     ) -> AgentRun:
         result: RunResult | None = None
         pending: list[dict[str, JsonValue]] = []
         offset = 0
         loop = asyncio.get_running_loop()
         flush_scheduled = False
+        secret_values = tuple(extra_secrets)
+        normalizer = harness.TranscriptNormalizer(provider, extra_secrets=secret_values)
 
         def flush() -> None:
             nonlocal pending, offset, flush_scheduled
@@ -518,36 +658,40 @@ class AgentsService(Service[AgentsConfig, AgentsState], ProjectListener):
                 offset += len(pending)
                 pending = []
 
-        with transcript_path.open("w", encoding="utf-8") as transcript:
+        try:
+            with transcript_path.open("w", encoding="utf-8") as transcript:
 
-            def on_line(line: str) -> None:
-                nonlocal result, flush_scheduled
-                parsed = harness.parse_record(line)
-                if parsed is None:
-                    if line.strip():
-                        context.log(f"harness: {line}")
-                    return
-                transcript.write(json.dumps(parsed) + "\n")
-                transcript.flush()
-                for described in harness.describe_record(parsed):
-                    context.log(described)
-                if parsed.get("type") == "result":
-                    result = harness.result_of(parsed)
-                pending.append(parsed)
-                if not flush_scheduled:
-                    flush_scheduled = True
-                    loop.call_later(TRANSCRIPT_BATCH_S, flush)
+                def emit(records: list[dict[str, JsonValue]]) -> None:
+                    nonlocal result, flush_scheduled
+                    for normalized in records:
+                        transcript.write(json.dumps(normalized) + "\n")
+                        transcript.flush()
+                        for described in harness.describe_record(normalized):
+                            context.log(described)
+                        if normalized.get("type") == "result":
+                            result = harness.result_of(normalized)
+                        pending.append(normalized)
+                    if pending and not flush_scheduled:
+                        flush_scheduled = True
+                        loop.call_later(TRANSCRIPT_BATCH_S, flush)
 
-            try:
-                completed = await start(on_line)
-            except tree.ExecutableNotFoundError as error:
-                context.log(f"agent: {error}")
-                return AgentRun(run_id=record.id, outcome="harness-missing")
-            except asyncio.CancelledError:
-                flush()
-                await self._close_run(AgentRun(run_id=record.id, outcome="cancelled"), record)
-                raise
-        flush()
+                def on_line(line: str) -> None:
+                    parsed = harness.parse_record(line)
+                    if parsed is None:
+                        if line.strip():
+                            context.log(f"harness: {harness.redact_text(line, extra_secrets=secret_values)}")
+                        return
+                    emit(normalizer.feed(parsed))
+
+                try:
+                    completed = await start(on_line)
+                except tree.ExecutableNotFoundError as error:
+                    context.log(f"agent: {error}")
+                    return AgentRun(run_id=record.id, outcome="harness-missing")
+                if completed.ok:
+                    emit(normalizer.finish())
+        finally:
+            flush()
         if completed.timed_out:
             return AgentRun(run_id=record.id, outcome="timeout", result=result)
         failed = completed.exit_code != 0 or (result is not None and result.is_error)
@@ -557,12 +701,14 @@ class AgentsService(Service[AgentsConfig, AgentsState], ProjectListener):
 
     async def _insert_run(self, record: AgentRunRecord) -> None:
         await self.runtime.db.execute(
-            "INSERT INTO agent_runs (id, job_id, kind, project_id, started_at, model, outcome, transcript_path) "
-            "VALUES (?,?,?,?,?,?,?,?)",
+            "INSERT INTO agent_runs "
+            "(id, job_id, kind, provider, project_id, started_at, model, outcome, transcript_path) "
+            "VALUES (?,?,?,?,?,?,?,?,?)",
             (
                 record.id,
                 record.job_id,
                 record.kind,
+                record.provider,
                 record.project_id,
                 record.started_at,
                 record.model,
@@ -696,6 +842,8 @@ class AgentsService(Service[AgentsConfig, AgentsState], ProjectListener):
         record = self._projects.record(request.project_id)
         if self._issues is None:
             raise ActionError("GitHub is not connected", status=409)
+        if self._harness_error is not None:
+            raise ActionError(self._harness_error, status=409)
         sandbox = await Sandbox.require()
         config = self.config.harness
         settings = self.config.kinds.delegate
@@ -708,6 +856,10 @@ class AgentsService(Service[AgentsConfig, AgentsState], ProjectListener):
                     "Custom issue tool and permission settings require an offline custom harness", status=409
                 )
             model = DelegateModel.require(model=settings.model, max_turns=settings.max_turns)
+        elif harness.effective_provider(config) != "custom":
+            raise ActionError(
+                "Issue delegation supports the built-in isolated agent or an offline custom harness", status=409
+            )
         delegation = Delegation(sandbox, config, model)
         issue = await self._issues.issue_brief(record.id, request.issue_number)
 
@@ -794,14 +946,14 @@ class AgentsService(Service[AgentsConfig, AgentsState], ProjectListener):
             prompt=prompt_file.read_text(encoding="utf-8") if prompt_file.is_file() else None,
         )
 
-    @action(title="Claude Code sessions", query=True)
+    @action(title="Agent sessions", query=True)
     async def sessions(self, request: ProjectRef) -> Sessions:
-        """Recent Claude Code sessions in the project and running claude processes inside it."""
+        """Recent agent sessions in the project and running agent processes inside it."""
         record = self._projects.record(request.project_id)
         found = await asyncio.to_thread(
-            claude_sessions.sessions_for_project, self._projects_dir(), record.path, index=self._index
+            agent_sessions.sessions_for_project, self._session_sources(), record.path, index=self._index
         )
-        processes = await asyncio.to_thread(claude_sessions.active_claude_processes, record.path)
+        processes = await asyncio.to_thread(agent_sessions.active_agent_processes, record.path)
         return Sessions(sessions=found[:100], processes=processes)
 
     @action(title="Harness status", query=True)
@@ -810,7 +962,10 @@ class AgentsService(Service[AgentsConfig, AgentsState], ProjectListener):
         self._refresh_harness()
         executable = self.state.harness_executable
         return HarnessStatus(
-            available=self.state.harness_available, executable=executable, resolved=shutil.which(executable)
+            available=self.state.harness_available,
+            executable=executable,
+            resolved=shutil.which(executable) if executable else None,
+            error=self._harness_error,
         )
 
     @action(title="Branch runs", query=True)

@@ -309,7 +309,7 @@ class AgentFacts(BaseModel):
         json_schema_extra=ui(
             short_label="agent working",
             tones={"true": "info"},
-            help="A claude process is running inside the project now.",
+            help="An agent process is running inside the project now.",
         ),
     )
     last_session_at: float | None = Field(None, json_schema_extra=ui(format="relative-time", short_label="last agent"))

@@ -61,10 +61,14 @@ def default_projects_dir() -> Path:
     return (Path(configured) if configured else Path.home() / ".claude") / "projects"
 
 
+SessionProvider = Literal["claude", "codex", "grok", "opencode", "t3"]
+
+
 class ClaudeSession(BaseModel):
-    """One Claude Code session recorded in a transcript."""
+    """One agent session recorded in a transcript or session store."""
 
     id: str = Field(json_schema_extra=ui(format="code"))
+    provider: SessionProvider = Field("claude", json_schema_extra=ui(format="badge"))
     start: float = Field(json_schema_extra=ui(format="relative-time"))
     end: float = Field(json_schema_extra=ui(format="relative-time", help="The last recorded activity."))
     duration_s: float = Field(json_schema_extra=ui(format="duration", short_label="duration"))
@@ -75,9 +79,10 @@ class ClaudeSession(BaseModel):
 
 
 class ClaudeProcess(BaseModel):
-    """A running Claude Code process."""
+    """A running coding-agent process."""
 
     pid: int
+    provider: SessionProvider = Field("claude", json_schema_extra=ui(format="badge"))
     started_at: float = Field(json_schema_extra=ui(format="relative-time", short_label="started"))
     cwd: str = Field(json_schema_extra=ui(format="path"))
     cmdline: list[str] = Field(

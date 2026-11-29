@@ -1,0 +1,690 @@
+"""Multi-provider coding-agent insight: sessions and live processes across Claude, Codex, Grok, OpenCode, and T3.
+
+Each reader leaves source files untouched: file-backed transcripts and Codex cwd
+headers cache by `(size, mtime_ns)`, SQLite WAL databases are queried via
+temporary snapshots (never creating `-wal` or `-shm` sidecar files in the source
+directory), and the process API publishes only allowlisted metadata without raw
+argv so provider CLI secrets can never leak.
+"""
+
+from __future__ import annotations
+
+import json
+import os
+import shutil
+import sqlite3
+import tempfile
+from collections.abc import Iterable, Iterator, Sequence
+from contextlib import closing, contextmanager
+from dataclasses import dataclass
+from datetime import UTC, datetime
+from pathlib import Path
+from urllib.parse import unquote
+
+import psutil
+from pydantic import BaseModel, Field
+
+from forge_dashboard.core.ui import ui
+from forge_dashboard.domain import claude_sessions
+from forge_dashboard.domain.claude_sessions import (
+    CLAUDE_CODE_PACKAGE,
+    ClaudeSession,
+    SessionProvider,
+    TranscriptIndex,
+)
+from forge_dashboard.domain.summary import AgentFacts
+from forge_dashboard.process.ports import path_is_within
+
+AgentSession = ClaudeSession
+
+CODEX_PACKAGE = "@openai/codex"
+OPENCODE_PACKAGE = "opencode"
+T3_PACKAGE = "@t3tools"
+_LAUNCHERS = frozenset({"node", "bun", "electron"})
+_DIRECT_EXECUTABLES: dict[str, SessionProvider] = {
+    "claude": "claude",
+    "codex": "codex",
+    "grok": "grok",
+    "opencode": "opencode",
+    "t3": "t3",
+    "t3code": "t3",
+}
+_CODEX_SKIP_PREFIXES = (
+    "# AGENTS.md instructions",
+    "<environment_context>",
+    "<permissions instructions>",
+    "<collaboration_mode>",
+)
+_SQLITE_TIMEOUT_S = 1.0
+
+
+class AgentProcess(BaseModel):
+    """Allowlisted metadata for a running coding-agent process (raw argv intentionally omitted)."""
+
+    pid: int
+    provider: SessionProvider = Field("claude", json_schema_extra=ui(format="badge"))
+    started_at: float = Field(json_schema_extra=ui(format="relative-time", short_label="started"))
+    cwd: str = Field(json_schema_extra=ui(format="path"))
+
+
+@dataclass(frozen=True)
+class SessionSources:
+    """On-disk locations scanned for multi-provider agent sessions."""
+
+    claude_projects_dir: Path
+    codex_sessions_dir: Path
+    grok_sessions_dir: Path
+    opencode_db_path: Path
+    t3_state_db_path: Path
+
+
+def default_codex_sessions_dir() -> Path:
+    configured = os.environ.get("CODEX_HOME")
+    return (Path(configured) if configured else Path.home() / ".codex") / "sessions"
+
+
+def default_grok_sessions_dir() -> Path:
+    configured = os.environ.get("GROK_HOME")
+    return (Path(configured) if configured else Path.home() / ".grok") / "sessions"
+
+
+def default_opencode_db_path() -> Path:
+    xdg = os.environ.get("XDG_DATA_HOME")
+    root = Path(xdg) if xdg else Path.home() / ".local" / "share"
+    return root / "opencode" / "opencode.db"
+
+
+def default_t3_state_db_path() -> Path:
+    configured = os.environ.get("T3CODE_HOME")
+    return (Path(configured) if configured else Path.home() / ".t3") / "userdata" / "statev2.sqlite"
+
+
+def resolve_sources(
+    *,
+    claude_projects_dir: str | None = None,
+    codex_sessions_dir: str | None = None,
+    grok_sessions_dir: str | None = None,
+    opencode_db_path: str | None = None,
+    t3_state_db_path: str | None = None,
+) -> SessionSources:
+    return SessionSources(
+        claude_projects_dir=Path(claude_projects_dir)
+        if claude_projects_dir
+        else claude_sessions.default_projects_dir(),
+        codex_sessions_dir=Path(codex_sessions_dir) if codex_sessions_dir else default_codex_sessions_dir(),
+        grok_sessions_dir=Path(grok_sessions_dir) if grok_sessions_dir else default_grok_sessions_dir(),
+        opencode_db_path=Path(opencode_db_path) if opencode_db_path else default_opencode_db_path(),
+        t3_state_db_path=Path(t3_state_db_path) if t3_state_db_path else default_t3_state_db_path(),
+    )
+
+
+def _iso_epoch(raw: object) -> float | None:
+    if not isinstance(raw, str) or not raw:
+        return None
+    normalized = raw[:-1] + "+00:00" if raw.endswith("Z") else raw
+    # Python 3.12's fromisoformat accepts up to 6 fractional digits; trim nanosecond timestamps like Grok's.
+    if "." in normalized:
+        head, _, rest = normalized.partition(".")
+        sign_index = next((idx for idx, ch in enumerate(rest) if ch in "+-"), len(rest))
+        fraction, tz = rest[:sign_index], rest[sign_index:]
+        if len(fraction) > 6:
+            normalized = f"{head}.{fraction[:6]}{tz}"
+    try:
+        moment = datetime.fromisoformat(normalized)
+    except ValueError:
+        return None
+    return (moment if moment.tzinfo is not None else moment.replace(tzinfo=UTC)).timestamp()
+
+
+def _one_line(text: str) -> str | None:
+    for line in text.splitlines():
+        if line.strip():
+            collapsed = " ".join(line.split())
+            limit = claude_sessions.MAX_PROMPT_CHARS
+            return collapsed if len(collapsed) <= limit else collapsed[: limit - 1] + "…"
+    return None
+
+
+def _extract_codex_text(content: object) -> str | None:
+    if isinstance(content, str):
+        return content.strip() or None
+    if not isinstance(content, list):
+        return None
+    for part in content:
+        if not isinstance(part, dict):
+            continue
+        text = part.get("text")
+        if isinstance(text, str) and text.strip():
+            return text
+    return None
+
+
+@dataclass
+class _CodexCwdEntry:
+    stamp: tuple[int, int]
+    cwd: str | None
+
+
+@dataclass
+class _CodexCacheEntry:
+    stamp: tuple[int, int]
+    session: AgentSession | None
+
+
+@dataclass
+class _GrokCacheEntry:
+    stamp: tuple[int, int]
+    session: AgentSession | None
+
+
+@dataclass
+class _SqliteCacheEntry:
+    stamp: tuple[tuple[int, int] | None, tuple[int, int] | None]
+    sessions: tuple[AgentSession, ...]
+
+
+def _peek_codex_cwd(path: Path) -> str | None:
+    """Read only the leading `session_meta` line so unrelated multi-megabyte rollouts are never parsed."""
+    try:
+        with path.open("rb") as handle:
+            first_line = handle.readline()
+    except OSError:
+        return None
+    if not first_line.endswith(b"\n"):
+        return None
+    try:
+        record = json.loads(first_line)
+    except (json.JSONDecodeError, UnicodeDecodeError):
+        return None
+    if not isinstance(record, dict) or record.get("type") != "session_meta":
+        return None
+    payload = record.get("payload")
+    if not isinstance(payload, dict):
+        return None
+    cwd = payload.get("cwd")
+    return cwd if isinstance(cwd, str) and cwd else None
+
+
+def _file_stamp(path: Path) -> tuple[int, int] | None:
+    try:
+        stat = path.stat()
+    except OSError:
+        return None
+    return (stat.st_size, stat.st_mtime_ns)
+
+
+class AgentSessionIndex:
+    """Shared incremental cache across Claude, Codex, Grok, OpenCode, and T3 stores."""
+
+    def __init__(self) -> None:
+        self.claude = TranscriptIndex()
+        self._codex_cwds: dict[Path, _CodexCwdEntry] = {}
+        self._codex: dict[Path, _CodexCacheEntry] = {}
+        self._grok: dict[Path, _GrokCacheEntry] = {}
+        self._opencode: dict[Path, _SqliteCacheEntry] = {}
+        self._t3: dict[Path, _SqliteCacheEntry] = {}
+
+    def codex_cwd(self, path: Path) -> str | None:
+        stamp = _file_stamp(path)
+        if stamp is None:
+            self._codex_cwds.pop(path, None)
+            self._codex.pop(path, None)
+            return None
+        cached = self._codex_cwds.get(path)
+        if cached is not None and cached.stamp == stamp:
+            return cached.cwd
+        cwd = _peek_codex_cwd(path)
+        self._codex_cwds[path] = _CodexCwdEntry(stamp, cwd)
+        return cwd
+
+    def codex_session(self, path: Path) -> AgentSession | None:
+        stamp = _file_stamp(path)
+        if stamp is None:
+            self._codex.pop(path, None)
+            self._codex_cwds.pop(path, None)
+            return None
+        cached = self._codex.get(path)
+        if cached is not None and cached.stamp == stamp:
+            return cached.session
+        session = _parse_codex_file(path)
+        self._codex[path] = _CodexCacheEntry(stamp, session)
+        return session
+
+    def grok_session(self, summary_path: Path, cwd: str) -> AgentSession | None:
+        stamp = _file_stamp(summary_path)
+        if stamp is None:
+            self._grok.pop(summary_path, None)
+            return None
+        cached = self._grok.get(summary_path)
+        if cached is not None and cached.stamp == stamp:
+            return cached.session
+        session = _parse_grok_summary(summary_path, cwd)
+        self._grok[summary_path] = _GrokCacheEntry(stamp, session)
+        return session
+
+    def opencode_all(self, db_path: Path) -> tuple[AgentSession, ...]:
+        stamp = (_file_stamp(db_path), _file_stamp(Path(f"{db_path}-wal")))
+        if stamp[0] is None:
+            self._opencode.pop(db_path, None)
+            return ()
+        cached = self._opencode.get(db_path)
+        if cached is not None and cached.stamp == stamp:
+            return cached.sessions
+        loaded = _read_opencode_db(db_path)
+        if loaded is None:
+            return ()
+        sessions = tuple(loaded)
+        self._opencode[db_path] = _SqliteCacheEntry(stamp, sessions)
+        return sessions
+
+    def t3_all(self, db_path: Path) -> tuple[AgentSession, ...]:
+        stamp = (_file_stamp(db_path), _file_stamp(Path(f"{db_path}-wal")))
+        if stamp[0] is None:
+            self._t3.pop(db_path, None)
+            return ()
+        cached = self._t3.get(db_path)
+        if cached is not None and cached.stamp == stamp:
+            return cached.sessions
+        loaded = _read_t3_db(db_path)
+        if loaded is None:
+            return ()
+        sessions = tuple(loaded)
+        self._t3[db_path] = _SqliteCacheEntry(stamp, sessions)
+        return sessions
+
+
+DEFAULT_INDEX = AgentSessionIndex()
+
+
+def _parse_codex_file(path: Path) -> AgentSession | None:
+    session_id = path.stem
+    cwd: str | None = None
+    first_ts: float | None = None
+    last_ts: float | None = None
+    first_prompt: str | None = None
+    message_count = 0
+    try:
+        raw_lines = path.read_bytes().splitlines()
+    except OSError:
+        return None
+    for raw in raw_lines:
+        if not raw.strip():
+            continue
+        try:
+            record = json.loads(raw)
+        except (json.JSONDecodeError, UnicodeDecodeError):
+            continue
+        if not isinstance(record, dict):
+            continue
+        ts = _iso_epoch(record.get("timestamp"))
+        if ts is not None:
+            first_ts = ts if first_ts is None else min(first_ts, ts)
+            last_ts = ts if last_ts is None else max(last_ts, ts)
+        kind = record.get("type")
+        payload = record.get("payload")
+        if not isinstance(payload, dict):
+            continue
+        if kind == "session_meta":
+            raw_id = payload.get("session_id") or payload.get("id")
+            if isinstance(raw_id, str) and raw_id:
+                session_id = raw_id
+            raw_cwd = payload.get("cwd")
+            if isinstance(raw_cwd, str) and raw_cwd:
+                cwd = raw_cwd
+            meta_ts = _iso_epoch(payload.get("timestamp"))
+            if meta_ts is not None:
+                first_ts = meta_ts if first_ts is None else min(first_ts, meta_ts)
+                last_ts = meta_ts if last_ts is None else max(last_ts, meta_ts)
+        elif kind == "response_item" and payload.get("type") == "message":
+            role = payload.get("role")
+            if role in ("user", "assistant"):
+                message_count += 1
+                if role == "user" and first_prompt is None:
+                    text = _extract_codex_text(payload.get("content"))
+                    if text is not None and not text.lstrip().startswith(_CODEX_SKIP_PREFIXES):
+                        first_prompt = _one_line(text)
+    if first_ts is None or last_ts is None or message_count == 0:
+        return None
+    return AgentSession(
+        id=session_id,
+        provider="codex",
+        start=first_ts,
+        end=last_ts,
+        duration_s=max(0.0, last_ts - first_ts),
+        first_prompt=first_prompt,
+        cwd=cwd,
+        message_count=message_count,
+        transcript_path=str(path),
+    )
+
+
+def codex_sessions_for_project(
+    codex_dir: Path, project_path: Path, *, index: AgentSessionIndex = DEFAULT_INDEX
+) -> list[AgentSession]:
+    """Codex rollout transcripts whose recorded `cwd` lies inside `project_path`."""
+    if not codex_dir.is_dir():
+        return []
+    found: list[AgentSession] = []
+    for path in sorted(codex_dir.rglob("*.jsonl")):
+        cwd = index.codex_cwd(path)
+        if cwd is None or not path_is_within(cwd, project_path):
+            continue
+        session = index.codex_session(path)
+        if session is not None:
+            found.append(session)
+    return sorted(found, key=lambda s: (-s.end, s.id))
+
+
+def _parse_grok_summary(summary_path: Path, cwd: str) -> AgentSession | None:
+    try:
+        data = json.loads(summary_path.read_text(encoding="utf-8"))
+    except (OSError, json.JSONDecodeError, UnicodeDecodeError):
+        return None
+    if not isinstance(data, dict):
+        return None
+    start = _iso_epoch(data.get("created_at"))
+    end = _iso_epoch(data.get("updated_at") or data.get("last_active_at")) or start
+    messages = data.get("num_chat_messages")
+    if not isinstance(messages, int) or isinstance(messages, bool):
+        alt = data.get("num_messages")
+        messages = alt if isinstance(alt, int) and not isinstance(alt, bool) else 0
+    if start is None or end is None or messages <= 0:
+        return None
+    title = data.get("generated_title") or data.get("session_summary")
+    prompt = _one_line(title) if isinstance(title, str) and title.strip() else None
+    history = summary_path.with_name("chat_history.jsonl")
+    return AgentSession(
+        id=summary_path.parent.name,
+        provider="grok",
+        start=start,
+        end=max(start, end),
+        duration_s=max(0.0, end - start),
+        first_prompt=prompt,
+        cwd=cwd,
+        message_count=messages,
+        transcript_path=str(history if history.is_file() else summary_path),
+    )
+
+
+def grok_sessions_for_project(
+    grok_dir: Path, project_path: Path, *, index: AgentSessionIndex = DEFAULT_INDEX
+) -> list[AgentSession]:
+    """Grok CLI sessions stored under URL-encoded workspace directories inside `project_path`."""
+    if not grok_dir.is_dir():
+        return []
+    found: list[AgentSession] = []
+    for workspace_dir in sorted(grok_dir.iterdir()):
+        if not workspace_dir.is_dir():
+            continue
+        decoded_cwd = unquote(workspace_dir.name)
+        if not path_is_within(decoded_cwd, project_path):
+            continue
+        for session_dir in sorted(workspace_dir.iterdir()):
+            if not session_dir.is_dir():
+                continue
+            summary = session_dir / "summary.json"
+            if not summary.is_file():
+                continue
+            session = index.grok_session(summary, decoded_cwd)
+            if session is not None:
+                found.append(session)
+    return sorted(found, key=lambda s: (-s.end, s.id))
+
+
+_MAX_WAL_RECOVERY_COPY_BYTES = 64 * 1024 * 1024
+
+
+@contextmanager
+def _open_sqlite_snapshot(db_path: Path) -> Iterator[sqlite3.Connection]:
+    """Open a SQLite database read-only without mutating source directories or copying large stores.
+
+    - Without a non-empty `-wal` sidecar, opens directly with `mode=ro&immutable=1` (zero copies, zero sidecars).
+    - With both non-empty `-wal` and `-shm` (an active WAL writer such as T3 Code), attaches directly with
+      `mode=ro` (zero copies, sees committed WAL frames, creates no new files).
+    - Only when a non-empty `-wal` exists without `-shm` (orphan uncheckpointed WAL) and the DB is within
+      `_MAX_WAL_RECOVERY_COPY_BYTES` does it copy to a temporary directory so WAL recovery never touches
+      the source directory; larger stores fall back to `mode=ro&immutable=1`.
+    """
+    wal_path = Path(f"{db_path}-wal")
+    shm_path = Path(f"{db_path}-shm")
+    try:
+        wal_nonempty = wal_path.is_file() and wal_path.stat().st_size > 0
+        shm_exists = shm_path.is_file()
+    except OSError:
+        wal_nonempty = False
+        shm_exists = False
+
+    if not wal_nonempty:
+        uri = f"{db_path.resolve().as_uri()}?mode=ro&immutable=1"
+        with closing(sqlite3.connect(uri, uri=True, timeout=_SQLITE_TIMEOUT_S)) as connection:
+            yield connection
+        return
+
+    if shm_exists:
+        uri = f"{db_path.resolve().as_uri()}?mode=ro"
+        with closing(sqlite3.connect(uri, uri=True, timeout=_SQLITE_TIMEOUT_S)) as connection:
+            yield connection
+        return
+
+    if db_path.stat().st_size > _MAX_WAL_RECOVERY_COPY_BYTES:
+        uri = f"{db_path.resolve().as_uri()}?mode=ro&immutable=1"
+        with closing(sqlite3.connect(uri, uri=True, timeout=_SQLITE_TIMEOUT_S)) as connection:
+            yield connection
+        return
+
+    with tempfile.TemporaryDirectory(prefix="forge-sqlite-ro-") as tmp_dir:
+        tmp_root = Path(tmp_dir)
+        copy_path = tmp_root / db_path.name
+        shutil.copy2(db_path, copy_path)
+        shutil.copy2(wal_path, tmp_root / f"{db_path.name}-wal")
+        uri = f"{copy_path.resolve().as_uri()}?mode=ro"
+        with closing(sqlite3.connect(uri, uri=True, timeout=_SQLITE_TIMEOUT_S)) as connection:
+            yield connection
+
+
+def _read_opencode_db(db_path: Path) -> list[AgentSession] | None:
+    if not db_path.is_file():
+        return []
+    try:
+        with _open_sqlite_snapshot(db_path) as connection:
+            rows = connection.execute(
+                "SELECT s.id, s.directory, s.title, s.time_created, s.time_updated, COUNT(m.id) "
+                "FROM session s LEFT JOIN message m ON m.session_id = s.id "
+                "WHERE s.time_archived IS NULL "
+                "GROUP BY s.id"
+            ).fetchall()
+    except (OSError, sqlite3.Error):
+        return None
+    found: list[AgentSession] = []
+    for session_id, directory, title, created_ms, updated_ms, count in rows:
+        if not isinstance(directory, str) or not directory:
+            continue
+        if not isinstance(created_ms, int | float) or not isinstance(updated_ms, int | float):
+            continue
+        start, end = float(created_ms) / 1000.0, float(updated_ms) / 1000.0
+        prompt = _one_line(title) if isinstance(title, str) and title.strip() else None
+        found.append(
+            AgentSession(
+                id=str(session_id),
+                provider="opencode",
+                start=start,
+                end=max(start, end),
+                duration_s=max(0.0, end - start),
+                first_prompt=prompt,
+                cwd=directory,
+                message_count=int(count or 0),
+                transcript_path=str(db_path),
+            )
+        )
+    return found
+
+
+def opencode_sessions_for_project(
+    db_path: Path, project_path: Path, *, index: AgentSessionIndex = DEFAULT_INDEX
+) -> list[AgentSession]:
+    """OpenCode sessions recorded in `opencode.db` whose directory lies inside `project_path`."""
+    found = [s for s in index.opencode_all(db_path) if s.cwd is not None and path_is_within(s.cwd, project_path)]
+    return sorted(found, key=lambda s: (-s.end, s.id))
+
+
+def _read_t3_db(db_path: Path) -> list[AgentSession] | None:
+    if not db_path.is_file():
+        return []
+    try:
+        with _open_sqlite_snapshot(db_path) as connection:
+            rows = connection.execute(
+                "SELECT t.thread_id, p.workspace_root, t.title, t.created_at, t.updated_at, "
+                "COALESCE(c.item_count, 0) "
+                "FROM orchestration_v2_projection_threads t "
+                "JOIN projection_projects p ON p.project_id = t.project_id "
+                "LEFT JOIN orchestration_v2_projection_thread_item_counts c ON c.thread_id = t.thread_id "
+                "WHERE t.deleted_at IS NULL AND p.deleted_at IS NULL"
+            ).fetchall()
+    except (OSError, sqlite3.Error):
+        return None
+    found: list[AgentSession] = []
+    for thread_id, workspace_root, title, created_at, updated_at, item_count in rows:
+        if not isinstance(workspace_root, str) or not workspace_root:
+            continue
+        start = _iso_epoch(created_at)
+        end = _iso_epoch(updated_at) or start
+        if start is None or end is None:
+            continue
+        prompt = _one_line(title) if isinstance(title, str) and title.strip() else None
+        found.append(
+            AgentSession(
+                id=str(thread_id),
+                provider="t3",
+                start=start,
+                end=max(start, end),
+                duration_s=max(0.0, end - start),
+                first_prompt=prompt,
+                cwd=workspace_root,
+                message_count=int(item_count or 0),
+                transcript_path=str(db_path),
+            )
+        )
+    return found
+
+
+def t3_sessions_for_project(
+    db_path: Path, project_path: Path, *, index: AgentSessionIndex = DEFAULT_INDEX
+) -> list[AgentSession]:
+    """T3 Code threads from `statev2.sqlite` belonging to `project_path` (excluding deleted threads)."""
+    found = [s for s in index.t3_all(db_path) if s.cwd is not None and path_is_within(s.cwd, project_path)]
+    return sorted(found, key=lambda s: (-s.end, s.id))
+
+
+def sessions_for_project(
+    sources: SessionSources, project_path: Path, *, index: AgentSessionIndex = DEFAULT_INDEX
+) -> list[AgentSession]:
+    """All discovered sessions for `project_path` across every supported provider, latest activity first."""
+    combined = [
+        *claude_sessions.sessions_for_project(sources.claude_projects_dir, project_path, index=index.claude),
+        *codex_sessions_for_project(sources.codex_sessions_dir, project_path, index=index),
+        *grok_sessions_for_project(sources.grok_sessions_dir, project_path, index=index),
+        *opencode_sessions_for_project(sources.opencode_db_path, project_path, index=index),
+        *t3_sessions_for_project(sources.t3_state_db_path, project_path, index=index),
+    ]
+    return sorted(combined, key=lambda session: (-session.end, session.provider, session.id))
+
+
+# --- running processes ---
+
+
+def _executable_stem(name: str) -> str:
+    return name.lower().removesuffix(".exe")
+
+
+def detect_agent_provider(name: str, cmdline: Sequence[str]) -> SessionProvider | None:
+    """Identify the coding-agent provider for a process, or None when it is unrelated."""
+    stem = _executable_stem(name)
+    direct = _DIRECT_EXECUTABLES.get(stem)
+    if direct is not None:
+        return direct
+    if stem not in _LAUNCHERS:
+        return None
+    normalized = [argument.replace("\\", "/") for argument in cmdline]
+    if any(CLAUDE_CODE_PACKAGE in arg for arg in normalized):
+        return "claude"
+    if any(CODEX_PACKAGE in arg for arg in normalized):
+        return "codex"
+    if any(f"/{OPENCODE_PACKAGE}/" in arg or arg.endswith(f"/{OPENCODE_PACKAGE}") for arg in normalized):
+        return "opencode"
+    if any(
+        T3_PACKAGE in arg or "/t3code/" in arg.lower() or "/t3-code" in arg.lower() or arg.lower().endswith("/t3")
+        for arg in normalized
+    ):
+        return "t3"
+    return None
+
+
+def _inspect(process: psutil.Process) -> AgentProcess | None:
+    try:
+        with process.oneshot():
+            cmdline = process.cmdline()
+            provider = detect_agent_provider(process.name(), cmdline)
+            if provider is None:
+                return None
+            return AgentProcess(
+                pid=process.pid,
+                provider=provider,
+                started_at=process.create_time(),
+                cwd=process.cwd(),
+            )
+    except (psutil.AccessDenied, psutil.NoSuchProcess, OSError):
+        return None
+
+
+def running_agent_processes() -> list[AgentProcess]:
+    """Every running coding-agent process whose working directory is readable, by pid."""
+    candidates = {*_DIRECT_EXECUTABLES, *_LAUNCHERS}
+    found = (
+        _inspect(process)
+        for process in psutil.process_iter(["name"])
+        if _executable_stem(process.info["name"] or "") in candidates
+    )
+    return sorted((process for process in found if process is not None), key=lambda process: process.pid)
+
+
+def processes_inside(processes: Iterable[AgentProcess], project_path: Path) -> list[AgentProcess]:
+    """The processes whose working directory is `project_path` or a subdirectory of it."""
+    return [process for process in processes if path_is_within(process.cwd, project_path)]
+
+
+def active_agent_processes(project_path: Path) -> list[AgentProcess]:
+    """Running coding-agent processes whose working directory lies inside `project_path`."""
+    return processes_inside(running_agent_processes(), project_path)
+
+
+def agent_facts(sessions: Sequence[AgentSession], active_processes: Sequence[AgentProcess]) -> AgentFacts:
+    """Overview facts contributed to a project's summary."""
+    return AgentFacts(
+        active=bool(active_processes),
+        session_count=len(sessions),
+        last_session_at=max((session.end for session in sessions), default=None),
+    )
+
+
+__all__ = [
+    "AgentProcess",
+    "AgentSession",
+    "AgentSessionIndex",
+    "SessionProvider",
+    "SessionSources",
+    "active_agent_processes",
+    "agent_facts",
+    "codex_sessions_for_project",
+    "default_codex_sessions_dir",
+    "default_grok_sessions_dir",
+    "default_opencode_db_path",
+    "default_t3_state_db_path",
+    "detect_agent_provider",
+    "grok_sessions_for_project",
+    "opencode_sessions_for_project",
+    "processes_inside",
+    "resolve_sources",
+    "running_agent_processes",
+    "sessions_for_project",
+    "t3_sessions_for_project",
+]
