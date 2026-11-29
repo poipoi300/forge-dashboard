@@ -19,6 +19,7 @@ from typing import Literal
 from pydantic import BaseModel, Field, JsonValue
 
 from forge_dashboard.core.ui import ui
+from forge_dashboard.domain.admission import ProviderRoute
 
 PermissionMode = Literal["default", "acceptEdits", "bypassPermissions", "plan"]
 
@@ -142,6 +143,66 @@ def render_stdin(harness: HarnessConfig, prompt: str, prompt_path: str) -> bytes
     if harness.stdin is None or harness.stdin == "":
         return None
     return _fill(harness.stdin, {"prompt": prompt, "prompt_path": prompt_path}).encode("utf-8")
+
+
+def subscription_command(
+    provider: ProviderRoute, executable: str, settings: RunKindSettings, prompt: str, prompt_path: str
+) -> tuple[list[str], bytes | None]:
+    """Launch a native account without custom profiles or provider endpoint overrides."""
+    if provider == "claude":
+        config = HarnessConfig()
+        config.command[0] = executable
+        config.command += [
+            "--setting-sources",
+            "user",
+            "--strict-mcp-config",
+            "--mcp-config",
+            '{"mcpServers":{}}',
+        ]
+        settings = settings.model_copy(
+            update={
+                "disallowed_tools": [*settings.disallowed_tools, "Agent", "Task"],
+            }
+        )
+        return render_argv(config, settings, prompt, prompt_path), prompt.encode()
+    if provider == "codex":
+        return [
+            executable,
+            "-a",
+            "never",
+            "-c",
+            'model_provider="openai"',
+            "-c",
+            "mcp_servers={}",
+            "-c",
+            "sandbox_workspace_write.network_access=false",
+            "-c",
+            "sandbox_workspace_write.writable_roots=[]",
+            "--disable",
+            "multi_agent",
+            "--disable",
+            "multi_agent_v2",
+            *(["--disable", "shell_tool"] if "Bash" in settings.disallowed_tools else []),
+            "exec",
+            "--ephemeral",
+            "--sandbox",
+            "workspace-write",
+            "--json",
+            "-",
+        ], prompt.encode()
+    return [
+        executable,
+        "--prompt-file",
+        prompt_path,
+        "--output-format",
+        "streaming-json",
+        "--permission-mode",
+        "acceptEdits",
+        "--no-subagents",
+        "--disable-web-search",
+        "--no-memory",
+        *(["--tools", "Read,Edit,Write,Glob,Grep"] if "Bash" in settings.disallowed_tools else []),
+    ], None
 
 
 _PLACEHOLDER = re.compile(r"\{(\w+)\}")

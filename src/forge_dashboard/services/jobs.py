@@ -28,6 +28,7 @@ from forge_dashboard.core.events import Event, Severity
 from forge_dashboard.core.service import ActionError, Done, JobRef, Service, action
 from forge_dashboard.core.ui import ui
 from forge_dashboard.process import tree
+from forge_dashboard.write_broker import automatic_invocation
 
 if TYPE_CHECKING:
     from forge_dashboard.core.runtime import Runtime
@@ -183,6 +184,10 @@ class JobContext:
         return self._job.summary.id
 
     @property
+    def automated(self) -> bool:
+        return self._job.automated
+
+    @property
     def log_path(self) -> Path:
         return self._job.log_path
 
@@ -232,6 +237,7 @@ class _Job:
     resources: tuple[str, ...]
     log_path: Path
     work: WorkFn
+    automated: bool
     task: asyncio.Task[None] | None = None
     log_file: TextIO | None = None
     line_count: int = 0
@@ -291,6 +297,7 @@ class JobsService(Service[JobsConfig, JobsState]):
         work: WorkFn,
         project_id: str | None = None,
         resources: Iterable[str] = (),
+        automated: bool = False,
     ) -> JobRef:
         job_id = f"{time.strftime('%Y%m%d-%H%M%S')}-{uuid.uuid4().hex[:6]}"
         log_path = self.runtime.paths.jobs / f"{job_id}.log"
@@ -298,7 +305,13 @@ class JobsService(Service[JobsConfig, JobsState]):
         summary = JobSummary(
             id=job_id, kind=kind, title=title, project_id=project_id, status=JobStatus.QUEUED, created_at=time.time()
         )
-        job = _Job(summary=summary, resources=tuple(sorted(set(resources))), log_path=log_path, work=work)
+        job = _Job(
+            summary=summary,
+            resources=tuple(sorted(set(resources))),
+            log_path=log_path,
+            work=work,
+            automated=automated or automatic_invocation.get(),
+        )
         self._jobs[job_id] = job
         await self.runtime.db.execute(
             "INSERT INTO jobs (id, kind, title, project_id, status, created_at, log_path) VALUES (?, ?, ?, ?, ?, ?, ?)",
@@ -341,7 +354,11 @@ class JobsService(Service[JobsConfig, JobsState]):
                     await stack.enter_async_context(semaphore)
                 job.log_file = stack.enter_context(job.log_path.open("a", encoding="utf-8"))
                 await self._transition(job, JobStatus.RUNNING, started_at=time.time(), waiting_for=None)
-                return await job.work(JobContext(self, job)), None
+                origin = automatic_invocation.set(job.automated)
+                try:
+                    return await job.work(JobContext(self, job)), None
+                finally:
+                    automatic_invocation.reset(origin)
             except asyncio.CancelledError:
                 return JobOutcome(status=JobStatus.CANCELLED, summary="cancelled"), None
             except ActionError as failure:

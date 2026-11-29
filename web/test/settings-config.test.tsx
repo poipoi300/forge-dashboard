@@ -310,9 +310,20 @@ describe("SettingsPage service sections", () => {
     ]);
   });
 
-  test("adds a repository policy through the Automation settings schema", async () => {
+  test("saves a repository policy and provider quota through the Automation settings schema", async () => {
     const api = routeConfig(mockApi(), "discovery", { ...DISCOVERY_CONFIG });
-    routeConfig(api, "automation", { repositories: [] });
+    const quota = {
+      ceiling_percent: 90,
+      interactive_reserve_percent: 10,
+      initial_call_percent: 2,
+      required_windows: [],
+    };
+    routeConfig(api, "automation", {
+      repositories: [],
+      claude_quota: quota,
+      codex_quota: quota,
+      grok_quota: quota,
+    });
     const { user } = renderWithProviders(<SettingsPage />, { path: "/settings" });
     await screen.findByRole("heading", { name: "Discovery" });
     await openSection(user, "Automation");
@@ -325,6 +336,13 @@ describe("SettingsPage service sections", () => {
     await user.click(screen.getByRole("checkbox", { name: "Queue issue" }));
     await user.click(formField("provider_route").getByRole("combobox"));
     await user.click(screen.getByRole("option", { name: "Codex" }));
+    await user.clear(
+      formField("codex_quota").getByRole("spinbutton", { name: "Quota ceiling (%)" }),
+    );
+    await user.type(
+      formField("codex_quota").getByRole("spinbutton", { name: "Quota ceiling (%)" }),
+      "75",
+    );
     await user.click(saveButton());
     await screen.findByText("Automation settings saved");
     expect(api.callsTo("PUT", "/api/services/automation/config").map((call) => call.body)).toEqual([
@@ -336,8 +354,12 @@ describe("SettingsPage service sections", () => {
             enabled: true,
             automatic_actions: ["queue-issue"],
             provider_route: "codex",
+            quota_weight: 1,
           },
         ],
+        claude_quota: quota,
+        codex_quota: { ...quota, ceiling_percent: 75 },
+        grok_quota: quota,
       },
     ]);
   });

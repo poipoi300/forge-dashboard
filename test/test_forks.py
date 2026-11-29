@@ -6,10 +6,12 @@ import shlex
 import shutil
 import sys
 import time
-from collections.abc import AsyncIterator, Awaitable, Callable
+from collections.abc import AsyncIterator, Awaitable, Callable, Mapping, Sequence
 from contextlib import asynccontextmanager
 from dataclasses import dataclass
+from datetime import UTC, datetime, timedelta
 from pathlib import Path
+from types import SimpleNamespace
 
 import pytest
 from conftest import MANIFEST, Git, write_files, write_hook
@@ -21,10 +23,13 @@ from forge_dashboard.core.paths import DataPaths
 from forge_dashboard.core.runtime import Runtime
 from forge_dashboard.core.service import ActionError, ProjectRef
 from forge_dashboard.domain import forks as rules
+from forge_dashboard.domain.admission import SOURCES, ProviderRoute, QuotaLedger, QuotaSnapshot, QuotaWindow
 from forge_dashboard.domain.forks import ForkPolicy, ForkRun, ForkRunState
 from forge_dashboard.domain.harness import HarnessConfig
 from forge_dashboard.domain.scheduling import IntervalSchedule
-from forge_dashboard.services.agents import AgentsConfig, AgentsService
+from forge_dashboard.process import tree
+from forge_dashboard.services.admission import NAMESPACE
+from forge_dashboard.services.agents import AgentRunRecord, AgentsConfig, AgentsService
 from forge_dashboard.services.automation import AutomationConfig, AutomationService, RepoAutomationPolicy
 from forge_dashboard.services.checks import ChecksService
 from forge_dashboard.services.discovery import DiscoveryService, PathInput
@@ -132,22 +137,10 @@ async def _forks_runtime(data_paths: DataPaths, tmp_path: Path, harness: Harness
     projects = ProjectsService(runtime, discovery, manifests)
     git_service = GitService(runtime, projects, jobs)
     checks = ChecksService(runtime, projects, git_service, jobs, scheduler)
-    agents = AgentsService(runtime, projects, jobs, checks)
+    automation = AutomationService(runtime)
+    agents = AgentsService(runtime, projects, jobs, checks, automation)
     forks = ForksService(runtime, projects, git_service, jobs, scheduler, checks, agents)
-    runtime.register(
-        [
-            jobs,
-            scheduler,
-            manifests,
-            projects,
-            git_service,
-            checks,
-            agents,
-            forks,
-            AutomationService(runtime),
-            discovery,
-        ]
-    )
+    runtime.register([jobs, scheduler, manifests, projects, git_service, checks, agents, forks, automation, discovery])
     await runtime.open()
     await runtime.db.kv_put("config", "discovery", {"roots": [str(tmp_path / "none")]})
     await runtime.db.kv_put("config", "agents", AgentsConfig(harness=harness).model_dump(mode="json"))
@@ -175,6 +168,127 @@ async def hanging_forks_env(data_paths: DataPaths, tmp_path: Path) -> AsyncItera
 async def _sync(forks: ForksService, jobs: JobsService) -> tuple[JobStatus, str | None]:
     final = await jobs.wait((await forks.sync(ProjectRef(project_id="forked"))).job_id)
     return final.status, final.summary
+
+
+@pytest.mark.parametrize(
+    ("provider", "outcome"),
+    [
+        ("claude", "unknown"),
+        ("claude", "admitted"),
+        ("codex", "admitted"),
+        ("grok", "admitted"),
+        ("claude", "disabled"),
+        ("claude", "expired"),
+    ],
+)
+async def test_scheduled_fork_runs_the_harness_only_with_an_admitted_reservation(
+    data_paths: DataPaths,
+    tmp_path: Path,
+    git: Git,
+    monkeypatch: pytest.MonkeyPatch,
+    provider: ProviderRoute,
+    outcome: str,
+) -> None:
+    harness = fake_harness_config()
+    reads: list[ProviderRoute] = []
+    launches: list[str] = []
+
+    async def feed(route: ProviderRoute) -> QuotaSnapshot:
+        reads.append(route)
+        now = time.time()
+        weekly = {"claude": "7d", "codex": "codex/secondary (10080m)", "grok": "Weekly"}[route]
+        short = {"claude": "5h", "codex": "codex/primary (300m)"}.get(route)
+        windows = [QuotaWindow(label=weekly, used_percent=2, resets_at=now + 1800, window_seconds=604800)]
+        if outcome != "unknown" and short:
+            windows.append(QuotaWindow(label=short, used_percent=2, resets_at=now + 1800, window_seconds=18000))
+        return QuotaSnapshot(source=SOURCES[route], observed_at=now, windows=tuple(windows))
+
+    async def origin(_path: Path) -> str:
+        return "team/widget"
+
+    stream = tree.stream
+
+    async def run_fixture(
+        argv: Sequence[str],
+        cwd: Path,
+        env: Mapping[str, str] | None,
+        on_line: Callable[[str], None],
+        *,
+        timeout_s: float | None = None,
+        stdin: bytes | None = None,
+        pass_fds: tuple[int, ...] = (),
+    ) -> tree.CompletedRun:
+        if argv[0] == f"native-{provider}":
+            launches.append(argv[0])
+            hold = await forks.runtime.db.kv_get(NAMESPACE, provider)
+            [reservation] = QuotaLedger.model_validate(hold).reservations.values()
+            assert reservation.ended_at is None
+            if provider == "grok":
+                stdin = Path(argv[argv.index("--prompt-file") + 1]).read_bytes()
+            argv = harness.command
+        return await stream(argv, cwd, env, on_line, timeout_s=timeout_s, stdin=stdin, pass_fds=pass_fds)
+
+    monkeypatch.setattr(tree, "stream", run_fixture)
+    monkeypatch.setattr("forge_dashboard.services.automation.provider_executable", lambda route: f"native-{route}")
+    monkeypatch.setattr("forge_dashboard.services.automation.refresh_usage", feed)
+    monkeypatch.setattr("forge_dashboard.services.automation.origin_github_slug", origin)
+    async with _forks_runtime(data_paths, tmp_path, harness) as (forks, _projects, discovery, jobs, scheduler):
+        automation = forks.runtime.services["automation"]
+        assert isinstance(automation, AutomationService)
+        await automation.update_config(
+            AutomationConfig(
+                repositories=(
+                    RepoAutomationPolicy(repo="team/widget", owner="maintainer", provider_route=provider, enabled=True),
+                )
+            )
+        )
+        if outcome in {"disabled", "expired"}:
+            prepare = AgentsService._insert_run
+
+            async def prepare_then_change(agents: AgentsService, record: AgentRunRecord) -> None:
+                await prepare(agents, record)
+                if outcome == "disabled":
+                    await automation.update_config(AutomationConfig())
+                else:
+                    monkeypatch.setattr(
+                        "forge_dashboard.services.automation.time", SimpleNamespace(time=lambda: time.time() + 301)
+                    )
+
+            monkeypatch.setattr(AgentsService, "_insert_run", prepare_then_change)
+        repos = build_fork(tmp_path, git, conflict=True)
+        await discovery.add_project(PathInput(path=str(repos.checkout)))
+        await forks.set_policy(PolicyInput(project_id="forked", policy=ForkPolicy(schedule=IntervalSchedule())))
+        assert await scheduler.tick(datetime.now(UTC) + timedelta(hours=2)) == ["forks:forked"]
+        entry = scheduler.entry("forks:forked")
+        assert entry is not None and entry.last_job_id is not None
+        job = await jobs.wait(entry.last_job_id)
+        assert reads == [provider]
+        [run] = (await forks.history(HistoryInput(project_id="forked"))).runs
+        ledger = await forks.runtime.db.kv_get(NAMESPACE, provider)
+        if outcome == "admitted":
+            assert launches == [f"native-{provider}"]
+            assert job.status is JobStatus.SUCCEEDED and run.agent_attempts == 1
+            [reservation] = QuotaLedger.model_validate(ledger).reservations.values()
+            assert reservation.job_id == job.id and reservation.ended_at is not None
+        else:
+            assert not launches
+            assert job.status is JobStatus.ATTENTION
+            reason = {
+                "unknown": "missing quota windows: 5h",
+                "disabled": "repository automation policy changed during admission",
+                "expired": "quota observation expired before dispatch",
+            }[outcome]
+            assert job.summary is not None and reason in job.summary
+            assert run.state is ForkRunState.NEEDS_ATTENTION and run.agent_attempts == 0
+            assert run.worktree is not None and Path(run.worktree).is_dir()
+            agent_runs = await forks.runtime.db.fetch_all("SELECT outcome FROM agent_runs")
+            if outcome == "unknown":
+                assert ledger is None and not agent_runs
+                assert not list(data_paths.transcripts.glob("*.prompt.md"))
+            else:
+                assert not QuotaLedger.model_validate(ledger).reservations
+                [agent_run] = agent_runs
+                assert agent_run["outcome"] == "failed"
 
 
 async def test_clean_upstream_changes_merge_without_an_agent(

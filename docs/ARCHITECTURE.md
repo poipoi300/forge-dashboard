@@ -181,6 +181,28 @@ to their section.
   The journal rejects reuse of a key with a changed destination or payload.
   The action dialog reuses the key while retrying an unchanged form and
   creates a fresh key for a new submission.
+- **Automated model calls reserve quota at dispatch.** Scheduled actions
+  carry their origin into the job, and background jobs can pass
+  `automated=True` to `JobsService.submit`. The agent harness checks the
+  repository's route, reserves against the account in the local
+  `~/.agents/usage/budget.py --refresh` feed, and launches that provider's
+  native CLI with its default local login. Each reported window, including
+  model-scoped limits, must have current data and room below the even
+  pace line. The line reaches the configured ceiling minus the interactive
+  reserve at reset. Enabled repositories sharing an account divide that
+  amount by their configured quota weights.
+  Automated issue delegation requires a quota-backed sandbox route.
+- **Reservations survive restart.** The quota ledger stores the before
+  observation and reservation in SQLite before launch. The first
+  accepted post-call observation settles an ended or interrupted call.
+  On POSIX the launched process inherits a file lock, so recovery can
+  recognize a still-running harness after a dashboard crash.
+  The largest observed increase for a call type is its future estimate,
+  bounded below by the configured minimum. Overlapping calls and
+  interactive usage can contribute to that increase. The ledger charges
+  at least the reserve when a feed rounds or delays usage. Limits govern
+  dashboard dispatch using these estimates, and provider usage is shared
+  with interactive sessions.
 
 ## Projects, launch, and logs
 

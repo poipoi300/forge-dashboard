@@ -32,6 +32,7 @@ from forge_dashboard.services.agents import (
     BranchRunInput,
     BranchRunsInput,
     DelegateInput,
+    Delegation,
     IssueBrief,
     OpenPrInput,
     RunsInput,
@@ -175,6 +176,25 @@ async def test_runs_outside_dashboard_worktrees_are_refused(
 
     await jobs.wait((await jobs.submit(kind="t", title="t", work=work)).job_id)
     assert errors and "only in dashboard worktrees" in errors[0]
+
+
+async def test_automated_delegation_cannot_use_an_unmetered_sandbox_route(
+    agents_env: tuple[AgentsService, ProjectsService, DiscoveryService, JobsService, FakeGitHub, Runtime],
+) -> None:
+    agents, _projects, _discovery, jobs, _github, runtime = agents_env
+    cwd = runtime.paths.worktrees / "delegate"
+    cwd.mkdir()
+    delegation = Delegation(sandbox.Sandbox("unused"), fake_harness_config(), None)
+
+    async def work(context: JobContext) -> JobOutcome:
+        await agents.run_agent(context, kind="delegate", project_id=None, prompt="x", cwd=cwd, delegation=delegation)
+        return JobOutcome()
+
+    ref = await jobs.submit(kind="delegate", title="automated issue", work=work, automated=True)
+    outcome = await jobs.wait(ref.job_id)
+    assert outcome.status is JobStatus.FAILED
+    assert outcome.error == "automated issue delegation requires a quota-backed sandbox route"
+    assert not (await agents.runs(RunsInput())).runs
 
 
 async def test_delegate_issue_lands_on_a_branch_and_merges_by_fast_forward(

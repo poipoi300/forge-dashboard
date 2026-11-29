@@ -33490,9 +33490,48 @@
   {
     "id": "automation",
     "title": "Automation",
-    "description": "Set the maintainer, action approvals, and provider route for each GitHub repository.",
+    "description": "Set repository automation permissions, provider routes, and quota limits.",
     "config_schema": {
       "$defs": {
+        "QuotaPolicy": {
+          "additionalProperties": false,
+          "properties": {
+            "ceiling_percent": {
+              "default": 90,
+              "maximum": 100,
+              "minimum": 0,
+              "title": "Quota ceiling (%)",
+              "type": "number"
+            },
+            "interactive_reserve_percent": {
+              "default": 10,
+              "maximum": 100,
+              "minimum": 0,
+              "title": "Interactive reserve (%)",
+              "type": "number"
+            },
+            "initial_call_percent": {
+              "default": 2,
+              "exclusiveMinimum": 0,
+              "maximum": 100,
+              "minimum": 0,
+              "title": "Minimum reservation (%)",
+              "type": "number"
+            },
+            "required_windows": {
+              "default": [],
+              "description": "Additional required window labels, including model-specific limits.",
+              "items": {
+                "pattern": "^[A-Za-z0-9._:/@() -]{1,80}$",
+                "type": "string"
+              },
+              "title": "Required Windows",
+              "type": "array"
+            }
+          },
+          "title": "QuotaPolicy",
+          "type": "object"
+        },
         "RepoAutomationPolicy": {
           "additionalProperties": false,
           "properties": {
@@ -33567,6 +33606,13 @@
                   "grok": "Grok"
                 }
               }
+            },
+            "quota_weight": {
+              "default": 1,
+              "description": "Share of this provider's automation budget relative to other enabled repos.",
+              "minimum": 0,
+              "title": "Quota Weight",
+              "type": "integer"
             }
           },
           "required": [
@@ -33593,6 +33639,18 @@
               "enabled"
             ]
           }
+        },
+        "claude_quota": {
+          "$ref": "#/$defs/QuotaPolicy",
+          "title": "Claude quota"
+        },
+        "codex_quota": {
+          "$ref": "#/$defs/QuotaPolicy",
+          "title": "Codex quota"
+        },
+        "grok_quota": {
+          "$ref": "#/$defs/QuotaPolicy",
+          "title": "Grok quota"
         }
       },
       "title": "AutomationConfig",

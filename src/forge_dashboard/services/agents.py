@@ -40,6 +40,7 @@ from forge_dashboard.domain.harness import HarnessConfig, RunKind, RunKinds, Run
 from forge_dashboard.process import tree
 from forge_dashboard.process.delegate_model import DelegateModel
 from forge_dashboard.process.sandbox import PROMPT, Sandbox
+from forge_dashboard.services.automation import AutomationService, ModelAdmissionError, ModelDispatch
 from forge_dashboard.services.checks import ChecksService
 from forge_dashboard.services.jobs import JobContext, JobOutcome, JobsService, JobStatus
 from forge_dashboard.services.projects import ProjectListener, ProjectRecord, ProjectsService
@@ -292,11 +293,19 @@ class AgentsService(Service[AgentsConfig, AgentsState], ProjectListener):
     State = AgentsState
     events = (AgentRunFinished, AgentTranscript, BranchRunUpdated)
 
-    def __init__(self, runtime: Runtime, projects: ProjectsService, jobs: JobsService, checks: ChecksService) -> None:
+    def __init__(
+        self,
+        runtime: Runtime,
+        projects: ProjectsService,
+        jobs: JobsService,
+        checks: ChecksService,
+        automation: AutomationService | None = None,
+    ) -> None:
         super().__init__(runtime)
         self._projects = projects
         self._jobs = jobs
         self._checks = checks
+        self._automation = automation
         self._issues: IssueSource | None = None
         self._pulls: PullRequestOpener | None = None
         self._insight_task: asyncio.Task[None] | None = None
@@ -388,6 +397,20 @@ class AgentsService(Service[AgentsConfig, AgentsState], ProjectListener):
         if root != cwd.resolve() and root not in cwd.resolve().parents:
             raise ActionError(f"agent runs happen only in dashboard worktrees; refused {cwd}", status=409)
 
+    def _model_call(
+        self, context: JobContext, project_id: str | None, kind: RunKind, run_id: str
+    ) -> AbstractAsyncContextManager[ModelDispatch | None]:
+        if not context.automated:
+            return contextlib.nullcontext()
+        if self._automation is None or project_id is None:
+            raise ModelAdmissionError("model admission denied: no project automation policy", status=409)
+        return self._automation.model_call(
+            self._projects.record(project_id),
+            call_id=run_id,
+            job_id=context.job_id,
+            kind=kind,
+        )
+
     async def run_agent(
         self,
         context: JobContext,
@@ -402,15 +425,15 @@ class AgentsService(Service[AgentsConfig, AgentsState], ProjectListener):
         self._check_isolated(cwd)
         if kind == "delegate" and delegation is None:
             raise ActionError("Issue delegation requires Bubblewrap", status=409)
+        if context.automated and delegation is not None:
+            raise ModelAdmissionError("automated issue delegation requires a quota-backed sandbox route", status=409)
         settings = getattr(self.config.kinds, kind)
         run_id = f"{time.strftime('%Y%m%d-%H%M%S')}-{uuid.uuid4().hex[:6]}"
         transcript_path = self.runtime.paths.transcripts / f"{run_id}.jsonl"
         prompt_path = self.runtime.paths.transcripts / f"{run_id}.prompt.md"
-        transcript_path.parent.mkdir(parents=True, exist_ok=True)
-        prompt_path.write_text(prompt, encoding="utf-8")
         model = delegation.model if delegation else None
 
-        async def start(on_line: Callable[[str], None]) -> tree.CompletedRun:
+        async def start_manual(on_line: Callable[[str], None]) -> tree.CompletedRun:
             if delegation is None:
                 argv = harness.render_argv(self.config.harness, settings, prompt, str(prompt_path))
                 stdin = harness.render_stdin(self.config.harness, prompt, str(prompt_path))
@@ -439,10 +462,36 @@ class AgentsService(Service[AgentsConfig, AgentsState], ProjectListener):
             model=model.model if model else settings.model,
             transcript_path=str(transcript_path),
         )
-        async with context.hold("agent"):
+        async with context.hold("agent"), self._model_call(context, project_id, kind, run_id) as dispatch:
+
+            async def start(on_line: Callable[[str], None]) -> tree.CompletedRun:
+                if dispatch is None:
+                    return await start_manual(on_line)
+                argv, stdin = harness.subscription_command(
+                    dispatch.provider, dispatch.executable, settings, prompt, str(prompt_path)
+                )
+                await dispatch.confirm()
+                return await tree.stream(
+                    argv,
+                    cwd,
+                    tree.minimal_env(),
+                    on_line,
+                    timeout_s=settings.timeout_s,
+                    stdin=stdin,
+                    pass_fds=dispatch.pass_fds,
+                )
+
+            if dispatch is not None and dispatch.provider != "claude":
+                record = record.model_copy(update={"model": None})
+            transcript_path.parent.mkdir(parents=True, exist_ok=True)
+            prompt_path.write_text(prompt, encoding="utf-8")
             await self._insert_run(record)
             context.log(f"agent: {kind.replace('_', ' ')} run {run_id} in {cwd}")
-            outcome = await self._stream(context, record, transcript_path, start)
+            try:
+                outcome = await self._stream(context, record, transcript_path, start)
+            except ModelAdmissionError:
+                await self._close_run(AgentRun(run_id=record.id, outcome="failed"), record)
+                raise
         await self._close_run(outcome, record)
         return outcome
 

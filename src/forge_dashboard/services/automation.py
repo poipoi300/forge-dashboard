@@ -2,13 +2,20 @@
 
 from __future__ import annotations
 
+import time
+from collections.abc import AsyncIterator, Awaitable, Callable
+from contextlib import asynccontextmanager
+from dataclasses import dataclass
 from typing import TYPE_CHECKING, Annotated, Literal, Self, override
 
 from pydantic import BaseModel, ConfigDict, Field, StringConstraints, model_validator
 
-from forge_dashboard.core.service import NoInput, Service
+from forge_dashboard.core.service import ActionError, NoInput, Service
 from forge_dashboard.core.ui import ui
+from forge_dashboard.domain.admission import AdmissionDenied, QuotaPolicy
+from forge_dashboard.domain.admission import ProviderRoute as ProviderRoute
 from forge_dashboard.github.remote import GITHUB_OWNER_PATTERN, GITHUB_SLUG_PATTERN, origin_github_slug
+from forge_dashboard.services.admission import ModelAdmission, provider_executable, refresh_usage
 
 if TYPE_CHECKING:
     from forge_dashboard.services.projects import ProjectRecord
@@ -43,7 +50,6 @@ AutomationAction = Annotated[
         )
     ),
 ]
-ProviderRoute = Literal["claude", "codex", "grok"]
 GitHubSlug = Annotated[str, StringConstraints(strip_whitespace=True, to_lower=True, pattern=GITHUB_SLUG_PATTERN)]
 GitHubLogin = Annotated[str, StringConstraints(strip_whitespace=True, to_lower=True, pattern=GITHUB_OWNER_PATTERN)]
 
@@ -68,6 +74,9 @@ class RepoAutomationPolicy(BaseModel):
         description="Provider account to use for this repository's automated model calls.",
         json_schema_extra=ui(enum_labels={"claude": "Claude", "codex": "Codex", "grok": "Grok"}),
     )
+    quota_weight: int = Field(
+        1, ge=0, strict=True, description="Share of this provider's automation budget relative to other enabled repos."
+    )
 
     def allows_automatic(self, action: AutomationAction) -> bool:
         """Whether the repo policy permits this action to proceed without approval."""
@@ -78,6 +87,22 @@ class AutomationConfig(BaseModel):
     model_config = ConfigDict(extra="forbid", frozen=True)
 
     repositories: tuple[RepoAutomationPolicy, ...] = Field((), json_schema_extra=ui(columns=["repo", "enabled"]))
+    claude_quota: QuotaPolicy = Field(default_factory=QuotaPolicy, title="Claude quota")
+    codex_quota: QuotaPolicy = Field(default_factory=QuotaPolicy, title="Codex quota")
+    grok_quota: QuotaPolicy = Field(default_factory=QuotaPolicy, title="Grok quota")
+
+    def quota_for(self, provider: ProviderRoute) -> QuotaPolicy:
+        return {"claude": self.claude_quota, "codex": self.codex_quota, "grok": self.grok_quota}[provider]
+
+    def share_for(self, policy: RepoAutomationPolicy) -> float:
+        if not policy.quota_weight:
+            return 0.0
+        total = sum(
+            other.quota_weight
+            for other in self.repositories
+            if other.enabled and other.provider_route == policy.provider_route
+        )
+        return policy.quota_weight / total
 
     @model_validator(mode="after")
     def _unique_repositories(self) -> Self:
@@ -86,12 +111,29 @@ class AutomationConfig(BaseModel):
         return self
 
 
+class ModelAdmissionError(ActionError):
+    """An automated call was refused before the harness was launched."""
+
+
+@dataclass(frozen=True)
+class ModelDispatch:
+    provider: ProviderRoute
+    executable: str
+    pass_fds: tuple[int, ...]
+    confirm: Callable[[], Awaitable[None]]
+
+
 class AutomationService(Service[AutomationConfig, NoInput]):
     id = "automation"
     title = "Automation"
-    description = "Set the maintainer, action approvals, and provider route for each GitHub repository."
+    description = "Set repository automation permissions, provider routes, and quota limits."
     Config = AutomationConfig
     State = NoInput
+
+    @override
+    async def start(self) -> None:
+        self._admission = ModelAdmission(self.runtime.db, feed=refresh_usage)
+        await self._admission.recover()
 
     @override
     async def update_config(self, config: AutomationConfig) -> AutomationConfig:
@@ -113,3 +155,46 @@ class AutomationService(Service[AutomationConfig, NoInput]):
             return None
         repo = await origin_github_slug(record.path)
         return self.policy_for_repo(repo) if repo is not None else None
+
+    @asynccontextmanager
+    async def model_call(
+        self, record: ProjectRecord, *, call_id: str, job_id: str, kind: str
+    ) -> AsyncIterator[ModelDispatch]:
+        """Bind an automated call to the live repo identity and its configured provider."""
+        policy = await self.policy_for_project(record)
+        if policy is None or not policy.enabled:
+            raise ModelAdmissionError("model admission denied: repository automation is disabled", status=409)
+        provider = policy.provider_route
+        config = self.config
+        dispatched = False
+        try:
+            with self._admission.lease(call_id) as pass_fds:
+                try:
+                    executable = provider_executable(provider)
+                    valid_until = await self._admission.reserve(
+                        provider,
+                        call_id,
+                        job_id=job_id,
+                        repo=policy.repo,
+                        kind=kind,
+                        policy=config.quota_for(provider),
+                        share=config.share_for(policy),
+                    )
+                except AdmissionDenied as error:
+                    raise ModelAdmissionError(f"model admission denied: {error}", status=409) from error
+
+                async def confirm() -> None:
+                    nonlocal dispatched
+                    if await self.policy_for_project(record) != policy or self.config is not config:
+                        raise ModelAdmissionError(
+                            "model admission denied: repository automation policy changed during admission", status=409
+                        )
+                    if time.time() >= valid_until:
+                        raise ModelAdmissionError(
+                            "model admission denied: quota observation expired before dispatch", status=409
+                        )
+                    dispatched = True
+
+                yield ModelDispatch(provider, executable, pass_fds, confirm)
+        finally:
+            await self._admission.finish(provider, call_id, dispatched=dispatched)

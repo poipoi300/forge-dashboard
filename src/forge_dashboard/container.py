@@ -41,7 +41,8 @@ def build_runtime(paths: DataPaths) -> Runtime:
     checks = ChecksService(runtime, projects, git, jobs, scheduler)
     project_services = ProjectServicesService(runtime, projects, jobs)
     metrics = MetricsService(runtime, projects, project_services.url_for)
-    agents = AgentsService(runtime, projects, jobs, checks)
+    automation = AutomationService(runtime)
+    agents = AgentsService(runtime, projects, jobs, checks, automation)
     forks = ForksService(runtime, projects, git, jobs, scheduler, checks, agents)
     github = GitHubService(runtime, projects, jobs)
     bridge = GitHubBridge(github)
@@ -67,7 +68,7 @@ def build_runtime(paths: DataPaths) -> Runtime:
             MachineService(runtime, projects),
             ForgeRunsService(runtime, projects),
             GalleryService(runtime, jobs),
-            AutomationService(runtime),
+            automation,
             SettingsService(runtime, projects),
             ActionsService(runtime, projects, jobs, project_services.url_for),
             discovery,

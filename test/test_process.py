@@ -38,6 +38,34 @@ async def test_stream_delivers_lines_as_they_arrive(tmp_path: Path) -> None:
     assert result.ok and result.stdout == "a\nb"
 
 
+async def test_stream_times_out_when_process_closes_its_output_before_exiting(tmp_path: Path) -> None:
+    script = "import os, time; os.close(1); os.close(2); time.sleep(30)"
+    result = await tree.stream([PY, "-c", script], tmp_path, None, lambda _line: None, timeout_s=0.5)
+    assert result.timed_out and result.exit_code is None
+
+
+async def test_stream_times_out_when_the_child_does_not_read_a_large_prompt(tmp_path: Path) -> None:
+    script = "import sys, time; time.sleep(1); sys.stdin.read()"
+    result = await tree.stream(
+        [PY, "-c", script], tmp_path, None, lambda _line: None, timeout_s=0.2, stdin=b"x" * 2**20
+    )
+    assert result.timed_out and result.exit_code is None
+
+
+async def test_stream_reaps_the_child_when_a_log_callback_fails(tmp_path: Path) -> None:
+    pid: int | None = None
+
+    def fail(line: str) -> None:
+        nonlocal pid
+        pid = int(line)
+        raise OSError("log failed")
+
+    script = "import os, time; print(os.getpid(), flush=True); time.sleep(30)"
+    with pytest.raises(OSError, match="log failed"):
+        await tree.stream([PY, "-c", script], tmp_path, None, fail)
+    assert pid is not None and not psutil.pid_exists(pid)
+
+
 async def test_missing_executable_raises_a_named_error(tmp_path: Path) -> None:
     with pytest.raises(tree.ExecutableNotFoundError, match="definitely-not-installed"):
         await tree.run(["definitely-not-installed-xyz"], tmp_path)

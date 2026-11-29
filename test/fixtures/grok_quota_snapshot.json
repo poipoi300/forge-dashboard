@@ -1,0 +1,12 @@
+{
+  "source": "Grok subscription billing API",
+  "observed_at": 1795898463.7172678,
+  "windows": [
+    {
+      "label": "Weekly",
+      "used_percent": 100.0,
+      "resets_at": 1795919584.088,
+      "window_seconds": 604800.0
+    }
+  ]
+}

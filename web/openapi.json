@@ -7989,6 +7989,18 @@
                 "enabled"
               ]
             }
+          },
+          "claude_quota": {
+            "$ref": "#/components/schemas/QuotaPolicy",
+            "title": "Claude quota"
+          },
+          "codex_quota": {
+            "$ref": "#/components/schemas/QuotaPolicy",
+            "title": "Codex quota"
+          },
+          "grok_quota": {
+            "$ref": "#/components/schemas/QuotaPolicy",
+            "title": "Grok quota"
           }
         },
         "additionalProperties": false,
@@ -19765,6 +19777,45 @@
         ],
         "title": "PushInput"
       },
+      "QuotaPolicy": {
+        "properties": {
+          "ceiling_percent": {
+            "type": "number",
+            "maximum": 100.0,
+            "minimum": 0.0,
+            "title": "Quota ceiling (%)",
+            "default": 90
+          },
+          "interactive_reserve_percent": {
+            "type": "number",
+            "maximum": 100.0,
+            "minimum": 0.0,
+            "title": "Interactive reserve (%)",
+            "default": 10
+          },
+          "initial_call_percent": {
+            "type": "number",
+            "maximum": 100.0,
+            "minimum": 0.0,
+            "exclusiveMinimum": 0.0,
+            "title": "Minimum reservation (%)",
+            "default": 2
+          },
+          "required_windows": {
+            "items": {
+              "type": "string",
+              "pattern": "^[A-Za-z0-9._:/@() -]{1,80}$"
+            },
+            "type": "array",
+            "title": "Required Windows",
+            "description": "Additional required window labels, including model-specific limits.",
+            "default": []
+          }
+        },
+        "additionalProperties": false,
+        "type": "object",
+        "title": "QuotaPolicy"
+      },
       "RefreshInput": {
         "properties": {
           "project_id": {
@@ -19869,6 +19920,13 @@
                 "grok": "Grok"
               }
             }
+          },
+          "quota_weight": {
+            "type": "integer",
+            "minimum": 0.0,
+            "title": "Quota Weight",
+            "description": "Share of this provider's automation budget relative to other enabled repos.",
+            "default": 1
           }
         },
         "additionalProperties": false,

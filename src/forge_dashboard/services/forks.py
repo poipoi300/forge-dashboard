@@ -44,6 +44,7 @@ from forge_dashboard.domain.scheduling import ManualSchedule
 from forge_dashboard.domain.summary import ForkFacts
 from forge_dashboard.process import tree
 from forge_dashboard.services.agents import AgentsService, base_branch_of
+from forge_dashboard.services.automation import ModelAdmissionError
 from forge_dashboard.services.checks import ChecksService
 from forge_dashboard.services.discovery import ChangeKind
 from forge_dashboard.services.git import GitService
@@ -753,9 +754,12 @@ class ForksService(Service[ForksConfig, ForksState], ProjectListener):
         failure: str | None = None
         for _attempt in range(sync.policy.max_agent_attempts):
             prompt = await self._brief(sync, files, failure, extra)
-            agent = await self._agents.run_agent(
-                context, kind="fork_sync", project_id=sync.record.id, prompt=prompt, cwd=sync.checkout.path
-            )
+            try:
+                agent = await self._agents.run_agent(
+                    context, kind="fork_sync", project_id=sync.record.id, prompt=prompt, cwd=sync.checkout.path
+                )
+            except ModelAdmissionError as error:
+                return False, error.message
             result = agent.result
             sync.run = await self._save(
                 sync.run.model_copy(

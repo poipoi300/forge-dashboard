@@ -1,5 +1,7 @@
 """Per-repository automation policies come only from dashboard settings."""
 
+import asyncio
+import time
 from collections.abc import AsyncIterator
 from contextlib import asynccontextmanager
 from pathlib import Path
@@ -13,8 +15,14 @@ from pydantic import ValidationError
 from forge_dashboard.api.app import create_app
 from forge_dashboard.core.paths import DataPaths
 from forge_dashboard.core.runtime import Runtime
+from forge_dashboard.domain.admission import SOURCES, ProviderRoute, QuotaSnapshot, QuotaWindow
 from forge_dashboard.manifest import load_manifest
-from forge_dashboard.services.automation import AutomationConfig, AutomationService, RepoAutomationPolicy
+from forge_dashboard.services.automation import (
+    AutomationConfig,
+    AutomationService,
+    ModelAdmissionError,
+    RepoAutomationPolicy,
+)
 from forge_dashboard.services.projects import ProjectRecord
 
 CONFIG_URL = "/api/services/automation/config"
@@ -74,7 +82,7 @@ async def test_dashboard_loads_distinct_policies_for_repos_with_the_same_name(
     }
 
     async with running(data_paths) as (service, client):
-        assert (await client.get(CONFIG_URL)).json() == {"repositories": []}
+        assert (await client.get(CONFIG_URL)).json() == AutomationConfig().model_dump(mode="json")
         assert await service.policy_for_project(project_at(first)) is None
         response = await client.put(CONFIG_URL, json=policies)
         assert response.status_code == 200
@@ -223,3 +231,44 @@ async def test_failed_settings_write_cannot_enable_automation(
         with pytest.raises(OSError, match="database unavailable"):
             await service.update_config(change)
         assert service.policy_for_repo("team/widget") is None
+
+
+async def test_disabling_automation_during_refresh_prevents_dispatch(
+    data_paths: DataPaths, tmp_path: Path, git: Git, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    checkout = git.init(tmp_path / "widget")
+    git(checkout, "remote", "add", "origin", "https://github.com/team/widget")
+    before, after = asyncio.Event(), asyncio.Event()
+
+    async def feed(provider: ProviderRoute) -> QuotaSnapshot:
+        before.set()
+        await after.wait()
+        now = time.time()
+        return QuotaSnapshot(
+            source=SOURCES[provider],
+            observed_at=now,
+            windows=(
+                QuotaWindow(label="5h", used_percent=2, resets_at=now + 1800, window_seconds=18000),
+                QuotaWindow(label="7d", used_percent=2, resets_at=now + 1800, window_seconds=604800),
+            ),
+        )
+
+    monkeypatch.setattr("forge_dashboard.services.automation.refresh_usage", feed)
+    monkeypatch.setattr("forge_dashboard.services.automation.provider_executable", lambda _route: "claude")
+    async with running(data_paths) as (service, _client):
+        policy = RepoAutomationPolicy(repo="team/widget", owner="maintainer", enabled=True, provider_route="claude")
+        await service.update_config(AutomationConfig(repositories=(policy,)))
+
+        async def dispatch() -> None:
+            async with service.model_call(project_at(checkout), call_id="call", job_id="job", kind="fix") as permit:
+                await permit.confirm()
+                pytest.fail("disabled automation launched a model call")
+
+        task = asyncio.create_task(dispatch())
+        await asyncio.wait_for(before.wait(), timeout=5)
+        await service.update_config(AutomationConfig())
+        after.set()
+        with pytest.raises(ModelAdmissionError, match="policy changed during admission"):
+            await task
+        with pytest.raises(ModelAdmissionError, match="repository automation is disabled"):
+            await dispatch()

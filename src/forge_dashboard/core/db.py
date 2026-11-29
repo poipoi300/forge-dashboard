@@ -239,6 +239,25 @@ class Database:
             (namespace, key, json.dumps(value), time.time()),
         )
 
+    async def kv_compare_and_set(self, namespace: str, key: str, previous: JsonValue | None, value: JsonValue) -> bool:
+        """Commit a read-modify-write only if another connection has not changed the document."""
+        async with self._writing:
+            params: SqlParams
+            if previous is None:
+                sql = "INSERT INTO kv (namespace, key, value, updated_at) VALUES (?, ?, ?, ?) ON CONFLICT DO NOTHING"
+                params = (namespace, key, json.dumps(value), time.time())
+            else:
+                sql = "UPDATE kv SET value = ?, updated_at = ? WHERE namespace = ? AND key = ? AND value = ?"
+                params = (json.dumps(value), time.time(), namespace, key, json.dumps(previous))
+            try:
+                async with self._connection.execute(sql, params) as cursor:
+                    updated = cursor.rowcount == 1
+                await self._connection.commit()
+            except BaseException:
+                await self._connection.rollback()
+                raise
+            return updated
+
     async def kv_delete(self, namespace: str, key: str) -> None:
         await self.execute("DELETE FROM kv WHERE namespace = ? AND key = ?", (namespace, key))
 

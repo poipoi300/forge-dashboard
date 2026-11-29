@@ -3563,6 +3563,12 @@ export interface components {
              * @default []
              */
             repositories: components["schemas"]["RepoAutomationPolicy"][];
+            /** Claude quota */
+            claude_quota?: components["schemas"]["QuotaPolicy"];
+            /** Codex quota */
+            codex_quota?: components["schemas"]["QuotaPolicy"];
+            /** Grok quota */
+            grok_quota?: components["schemas"]["QuotaPolicy"];
         };
         /** BackupInfo */
         BackupInfo: {
@@ -6877,6 +6883,30 @@ export interface components {
             /** Branch */
             branch?: string | null;
         };
+        /** QuotaPolicy */
+        QuotaPolicy: {
+            /**
+             * Quota ceiling (%)
+             * @default 90
+             */
+            ceiling_percent: number;
+            /**
+             * Interactive reserve (%)
+             * @default 10
+             */
+            interactive_reserve_percent: number;
+            /**
+             * Minimum reservation (%)
+             * @default 2
+             */
+            initial_call_percent: number;
+            /**
+             * Required Windows
+             * @description Additional required window labels, including model-specific limits.
+             * @default []
+             */
+            required_windows: string[];
+        };
         /** RefreshInput */
         RefreshInput: {
             /** Project Id */
@@ -6913,6 +6943,12 @@ export interface components {
              * @enum {string}
              */
             provider_route: "claude" | "codex" | "grok";
+            /**
+             * Quota Weight
+             * @description Share of this provider's automation budget relative to other enabled repos.
+             * @default 1
+             */
+            quota_weight: number;
         };
         /** RepoState */
         RepoState: {

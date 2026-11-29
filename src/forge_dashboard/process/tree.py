@@ -260,6 +260,7 @@ async def spawn(
     *,
     stdin: bytes | None = None,
     merge_stderr: bool = True,
+    pass_fds: tuple[int, ...] = (),
 ) -> OwnedProcess:
     """Start `argv` owning its tree.
 
@@ -273,12 +274,33 @@ async def spawn(
         stdin: Bytes written to the child's stdin before it is closed; None
             gives the child an empty stdin.
         merge_stderr: Merge stderr into stdout (logs) or keep it separate.
+        pass_fds: POSIX descriptors the child must retain across exec.
 
     Raises:
         ExecutableNotFoundError: when argv[0] does not resolve.
     """
-    creation: asyncio.Task[OwnedProcess] = asyncio.create_task(
-        _spawn_owned(argv, cwd, env, stdin=stdin, merge_stderr=merge_stderr)
+    owned = await _start_owned(
+        argv, cwd, env, pipe_stdin=stdin is not None, merge_stderr=merge_stderr, pass_fds=pass_fds
+    )
+    try:
+        await _send_stdin(owned.process, stdin)
+    except BaseException:
+        await owned.kill()
+        raise
+    return owned
+
+
+async def _start_owned(
+    argv: Sequence[str],
+    cwd: Path,
+    env: Mapping[str, str] | None,
+    *,
+    pipe_stdin: bool,
+    merge_stderr: bool,
+    pass_fds: tuple[int, ...],
+) -> OwnedProcess:
+    creation = asyncio.create_task(
+        _spawn_owned(argv, cwd, env, pipe_stdin=pipe_stdin, merge_stderr=merge_stderr, pass_fds=pass_fds)
     )
     try:
         return await asyncio.shield(creation)
@@ -293,8 +315,9 @@ async def _spawn_owned(
     cwd: Path,
     env: Mapping[str, str] | None,
     *,
-    stdin: bytes | None,
+    pipe_stdin: bool,
     merge_stderr: bool,
+    pass_fds: tuple[int, ...],
 ) -> OwnedProcess:
     executable = resolve_executable(argv[0], env)
     command = (executable, *argv[1:])
@@ -305,11 +328,12 @@ async def _spawn_owned(
         *command,
         cwd=str(cwd),
         env=dict(env) if env is not None else None,
-        stdin=asyncio.subprocess.PIPE if stdin is not None else asyncio.subprocess.DEVNULL,
+        stdin=asyncio.subprocess.PIPE if pipe_stdin else asyncio.subprocess.DEVNULL,
         stdout=asyncio.subprocess.PIPE,
         stderr=asyncio.subprocess.STDOUT if merge_stderr else asyncio.subprocess.PIPE,
         creationflags=creation_flags,
         start_new_session=sys.platform != "win32",
+        pass_fds=pass_fds,
     )
     owned = OwnedProcess(process=process, argv=tuple(argv))
     if sys.platform == "win32":
@@ -323,12 +347,20 @@ async def _spawn_owned(
             raise
         owned._job = job
         psutil.Process(process.pid).resume()
-    if stdin is not None and process.stdin is not None:
-        process.stdin.write(stdin)
-        with contextlib.suppress(ConnectionError):
-            await process.stdin.drain()
-        process.stdin.close()
     return owned
+
+
+async def _send_stdin(process: asyncio.subprocess.Process, stdin: bytes | None) -> None:
+    if stdin is None or process.stdin is None:
+        return
+    try:
+        process.stdin.write(stdin)
+        await process.stdin.drain()
+    except ConnectionError:
+        # A command can exit before it finishes reading its input.
+        pass
+    finally:
+        process.stdin.close()
 
 
 @dataclass(frozen=True)
@@ -413,33 +445,35 @@ async def stream(
     *,
     timeout_s: float | None = None,
     stdin: bytes | None = None,
+    pass_fds: tuple[int, ...] = (),
 ) -> CompletedRun:
     """Run a command to completion, delivering merged output lines as they arrive.
 
     The returned `stdout` holds the full merged output; `stderr` is empty.
     """
     started = time.monotonic()
-    owned = await spawn(argv, cwd, env, stdin=stdin, merge_stderr=True)
+    owned = await _start_owned(argv, cwd, env, pipe_stdin=stdin is not None, merge_stderr=True, pass_fds=pass_fds)
     collected: list[str] = []
 
-    async def pump() -> None:
+    async def pump() -> int:
         async for line in owned.lines():
             collected.append(line)
             on_line(line)
+        return await owned.wait()
 
     timed_out = False
     try:
-        await asyncio.wait_for(pump(), timeout=timeout_s)
+        code, _ = await asyncio.wait_for(asyncio.gather(pump(), _send_stdin(owned.process, stdin)), timeout=timeout_s)
     except TimeoutError:
         timed_out = True
         await owned.kill()
-    except asyncio.CancelledError:
+        code = None
+    except BaseException:
         await owned.kill()
         raise
-    code = await owned.wait()
     return CompletedRun(
         argv=tuple(argv),
-        exit_code=None if timed_out else code,
+        exit_code=code,
         stdout="\n".join(collected),
         stderr="",
         timed_out=timed_out,
