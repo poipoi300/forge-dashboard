@@ -29,6 +29,7 @@ from forge_dashboard.core.events import EventEnvelope
 from forge_dashboard.core.paths import DataPaths
 from forge_dashboard.core.runtime import Runtime
 from forge_dashboard.core.service import ActionError, NoInput, ProjectRef
+from forge_dashboard.domain.issue_lifecycle import IssueGeneration
 from forge_dashboard.domain.summary import CiFacts, IssueFacts
 from forge_dashboard.github import auth as github_auth
 from forge_dashboard.github.auth import AuthSource, GitHubAuth
@@ -1857,3 +1858,55 @@ def test_the_service_is_served_over_http_with_typed_models(
         state = client.get("/api/services/github/state").json()["state"]
         assert (state["authenticated"], state["auth_source"]) == (True, "keyring") and SECRET not in json.dumps(state)
         assert "SaveTokenInput" in client.get("/openapi.json").json()["components"]["schemas"]
+
+
+async def test_council_publishes_to_the_pinned_issue_and_recovers_a_partial_write(
+    harness: Harness, hello: ProjectRecord, router: respx.MockRouter
+) -> None:
+    harness.projects._records[hello.id] = hello
+    harness.auth.auth = SIGNED_IN
+    ref = IssueGeneration(repo=SLUG.lower(), number=7, generation=3)
+    candidates = router.get(f"{REPO_PATH.lower()}/issues").respond(
+        200, json=[{**issue_json(9, "Same symptom", state="closed"), "closed_at": stamp()}]
+    )
+    [candidate] = await harness.github.council_candidates("hello", ref.repo)
+    assert candidate.number == 9 and candidate.closed_at == NOW
+    assert request_of(candidates).url.params["state"] == "all"
+
+    posted: list[dict[str, object]] = []
+
+    def remember(request: httpx.Request) -> httpx.Response:
+        comment = {
+            "id": 17,
+            "user": {"login": "octocat"},
+            "html_url": f"{REPO_URL}/issues/7#issuecomment-17",
+            "created_at": stamp(),
+            **json.loads(request.content),
+        }
+        posted.append(comment)
+        return httpx.Response(201, json=comment)
+
+    comment = router.post(f"{REPO_PATH}/issues/7/comments").mock(side_effect=remember)
+    router.get(f"{REPO_PATH}/issues/comments/17").mock(side_effect=lambda _: httpx.Response(200, json=posted[0]))
+    close = router.patch(f"{REPO_PATH}/issues/7").respond(200, json=issue_json(7, "Duplicate", state="closed"))
+    attempts = 0
+
+    async def before_write(closing: bool) -> None:
+        nonlocal attempts
+        attempts += 1
+        if attempts == 2:
+            assert closing
+            raise ActionError("Close paused", 409)
+
+    with pytest.raises(ActionError, match="Close paused"):
+        await harness.github.publish_council_proposal(
+            "hello", ref, "Findings", close=True, approved=True, before_write=before_write
+        )
+    assert comment.call_count == 1 and close.call_count == 0
+    router.get(f"{REPO_PATH}/issues/7").respond(200, json=issue_json(7, "Duplicate"))
+    await harness.github.publish_council_proposal(
+        "hello", ref, "Findings", close=True, approved=True, before_write=before_write
+    )
+    assert comment.call_count == close.call_count == 1
+    assert sent_json(close) == {"state": "closed", "state_reason": "not_planned"}
+    assert attempts == 3

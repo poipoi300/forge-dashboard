@@ -121,6 +121,7 @@ class VouchSubject(BaseModel):
     labels_complete: bool = True
     created_at: datetime
     updated_at: datetime
+    closed_at: datetime | None = None
     html_url: str | None = None
     head_sha: str | None = None
     timeline: tuple[TimelineEvent, ...] = ()

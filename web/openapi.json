@@ -4002,6 +4002,48 @@
         }
       }
     },
+    "/api/services/agents/actions/approve-issue-proposal": {
+      "post": {
+        "tags": [
+          "agents"
+        ],
+        "summary": "Approve Council proposal",
+        "description": "Publish Council findings and close this issue if the proposal calls for it.",
+        "operationId": "agents_approve_issue_proposal",
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/IssueGenerationInput"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "description": "Successful Response",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/IssueLifecycle"
+                }
+              }
+            }
+          },
+          "422": {
+            "description": "Validation Error",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
     "/api/services/agents/actions/branch-diff": {
       "post": {
         "tags": [
@@ -4195,6 +4237,48 @@
               "application/json": {
                 "schema": {
                   "$ref": "#/components/schemas/HarnessStatus"
+                }
+              }
+            }
+          },
+          "422": {
+            "description": "Validation Error",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/api/services/agents/actions/investigate-issue": {
+      "post": {
+        "tags": [
+          "agents"
+        ],
+        "summary": "Investigate with Council",
+        "description": "Investigate this issue with two read-only models and compose a proposal.",
+        "operationId": "agents_investigate_issue",
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/IssueGenerationInput"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "description": "Successful Response",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/JobRef"
                 }
               }
             }
@@ -16183,6 +16267,30 @@
         ],
         "title": "IssueGeneration"
       },
+      "IssueGenerationInput": {
+        "properties": {
+          "project_id": {
+            "type": "string",
+            "title": "Project Id",
+            "x-ui": {
+              "bind": "project",
+              "hidden": true
+            }
+          },
+          "issue_generation": {
+            "$ref": "#/components/schemas/IssueGeneration",
+            "x-ui": {
+              "hidden": true
+            }
+          }
+        },
+        "type": "object",
+        "required": [
+          "project_id",
+          "issue_generation"
+        ],
+        "title": "IssueGenerationInput"
+      },
       "IssueLifecycle": {
         "properties": {
           "ref": {
@@ -16302,13 +16410,19 @@
                 "type": "null"
               }
             ]
+          },
+          "council_enabled": {
+            "type": "boolean",
+            "title": "Council Enabled",
+            "default": false
           }
         },
         "type": "object",
         "title": "IssueLifecycleResult",
         "required": [
           "lifecycle",
-          "issue"
+          "issue",
+          "council_enabled"
         ]
       },
       "IssueListInput": {
@@ -16404,12 +16518,88 @@
               "close"
             ],
             "title": "Disposition"
+          },
+          "comment": {
+            "anyOf": [
+              {
+                "type": "string",
+                "maxLength": 4000,
+                "minLength": 1
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Comment"
+          },
+          "severity": {
+            "anyOf": [
+              {
+                "type": "string",
+                "enum": [
+                  "low",
+                  "medium",
+                  "high",
+                  "critical"
+                ]
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Severity"
+          },
+          "effort": {
+            "anyOf": [
+              {
+                "type": "string",
+                "enum": [
+                  "small",
+                  "medium",
+                  "large"
+                ]
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Effort"
+          },
+          "duplicate_of": {
+            "anyOf": [
+              {
+                "type": "integer",
+                "exclusiveMinimum": 0.0
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Duplicate Of"
+          },
+          "evidence": {
+            "anyOf": [
+              {
+                "type": "string",
+                "maxLength": 4000,
+                "minLength": 1
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Evidence"
           }
         },
         "type": "object",
         "required": [
           "summary",
-          "disposition"
+          "disposition",
+          "comment",
+          "severity",
+          "effort",
+          "duplicate_of",
+          "evidence"
         ],
         "title": "IssueProposal",
         "description": "A disposition bound to the generation under investigation."
@@ -20691,13 +20881,19 @@
                 "set-labels",
                 "rerun-failed-jobs",
                 "queue-issue",
-                "review-branch"
+                "review-branch",
+                "investigate-issue",
+                "apply-issue-triage",
+                "apply-high-severity"
               ],
               "x-ui": {
                 "enum_labels": {
+                  "apply-high-severity": "Allow high-severity Council triage for maintainer-authored issues",
+                  "apply-issue-triage": "Apply Council triage for maintainer-authored issues",
                   "close-issue": "Close issue",
                   "comment": "Comment",
                   "create-issue": "Create issue",
+                  "investigate-issue": "Investigate issues with Council",
                   "merge-branch": "Merge branch",
                   "open-pull-request": "Open pull request",
                   "push": "Push",
@@ -20745,6 +20941,34 @@
             "title": "Issue Check Retries",
             "description": "Extra implementation attempts after failed issue checks.",
             "default": 0
+          },
+          "council_high_severity_label": {
+            "anyOf": [
+              {
+                "type": "string",
+                "maxLength": 64,
+                "minLength": 1
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Council High Severity Label",
+            "description": "Maintainer-applied GitHub label that corroborates a high-severity Council proposal."
+          },
+          "council_critical_severity_label": {
+            "anyOf": [
+              {
+                "type": "string",
+                "maxLength": 64,
+                "minLength": 1
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Council Critical Severity Label",
+            "description": "Maintainer-applied GitHub label that corroborates a critical Council proposal."
           },
           "vouched_label": {
             "type": "string",

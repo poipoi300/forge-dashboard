@@ -309,6 +309,7 @@ query($owner: String!, $name: String!, $number: Int!) {{
     nameWithOwner
     subject: issue(number: $number) {{
       {_COMMON_VOUCH_FIELDS}
+      closedAt
       timelineItems(last: 100, itemTypes: [LABELED_EVENT, UNLABELED_EVENT, RENAMED_TITLE_EVENT, REOPENED_EVENT]) {{
         totalCount
         pageInfo {{ hasPreviousPage }}
@@ -432,6 +433,7 @@ async def fetch_vouch_subject(
             labels=tuple(issue.label_names),
             created_at=issue.created_at,
             updated_at=issue.updated_at,
+            closed_at=issue.closed_at,
             html_url=issue.html_url,
             head_sha=head_sha,
             timeline=(),
@@ -538,6 +540,7 @@ async def fetch_vouch_subject(
         labels_complete=not node.labels.page_info.has_next_page,
         created_at=node.created_at,
         updated_at=node.updated_at,
+        closed_at=node.closed_at,
         html_url=node.url,
         head_sha=node.head_ref_oid,
         timeline=tuple(_graphql_timeline_event(item) for item in node.timeline_items.nodes),

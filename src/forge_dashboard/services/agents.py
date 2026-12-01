@@ -29,7 +29,7 @@ from pathlib import Path
 from typing import TYPE_CHECKING, ClassVar, Literal, Protocol, override
 from weakref import WeakValueDictionary
 
-from pydantic import BaseModel, Field, JsonValue
+from pydantic import BaseModel, Field, JsonValue, ValidationError
 
 from forge_dashboard import gitops, worktrees
 from forge_dashboard.branchwork import (
@@ -49,6 +49,7 @@ from forge_dashboard.domain.agent_issue import REPORT_INSTRUCTIONS, AgentIssueRe
 from forge_dashboard.domain.claude_sessions import ClaudeProcess, ClaudeSession
 from forge_dashboard.domain.harness import HarnessConfig, RunKind, RunKinds, RunResult
 from forge_dashboard.domain.issue_lifecycle import (
+    CouncilProposal,
     IssueEvidence,
     IssueGeneration,
     IssueLifecycle,
@@ -65,6 +66,7 @@ from forge_dashboard.process.delegate_model import DelegateModel
 from forge_dashboard.process.sandbox import PROMPT, Sandbox
 from forge_dashboard.services.automation import AutomationService, ModelAdmissionError, ModelDispatch
 from forge_dashboard.services.checks import ChecksService
+from forge_dashboard.services.issue_council import IssueCouncil
 from forge_dashboard.services.issue_lifecycle import (
     ACTIVE_STAGES,
     IssueHistoryUnavailable,
@@ -269,6 +271,11 @@ class BranchDiff(BaseModel):
 class IssueLifecycleResult(BaseModel):
     lifecycle: IssueLifecycle | None = None
     issue: IssueBrief | None = None
+    council_enabled: bool = False
+
+
+class IssueGenerationInput(ProjectRef):
+    issue_generation: IssueGeneration = Field(json_schema_extra=ui(hidden=True))
 
 
 class DelegateInput(BaseModel):
@@ -394,6 +401,7 @@ class AgentsService(Service[AgentsConfig, AgentsState], ProjectListener):
         self._checks = checks
         self._automation = automation
         self._issue_store: IssueLifecycleStore | None = None
+        self._council: IssueCouncil | None = None
         self._issues: IssueSource | None = None
         self._pulls: PullRequestOpener | None = None
         self._issue_reports: AgentIssueSubmitter | None = None
@@ -408,6 +416,7 @@ class AgentsService(Service[AgentsConfig, AgentsState], ProjectListener):
     ) -> None:
         self._issues = issues
         self._issue_store = IssueLifecycleStore(self.runtime, issues, self._automation, self._issue_has_landed)
+        self._council = IssueCouncil(issues, self._issue_store, self._jobs, self._automation)
         self._pulls = pulls
         self._issue_reports = issue_reports
 
@@ -416,6 +425,12 @@ class AgentsService(Service[AgentsConfig, AgentsState], ProjectListener):
         if self._issue_store is None:
             raise ActionError("GitHub is not connected", 409)
         return self._issue_store
+
+    @property
+    def council(self) -> IssueCouncil:
+        if self._council is None:
+            raise ActionError("GitHub is not connected", 409)
+        return self._council
 
     @property
     def branch_work(self) -> BranchWork:
@@ -1136,6 +1151,30 @@ class AgentsService(Service[AgentsConfig, AgentsState], ProjectListener):
                 if error.status not in (404, 409):
                     raise
                 self.runtime.log.debug("Issue lifecycle sync deferred for %s#%s: %s", repo, number, error.message)
+        if self.council.enabled(repo):
+            await self._sync_council(record, repo, snapshot)
+
+    async def _sync_council(self, record: ProjectRecord, repo: str, snapshot: RepoSnapshot) -> None:
+        store = self.issue_store
+        known = {entry.lifecycle.ref.number: entry for entry in await store.list(repo)}
+        if any(entry.lifecycle.stage is IssueStage.INVESTIGATING for entry in known.values()):
+            return
+        for item in sorted(snapshot.listed_issues, key=lambda item: item.number):
+            previous = known.get(item.number)
+            if item.is_pull_request or (previous is not None and not self.council.ready(previous)):
+                continue
+            try:
+                async with store.observe(record.id, item.number, repo=repo, essential=False) as (tracked, _):
+                    if not self.council.ready(tracked):
+                        continue
+                    await self.council.submit(record, tracked)
+            except ActionError as error:
+                if error.status not in (404, 409):
+                    raise
+                self.runtime.log.debug("Council sync deferred for %s#%s: %s", repo, item.number, error.message)
+                if error.status == 404:
+                    continue
+            return
 
     async def _sync_issue(self, record: ProjectRecord, repo: str, number: int) -> None:
         store = self.issue_store
@@ -1143,6 +1182,7 @@ class AgentsService(Service[AgentsConfig, AgentsState], ProjectListener):
             tracked,
             snapshot,
         ):
+            tracked = await self.council.recover(tracked)
             issue = tracked.lifecycle
             if issue.stage in ACTIVE_STAGES and issue.job_id is not None:
                 job = await self.runtime.db.fetch_one(
@@ -1164,6 +1204,7 @@ class AgentsService(Service[AgentsConfig, AgentsState], ProjectListener):
             if (
                 issue.stage in (IssueStage.UNTRUSTED, IssueStage.TRIAGED)
                 and issue.failure is None
+                and (issue.stage is IssueStage.TRIAGED or not self.council.enabled(repo))
                 and await store.owner_may_queue(repo, snapshot)
             ):
                 tracked = await store.triage(tracked)
@@ -1197,7 +1238,8 @@ class AgentsService(Service[AgentsConfig, AgentsState], ProjectListener):
         try:
             async with self.issue_store.observe(request.project_id, request.number, repo=repo) as (tracked, snapshot):
                 return IssueLifecycleResult(
-                    lifecycle=tracked.lifecycle,
+                    lifecycle=(await self.council.recover(tracked)).lifecycle,
+                    council_enabled=self.council.enabled(repo),
                     issue=IssueBrief(
                         number=snapshot.number,
                         title=snapshot.title,
@@ -1216,16 +1258,49 @@ class AgentsService(Service[AgentsConfig, AgentsState], ProjectListener):
 
     async def propose_issue(self, project_id: str, ref: IssueGeneration, proposal: IssueProposal) -> IssueLifecycle:
         """Accept an investigation result only for the generation it read."""
-        async with self.issue_store.observe(project_id, ref.number, repo=ref.repo) as (tracked, _):
+        async with self.issue_store.observe(project_id, ref.number, repo=ref.repo) as (tracked, source):
+            self.issue_store.require_generation(tracked, ref)
+            if proposal.disposition == "close" or proposal.comment is not None or proposal.duplicate_of is not None:
+                proposal = self._validated_council_proposal(proposal)
+                await self.council.validate_duplicate(project_id, ref, source, proposal)
             return (await self.issue_store.propose(tracked, ref, proposal)).lifecycle
 
     async def apply_issue_proposal(self, project_id: str, ref: IssueGeneration) -> IssueLifecycle:
-        """Apply the current local proposal after maintainer review."""
+        """Apply the stored proposal after the maintainer approves its generation."""
         self.issue_store.require_maintainer()
-        async with self.issue_store.observe(project_id, ref.number, repo=ref.repo) as (tracked, _):
-            return (await self.issue_store.apply_proposal(tracked, ref)).lifecycle
+        async with self.issue_store.observe(project_id, ref.number, repo=ref.repo) as (tracked, source):
+            self.issue_store.require_generation(tracked, ref)
+            self.issue_store.require_stage(tracked, IssueStage.PROPOSED)
+            proposal = tracked.lifecycle.proposal
+            assert proposal is not None
+            if proposal.disposition == "triage" and proposal.comment is None:
+                return (await self.issue_store.apply_proposal(tracked, ref)).lifecycle
+            validated = self._validated_council_proposal(proposal)
+            applied = await self.council.apply(project_id, tracked, source, validated, approved=True)
+            return applied.lifecycle
+
+    @staticmethod
+    def _validated_council_proposal(proposal: IssueProposal) -> CouncilProposal:
+        try:
+            return CouncilProposal.model_validate(proposal.model_dump())
+        except ValidationError:
+            raise ActionError("The Council proposal is invalid", 409) from None
 
     # --- actions ---
+
+    @action(title="Investigate with Council", long_running=True, confirm=True)
+    async def investigate_issue(self, request: IssueGenerationInput) -> JobRef:
+        """Investigate this issue with two read-only models and compose a proposal."""
+        self.issue_store.require_maintainer()
+        ref = request.issue_generation
+        async with self.issue_store.observe(request.project_id, ref.number, repo=ref.repo) as (tracked, _):
+            self.issue_store.require_generation(tracked, ref)
+            return await self.council.submit(self._projects.record(request.project_id), tracked)
+
+    @action(title="Approve Council proposal", confirm=True)
+    async def approve_issue_proposal(self, request: IssueGenerationInput) -> IssueLifecycle:
+        """Publish Council findings and close this issue if the proposal calls for it."""
+        return await self.apply_issue_proposal(request.project_id, request.issue_generation)
 
     @action(title="Delegate issue to agent", long_running=True, confirm=True)
     async def delegate_issue(self, request: DelegateInput) -> JobRef:

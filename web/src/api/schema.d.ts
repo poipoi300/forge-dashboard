@@ -1883,6 +1883,26 @@ export interface paths {
         patch?: never;
         trace?: never;
     };
+    "/api/services/agents/actions/approve-issue-proposal": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        /**
+         * Approve Council proposal
+         * @description Publish Council findings and close this issue if the proposal calls for it.
+         */
+        post: operations["agents_approve_issue_proposal"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
     "/api/services/agents/actions/branch-diff": {
         parameters: {
             query?: never;
@@ -1977,6 +1997,26 @@ export interface paths {
          * @description Whether the configured harness can be started.
          */
         post: operations["agents_harness_status"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/services/agents/actions/investigate-issue": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        /**
+         * Investigate with Council
+         * @description Investigate this issue with two read-only models and compose a proposal.
+         */
+        post: operations["agents_investigate_issue"];
         delete?: never;
         options?: never;
         head?: never;
@@ -5932,6 +5972,12 @@ export interface components {
             /** Generation */
             generation: number;
         };
+        /** IssueGenerationInput */
+        IssueGenerationInput: {
+            /** Project Id */
+            project_id: string;
+            issue_generation: components["schemas"]["IssueGeneration"];
+        };
         /** IssueLifecycle */
         IssueLifecycle: {
             ref: components["schemas"]["IssueGeneration"];
@@ -5957,6 +6003,11 @@ export interface components {
         IssueLifecycleResult: {
             lifecycle: components["schemas"]["IssueLifecycle"] | null;
             issue: components["schemas"]["IssueBrief"] | null;
+            /**
+             * Council Enabled
+             * @default false
+             */
+            council_enabled: boolean;
         };
         /** IssueListInput */
         IssueListInput: {
@@ -5992,6 +6043,16 @@ export interface components {
              * @enum {string}
              */
             disposition: "triage" | "close";
+            /** Comment */
+            comment: string | null;
+            /** Severity */
+            severity: ("low" | "medium" | "high" | "critical") | null;
+            /** Effort */
+            effort: ("small" | "medium" | "large") | null;
+            /** Duplicate Of */
+            duplicate_of: number | null;
+            /** Evidence */
+            evidence: string | null;
         };
         /** IssueRef */
         IssueRef: {
@@ -7210,7 +7271,7 @@ export interface components {
              * @description Actions allowed automatically when automation is enabled. All other actions require approval.
              * @default []
              */
-            automatic_actions: ("push" | "open-pull-request" | "merge-branch" | "create-issue" | "comment" | "close-issue" | "reopen-issue" | "set-labels" | "rerun-failed-jobs" | "queue-issue" | "review-branch")[];
+            automatic_actions: ("push" | "open-pull-request" | "merge-branch" | "create-issue" | "comment" | "close-issue" | "reopen-issue" | "set-labels" | "rerun-failed-jobs" | "queue-issue" | "review-branch" | "investigate-issue" | "apply-issue-triage" | "apply-high-severity")[];
             /**
              * Provider route
              * @description Provider account to use for this repository's automated model calls.
@@ -7229,6 +7290,16 @@ export interface components {
              * @default 0
              */
             issue_check_retries: number;
+            /**
+             * Council High Severity Label
+             * @description Maintainer-applied GitHub label that corroborates a high-severity Council proposal.
+             */
+            council_high_severity_label?: string | null;
+            /**
+             * Council Critical Severity Label
+             * @description Maintainer-applied GitHub label that corroborates a critical Council proposal.
+             */
+            council_critical_severity_label?: string | null;
             /**
              * Vouched label
              * @description GitHub label marking an issue or PR as approved for automated pickup.
@@ -11742,6 +11813,39 @@ export interface operations {
             };
         };
     };
+    agents_approve_issue_proposal: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["IssueGenerationInput"];
+            };
+        };
+        responses: {
+            /** @description Successful Response */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["IssueLifecycle"];
+                };
+            };
+            /** @description Validation Error */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["HTTPValidationError"];
+                };
+            };
+        };
+    };
     agents_branch_diff: {
         parameters: {
             query?: never;
@@ -11894,6 +11998,39 @@ export interface operations {
                 };
                 content: {
                     "application/json": components["schemas"]["HarnessStatus"];
+                };
+            };
+            /** @description Validation Error */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["HTTPValidationError"];
+                };
+            };
+        };
+    };
+    agents_investigate_issue: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["IssueGenerationInput"];
+            };
+        };
+        responses: {
+            /** @description Successful Response */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["JobRef"];
                 };
             };
             /** @description Validation Error */

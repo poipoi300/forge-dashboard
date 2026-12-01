@@ -19,6 +19,7 @@ from forge_dashboard.domain.issue_lifecycle import (
     IssueStage,
 )
 from forge_dashboard.domain.vouch import VouchSubject
+from forge_dashboard.github.payloads import IssuePayload
 from forge_dashboard.write_broker import automatic_invocation
 
 if TYPE_CHECKING:
@@ -44,10 +45,25 @@ class IssueSource(Protocol):
         self, project_id: str, repo: str, pull_url: str, source_sha: str, base: str
     ) -> bool: ...
 
+    async def council_candidates(self, project_id: str, repo: str) -> list[IssuePayload]: ...
+
+    async def publish_council_proposal(
+        self,
+        project_id: str,
+        ref: IssueGeneration,
+        comment: str,
+        *,
+        close: bool,
+        approved: bool,
+        before_write: Callable[[bool], Awaitable[None]],
+    ) -> None: ...
+
 
 class TrackedIssue(BaseModel):
     evidence: IssueEvidence
     lifecycle: IssueLifecycle
+    close_requested: bool = False
+    retry_at: float | None = None
 
 
 class IssueLifecycleStore:
@@ -109,8 +125,15 @@ class IssueLifecycleStore:
             and await self._has_landed(project_id, issue)
         ):
             return await self.set_stage(tracked.model_copy(update={"evidence": evidence}), IssueStage.DONE)
-        if issue.stage is IssueStage.DONE and only_closed:
+        if issue.stage in (IssueStage.DONE, IssueStage.CLOSED) and only_closed:
             return await self.save(tracked.model_copy(update={"evidence": evidence}))
+        if issue.stage is IssueStage.PROPOSED and tracked.close_requested and only_closed:
+            observed = tracked.model_copy(update={"evidence": evidence, "close_requested": False})
+            return await self.set_stage(
+                observed,
+                IssueStage.CLOSED,
+                failure="GitHub shows this issue closed. Council's close result is unconfirmed.",
+            )
         if changes:
             ref = issue.ref
             return await self._new_generation(ref.repo, ref.number, ref.generation + changes, evidence)
@@ -139,12 +162,12 @@ class IssueLifecycleStore:
 
     async def begin_investigation(self, tracked: TrackedIssue) -> TrackedIssue:
         self.require_stage(tracked, IssueStage.UNTRUSTED)
-        return await self.set_stage(tracked, IssueStage.INVESTIGATING)
+        return await self.set_stage(tracked, IssueStage.INVESTIGATING, failure=None)
 
     async def propose(self, tracked: TrackedIssue, ref: IssueGeneration, proposal: IssueProposal) -> TrackedIssue:
         self.require_generation(tracked, ref)
         self.require_stage(tracked, IssueStage.INVESTIGATING)
-        return await self.set_stage(tracked, IssueStage.PROPOSED, proposal=proposal)
+        return await self.set_stage(tracked, IssueStage.PROPOSED, proposal=proposal, job_id=None, failure=None)
 
     async def apply_proposal(self, tracked: TrackedIssue, ref: IssueGeneration) -> TrackedIssue:
         self.require_generation(tracked, ref)
@@ -166,27 +189,27 @@ class IssueLifecycleStore:
 
     async def owner_may_queue(self, repo: str, snapshot: VouchSubject) -> bool:
         policy = self._automation.policy_for_repo(repo) if self._automation is not None else None
-        if (
-            policy is None
-            or not policy.allows_automatic("queue-issue")
-            or (snapshot.author or "").lower() != policy.owner
-        ):
+        return (
+            policy is not None
+            and policy.allows_automatic("queue-issue")
+            and await self.owner_authored(repo, snapshot, policy.owner)
+            and self._automation is not None
+            and self._automation.policy_for_repo(repo) == policy
+        )
+
+    async def owner_authored(self, repo: str, snapshot: VouchSubject, owner: str) -> bool:
+        if (snapshot.author or "").lower() != owner:
             return False
         if snapshot.edits is None or snapshot.edits_has_more or not snapshot.timeline_complete:
             return False
-        if any(edit.editor != policy.owner for edit in snapshot.edits):
+        if any(edit.editor != owner for edit in snapshot.edits):
             return False
-        if any(event.event == "renamed" and event.actor != policy.owner for event in snapshot.timeline):
+        if any(event.event == "renamed" and event.actor != owner for event in snapshot.timeline):
             return False
         # Check pending first so an intervening recovery is visible to the receipt lookup.
         unresolved_origin = await self._runtime.writes.may_be_pending_agent_issue(repo, snapshot)
         dashboard_created = await self._runtime.writes.was_created_by_dashboard(repo, snapshot.number, snapshot.body)
-        return (
-            not dashboard_created
-            and not unresolved_origin
-            and self._automation is not None
-            and self._automation.policy_for_repo(repo) == policy
-        )
+        return not dashboard_created and not unresolved_origin
 
     @staticmethod
     def require_generation(tracked: TrackedIssue, ref: IssueGeneration) -> None:

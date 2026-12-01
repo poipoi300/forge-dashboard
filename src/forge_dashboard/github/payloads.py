@@ -72,6 +72,7 @@ class IssuePayload(Payload):
     comments: int = 0
     created_at: datetime
     updated_at: datetime
+    closed_at: datetime | None = None
     pull_request: dict[str, object] | None = None
     _strip_marker = field_validator("body", mode="after")(display_issue_body)
 
@@ -195,6 +196,7 @@ class VouchSubjectNodePayload(Payload):
     author: GraphQLActorPayload | None = None
     created_at: datetime = Field(alias="createdAt")
     updated_at: datetime = Field(alias="updatedAt")
+    closed_at: datetime | None = Field(None, alias="closedAt")
     head_ref_oid: str | None = Field(None, alias="headRefOid")
     labels: VouchLabelConnectionPayload
     timeline_items: VouchTimelineConnectionPayload = Field(alias="timelineItems")

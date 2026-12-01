@@ -22370,6 +22370,300 @@
     },
     "actions": [
       {
+        "id": "approve-issue-proposal",
+        "title": "Approve Council proposal",
+        "description": "Publish Council findings and close this issue if the proposal calls for it.",
+        "input_schema": {
+          "$defs": {
+            "IssueGeneration": {
+              "properties": {
+                "repo": {
+                  "title": "Repo",
+                  "type": "string"
+                },
+                "number": {
+                  "title": "Number",
+                  "type": "integer"
+                },
+                "generation": {
+                  "title": "Generation",
+                  "type": "integer"
+                }
+              },
+              "required": [
+                "repo",
+                "number",
+                "generation"
+              ],
+              "title": "IssueGeneration",
+              "type": "object"
+            }
+          },
+          "properties": {
+            "project_id": {
+              "title": "Project Id",
+              "type": "string",
+              "x-ui": {
+                "bind": "project",
+                "hidden": true
+              }
+            },
+            "issue_generation": {
+              "$ref": "#/$defs/IssueGeneration",
+              "x-ui": {
+                "hidden": true
+              }
+            }
+          },
+          "required": [
+            "project_id",
+            "issue_generation"
+          ],
+          "title": "IssueGenerationInput",
+          "type": "object"
+        },
+        "output_schema": {
+          "$defs": {
+            "IssueGeneration": {
+              "properties": {
+                "repo": {
+                  "title": "Repo",
+                  "type": "string"
+                },
+                "number": {
+                  "title": "Number",
+                  "type": "integer"
+                },
+                "generation": {
+                  "title": "Generation",
+                  "type": "integer"
+                }
+              },
+              "required": [
+                "repo",
+                "number",
+                "generation"
+              ],
+              "title": "IssueGeneration",
+              "type": "object"
+            },
+            "IssueProposal": {
+              "description": "A disposition bound to the generation under investigation.",
+              "properties": {
+                "summary": {
+                  "minLength": 1,
+                  "title": "Summary",
+                  "type": "string"
+                },
+                "disposition": {
+                  "enum": [
+                    "triage",
+                    "close"
+                  ],
+                  "title": "Disposition",
+                  "type": "string"
+                },
+                "comment": {
+                  "anyOf": [
+                    {
+                      "maxLength": 4000,
+                      "minLength": 1,
+                      "type": "string"
+                    },
+                    {
+                      "type": "null"
+                    }
+                  ],
+                  "default": null,
+                  "title": "Comment"
+                },
+                "severity": {
+                  "anyOf": [
+                    {
+                      "enum": [
+                        "low",
+                        "medium",
+                        "high",
+                        "critical"
+                      ],
+                      "type": "string"
+                    },
+                    {
+                      "type": "null"
+                    }
+                  ],
+                  "default": null,
+                  "title": "Severity"
+                },
+                "effort": {
+                  "anyOf": [
+                    {
+                      "enum": [
+                        "small",
+                        "medium",
+                        "large"
+                      ],
+                      "type": "string"
+                    },
+                    {
+                      "type": "null"
+                    }
+                  ],
+                  "default": null,
+                  "title": "Effort"
+                },
+                "duplicate_of": {
+                  "anyOf": [
+                    {
+                      "exclusiveMinimum": 0,
+                      "type": "integer"
+                    },
+                    {
+                      "type": "null"
+                    }
+                  ],
+                  "default": null,
+                  "title": "Duplicate Of"
+                },
+                "evidence": {
+                  "anyOf": [
+                    {
+                      "maxLength": 4000,
+                      "minLength": 1,
+                      "type": "string"
+                    },
+                    {
+                      "type": "null"
+                    }
+                  ],
+                  "default": null,
+                  "title": "Evidence"
+                }
+              },
+              "required": [
+                "summary",
+                "disposition"
+              ],
+              "title": "IssueProposal",
+              "type": "object"
+            },
+            "IssueStage": {
+              "enum": [
+                "untrusted",
+                "investigating",
+                "proposed",
+                "triaged",
+                "closed",
+                "queued",
+                "in-progress",
+                "done"
+              ],
+              "title": "IssueStage",
+              "type": "string"
+            }
+          },
+          "properties": {
+            "ref": {
+              "$ref": "#/$defs/IssueGeneration"
+            },
+            "stage": {
+              "$ref": "#/$defs/IssueStage"
+            },
+            "proposal": {
+              "anyOf": [
+                {
+                  "$ref": "#/$defs/IssueProposal"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "default": null
+            },
+            "approval": {
+              "anyOf": [
+                {
+                  "enum": [
+                    "maintainer",
+                    "owner",
+                    "vouch"
+                  ],
+                  "type": "string"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "default": null,
+              "title": "Approval"
+            },
+            "vouch_key": {
+              "anyOf": [
+                {
+                  "type": "string"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "default": null,
+              "title": "Vouch Key"
+            },
+            "job_id": {
+              "anyOf": [
+                {
+                  "type": "string"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "default": null,
+              "title": "Job Id"
+            },
+            "branch_run_id": {
+              "anyOf": [
+                {
+                  "type": "integer"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "default": null,
+              "title": "Branch Run Id"
+            },
+            "attempts": {
+              "default": 0,
+              "title": "Attempts",
+              "type": "integer"
+            },
+            "failure": {
+              "anyOf": [
+                {
+                  "type": "string"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "default": null,
+              "title": "Failure"
+            }
+          },
+          "required": [
+            "ref",
+            "stage"
+          ],
+          "title": "IssueLifecycle",
+          "type": "object"
+        },
+        "long_running": false,
+        "danger": false,
+        "confirm": true,
+        "query": false
+      },
+      {
         "id": "branch-diff",
         "title": "Branch diff",
         "description": "The run's changes against the base it started from.",
@@ -24018,6 +24312,88 @@
         "query": true
       },
       {
+        "id": "investigate-issue",
+        "title": "Investigate with Council",
+        "description": "Investigate this issue with two read-only models and compose a proposal.",
+        "input_schema": {
+          "$defs": {
+            "IssueGeneration": {
+              "properties": {
+                "repo": {
+                  "title": "Repo",
+                  "type": "string"
+                },
+                "number": {
+                  "title": "Number",
+                  "type": "integer"
+                },
+                "generation": {
+                  "title": "Generation",
+                  "type": "integer"
+                }
+              },
+              "required": [
+                "repo",
+                "number",
+                "generation"
+              ],
+              "title": "IssueGeneration",
+              "type": "object"
+            }
+          },
+          "properties": {
+            "project_id": {
+              "title": "Project Id",
+              "type": "string",
+              "x-ui": {
+                "bind": "project",
+                "hidden": true
+              }
+            },
+            "issue_generation": {
+              "$ref": "#/$defs/IssueGeneration",
+              "x-ui": {
+                "hidden": true
+              }
+            }
+          },
+          "required": [
+            "project_id",
+            "issue_generation"
+          ],
+          "title": "IssueGenerationInput",
+          "type": "object"
+        },
+        "output_schema": {
+          "description": "Handle to a long-running action; progress is reported by the jobs service.",
+          "properties": {
+            "job_id": {
+              "title": "Job Id",
+              "type": "string"
+            },
+            "kind": {
+              "title": "Kind",
+              "type": "string"
+            },
+            "title": {
+              "title": "Title",
+              "type": "string"
+            }
+          },
+          "required": [
+            "job_id",
+            "kind",
+            "title"
+          ],
+          "title": "JobRef",
+          "type": "object"
+        },
+        "long_running": true,
+        "danger": false,
+        "confirm": true,
+        "query": false
+      },
+      {
         "id": "issue-lifecycle",
         "title": "Issue lifecycle",
         "description": "The current local issue generation, approval, and work status.",
@@ -24219,6 +24595,82 @@
                   ],
                   "title": "Disposition",
                   "type": "string"
+                },
+                "comment": {
+                  "anyOf": [
+                    {
+                      "maxLength": 4000,
+                      "minLength": 1,
+                      "type": "string"
+                    },
+                    {
+                      "type": "null"
+                    }
+                  ],
+                  "default": null,
+                  "title": "Comment"
+                },
+                "severity": {
+                  "anyOf": [
+                    {
+                      "enum": [
+                        "low",
+                        "medium",
+                        "high",
+                        "critical"
+                      ],
+                      "type": "string"
+                    },
+                    {
+                      "type": "null"
+                    }
+                  ],
+                  "default": null,
+                  "title": "Severity"
+                },
+                "effort": {
+                  "anyOf": [
+                    {
+                      "enum": [
+                        "small",
+                        "medium",
+                        "large"
+                      ],
+                      "type": "string"
+                    },
+                    {
+                      "type": "null"
+                    }
+                  ],
+                  "default": null,
+                  "title": "Effort"
+                },
+                "duplicate_of": {
+                  "anyOf": [
+                    {
+                      "exclusiveMinimum": 0,
+                      "type": "integer"
+                    },
+                    {
+                      "type": "null"
+                    }
+                  ],
+                  "default": null,
+                  "title": "Duplicate Of"
+                },
+                "evidence": {
+                  "anyOf": [
+                    {
+                      "maxLength": 4000,
+                      "minLength": 1,
+                      "type": "string"
+                    },
+                    {
+                      "type": "null"
+                    }
+                  ],
+                  "default": null,
+                  "title": "Evidence"
                 }
               },
               "required": [
@@ -24265,6 +24717,11 @@
                 }
               ],
               "default": null
+            },
+            "council_enabled": {
+              "default": false,
+              "title": "Council Enabled",
+              "type": "boolean"
             }
           },
           "title": "IssueLifecycleResult",
@@ -34730,14 +35187,20 @@
                   "set-labels",
                   "rerun-failed-jobs",
                   "queue-issue",
-                  "review-branch"
+                  "review-branch",
+                  "investigate-issue",
+                  "apply-issue-triage",
+                  "apply-high-severity"
                 ],
                 "type": "string",
                 "x-ui": {
                   "enum_labels": {
+                    "apply-high-severity": "Allow high-severity Council triage for maintainer-authored issues",
+                    "apply-issue-triage": "Apply Council triage for maintainer-authored issues",
                     "close-issue": "Close issue",
                     "comment": "Comment",
                     "create-issue": "Create issue",
+                    "investigate-issue": "Investigate issues with Council",
                     "merge-branch": "Merge branch",
                     "open-pull-request": "Open pull request",
                     "push": "Push",
@@ -34783,6 +35246,36 @@
               "minimum": 0,
               "title": "Issue Check Retries",
               "type": "integer"
+            },
+            "council_high_severity_label": {
+              "anyOf": [
+                {
+                  "maxLength": 64,
+                  "minLength": 1,
+                  "type": "string"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "default": null,
+              "description": "Maintainer-applied GitHub label that corroborates a high-severity Council proposal.",
+              "title": "Council High Severity Label"
+            },
+            "council_critical_severity_label": {
+              "anyOf": [
+                {
+                  "maxLength": 64,
+                  "minLength": 1,
+                  "type": "string"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "default": null,
+              "description": "Maintainer-applied GitHub label that corroborates a critical Council proposal.",
+              "title": "Council Critical Severity Label"
             },
             "vouched_label": {
               "default": "vouched",

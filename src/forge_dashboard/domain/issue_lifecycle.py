@@ -2,9 +2,9 @@
 
 from datetime import datetime
 from enum import StrEnum
-from typing import Literal
+from typing import Annotated, Literal
 
-from pydantic import BaseModel, Field
+from pydantic import BaseModel, ConfigDict, Field, StringConstraints, model_validator
 
 from forge_dashboard.domain.vouch import VouchSubject
 
@@ -26,11 +26,37 @@ class IssueGeneration(BaseModel, frozen=True):
     generation: int
 
 
+Findings = Annotated[str, StringConstraints(strip_whitespace=True, min_length=1, max_length=4000)]
+
+
 class IssueProposal(BaseModel, frozen=True):
     """A disposition bound to the generation under investigation."""
 
     summary: str = Field(min_length=1)
     disposition: Literal["triage", "close"]
+    comment: Findings | None = None
+    severity: Literal["low", "medium", "high", "critical"] | None = None
+    effort: Literal["small", "medium", "large"] | None = None
+    duplicate_of: int | None = Field(None, gt=0)
+    evidence: Findings | None = None
+
+
+class CouncilProposal(IssueProposal):
+    """The only output the composer may submit to the dashboard."""
+
+    model_config = ConfigDict(extra="forbid", strict=True)
+    summary: Annotated[str, StringConstraints(strip_whitespace=True, min_length=1, max_length=200)]
+    comment: Findings
+
+    @model_validator(mode="after")
+    def validate_disposition(self) -> "CouncilProposal":
+        if self.disposition == "triage" and (self.severity is None or self.effort is None or self.duplicate_of):
+            raise ValueError("Triage requires severity and effort, and cannot identify a duplicate")
+        if self.disposition == "close" and (self.severity is not None or self.effort is not None):
+            raise ValueError("Close proposals cannot set severity or effort")
+        if (self.disposition == "close" or self.severity in ("high", "critical")) and self.evidence is None:
+            raise ValueError("Close and high-severity proposals require evidence")
+        return self
 
 
 class IssueLifecycle(BaseModel):

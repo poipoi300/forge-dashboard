@@ -37,6 +37,8 @@ const CLOSE_ISSUE = "/api/services/github/actions/close-issue" as const;
 const REOPEN_ISSUE = "/api/services/github/actions/reopen-issue" as const;
 const LIFECYCLE = "/api/services/agents/actions/issue-lifecycle" as const;
 const DELEGATE = "/api/services/agents/actions/delegate-issue" as const;
+const INVESTIGATE = "/api/services/agents/actions/investigate-issue" as const;
+const APPROVE_PROPOSAL = "/api/services/agents/actions/approve-issue-proposal" as const;
 
 const DEFAULT_QUERY = {
   project_id: "alpha",
@@ -61,6 +63,7 @@ function trackedIssue(number: number) {
       failure: null,
     },
     issue: null,
+    council_enabled: false,
   };
 }
 
@@ -446,8 +449,69 @@ describe("IssuesTab issue detail", () => {
     expect(detail.getByText("checks failing: Fix gate")).toBeTruthy();
   });
 
+  test("investigates and approves the displayed duplicate proposal for its generation", async () => {
+    const current = trackedIssue(7);
+    const proposed = {
+      ...current.lifecycle,
+      ref: { ...current.lifecycle.ref, generation: 3 },
+      stage: "proposed" as const,
+      proposal: {
+        summary: "Already reported",
+        disposition: "close" as const,
+        comment: "The same startup crash is tracked in issue #3.",
+        severity: null,
+        effort: null,
+        duplicate_of: 3,
+        evidence: "Both traces stop at startup.",
+      },
+    };
+    let started = false;
+    const api = mockDetail()
+      .action(LIFECYCLE, () => ({
+        ...current,
+        council_enabled: true,
+        lifecycle: started ? proposed : current.lifecycle,
+      }))
+      .action(INVESTIGATE, () => {
+        started = true;
+        return {
+          job_id: "council-1",
+          title: "Investigate issue #7",
+          kind: "agents.investigate-issue",
+        };
+      })
+      .action(APPROVE_PROPOSAL, { ...proposed, stage: "closed" });
+    const { user } = renderIssues();
+    const detail = await openIssue(user, "Crash on start");
+    await user.click(await detail.findByRole("button", { name: "Investigate with Council" }));
+    await user.click(
+      within(await screen.findByRole("dialog")).getByRole("button", {
+        name: "Investigate with Council",
+      }),
+    );
+    expect(await detail.findByText("Awaiting approval")).toBeTruthy();
+    expect(detail.getByRole("link", { name: "View duplicate #3" }).getAttribute("href")).toBe(
+      "https://github.com/acme/alpha/issues/3",
+    );
+    expect(api.sent(INVESTIGATE)).toEqual([
+      { project_id: "alpha", issue_generation: current.lifecycle.ref },
+    ]);
+    expect(api.sent(APPROVE_PROPOSAL)).toEqual([]);
+    await user.click(detail.getByRole("button", { name: "Approve and close issue" }));
+    await user.click(
+      within(await screen.findByRole("dialog")).getByRole("button", {
+        name: "Approve Council proposal",
+      }),
+    );
+    await waitFor(() =>
+      expect(api.sent(APPROVE_PROPOSAL)).toEqual([
+        { project_id: "alpha", issue_generation: proposed.ref },
+      ]),
+    );
+  });
+
   test("requires verifiable issue history before offering delegation", async () => {
-    mockDetail().action(LIFECYCLE, { lifecycle: null, issue: null });
+    mockDetail().action(LIFECYCLE, { lifecycle: null, issue: null, council_enabled: false });
     const { user } = renderIssues();
     const detail = await openIssue(user, "Crash on start");
     expect(await detail.findByText(/Connect GitHub to verify issue edit history/)).toBeTruthy();

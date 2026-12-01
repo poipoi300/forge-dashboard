@@ -357,6 +357,8 @@ describe("SettingsPage service sections", () => {
             provider_route: "codex",
             quota_weight: 1,
             issue_check_retries: 0,
+            council_high_severity_label: null,
+            council_critical_severity_label: null,
             vouched_label: "vouched",
             trusted_vouchers: ["grok-triage"],
             trusted_voucher_ids: [],

@@ -33,6 +33,9 @@ AutomationAction = Annotated[
         "rerun-failed-jobs",
         "queue-issue",
         "review-branch",
+        "investigate-issue",
+        "apply-issue-triage",
+        "apply-high-severity",
     ],
     Field(
         json_schema_extra=ui(
@@ -48,6 +51,9 @@ AutomationAction = Annotated[
                 "rerun-failed-jobs": "Re-run failed jobs",
                 "queue-issue": "Queue issue",
                 "review-branch": "Review agent branches",
+                "investigate-issue": "Investigate issues with Council",
+                "apply-issue-triage": "Apply Council triage for maintainer-authored issues",
+                "apply-high-severity": "Allow high-severity Council triage for maintainer-authored issues",
             }
         )
     ),
@@ -87,6 +93,12 @@ class RepoAutomationPolicy(BaseModel):
     )
     issue_check_retries: int = Field(
         0, ge=0, le=10, strict=True, description="Extra implementation attempts after failed issue checks."
+    )
+    council_high_severity_label: GitHubLabel | None = Field(
+        None, description="Maintainer-applied GitHub label that corroborates a high-severity Council proposal."
+    )
+    council_critical_severity_label: GitHubLabel | None = Field(
+        None, description="Maintainer-applied GitHub label that corroborates a critical Council proposal."
     )
     vouched_label: GitHubLabel = Field(
         "vouched",
@@ -207,14 +219,18 @@ class AutomationService(Service[AutomationConfig, NoInput]):
 
     @asynccontextmanager
     async def model_call(
-        self, record: ProjectRecord, *, call_id: str, job_id: str, kind: str
+        self, record: ProjectRecord, *, call_id: str, job_id: str, kind: str, expected_repo: str | None = None
     ) -> AsyncIterator[ModelDispatch]:
         """Bind an automated call to the live repo identity and its configured provider."""
         policy = await self.policy_for_project(record)
         if policy is None or not policy.enabled:
             raise ModelAdmissionError("model admission denied: repository automation is disabled", status=409)
+        if expected_repo is not None and policy.repo != expected_repo:
+            raise ModelAdmissionError("model admission denied: repository origin changed", status=409)
         if kind == "review" and not policy.allows_automatic("review-branch"):
             raise ModelAdmissionError("model admission denied: automatic branch review is disabled", status=409)
+        if kind in ("council", "composer") and not policy.allows_automatic("investigate-issue"):
+            raise ModelAdmissionError("model admission denied: Council investigation is disabled", status=409)
         provider = policy.provider_route
         config = self.config
         dispatched = False

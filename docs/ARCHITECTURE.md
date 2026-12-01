@@ -286,6 +286,19 @@ to their section.
   issues and dependency updates read text anyone can write, so those runs may
   edit files and run the project's own `uv`, `bun`, and `cargo` commands,
   never arbitrary shell, git, or the network.
+- **Council proposals are pinned to an issue generation.** Enable Investigate
+  issues under the repository's Claude automation policy on Linux with
+  Bubblewrap and a Claude subscription signed in with local file credentials.
+  Council reads a committed snapshot and recent issue candidates. Haiku and
+  Sonnet investigate independently, then Sonnet composes a typed proposal.
+  Each call needs quota admission and runs without tools, with a single HTTPS
+  route to the provider. The dashboard rechecks the issue before publishing
+  findings. Duplicates must match both title and body against a live issue in
+  the same repository, open or closed within 30 days. Automatic close is
+  limited to maintainer-authored issues whose verified duplicate target's title
+  and body predate the report. High and critical automatic triage also need
+  opt-in and the matching configured severity label applied by the maintainer in GitHub. Other
+  consequential proposals wait for the maintainer in the Issues tab.
 - **Landing is fast-forward or nothing.** A merged sync moves a checked-out
   branch only by `merge --ff-only` in a clean checkout; a rebased sync never
   lands into a checked-out branch, because that would reset the user's tree,

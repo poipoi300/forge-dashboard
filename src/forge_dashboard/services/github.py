@@ -26,6 +26,7 @@ from forge_dashboard.core.service import ActionError, Done, NoInput, ProjectRef,
 from forge_dashboard.core.tasks import BackgroundTasks, repeat
 from forge_dashboard.core.ui import ui
 from forge_dashboard.domain.agent_issue import AgentIssueReport
+from forge_dashboard.domain.issue_lifecycle import IssueGeneration
 from forge_dashboard.domain.summary import CiFacts, GitHubLink, IssueFacts
 from forge_dashboard.domain.vouch import VouchSubject
 from forge_dashboard.github.auth import (
@@ -107,6 +108,7 @@ from forge_dashboard.github.remote import origin_github_slug
 from forge_dashboard.services.discovery import ChangeKind
 from forge_dashboard.services.jobs import JobsService
 from forge_dashboard.services.projects import ProjectListener, ProjectRecord, ProjectsService
+from forge_dashboard.write_broker import write_scope
 
 if TYPE_CHECKING:
     from forge_dashboard.core.runtime import Runtime
@@ -415,6 +417,55 @@ class GitHubService(Service[GitHubConfig, GitHubState], ProjectListener):
         api, slug = await self._verified_reader(project_id, expected_repo)
         with self._github_errors():
             return slug.lower(), await fetch_vouch_subject(api, slug, number, essential=essential)
+
+    async def council_candidates(self, project_id: str, repo: str) -> list[IssuePayload]:
+        """Return the most recently updated issues for local duplicate ranking."""
+        api, slug = await self._verified_reader(project_id, repo)
+        with self._github_errors():
+            return await api.get_models(
+                f"/repos/{slug}/issues",
+                IssuePayload,
+                {"state": "all", "sort": "updated", "per_page": 100},
+                essential=True,
+            )
+
+    async def publish_council_proposal(
+        self,
+        project_id: str,
+        ref: IssueGeneration,
+        comment: str,
+        *,
+        close: bool,
+        approved: bool,
+        before_write: Callable[[bool], Awaitable[None]],
+    ) -> None:
+        """Publish findings and optionally close only the issue whose generation was approved."""
+        api, slug = await self._writer(project_id)
+        if slug.lower() != ref.repo:
+            raise ActionError("Issue repository changed before applying the proposal", 409)
+        with self._github_errors(), write_scope(f"council:{ref.repo}:{ref.number}:{ref.generation}"):
+            await self.runtime.writes.github(
+                api,
+                slug,
+                "comment",
+                {"body": comment},
+                lambda value: validate_payload("/comments", CommentPayload, value),
+                approved=approved,
+                number=ref.number,
+                before_write=lambda: before_write(False),
+            )
+            if close:
+                await self.runtime.writes.github(
+                    api,
+                    slug,
+                    "close-issue",
+                    {"state": "closed", "state_reason": "not_planned"},
+                    lambda value: validate_payload("/issues", IssuePayload, value),
+                    approved=approved,
+                    number=ref.number,
+                    before_write=lambda: before_write(True),
+                )
+        self._wake(project_id)
 
     async def issue_pull_landed(self, project_id: str, repo: str, pull_url: str, source_sha: str, base: str) -> bool:
         prefix = f"https://github.com/{repo}/pull/"
