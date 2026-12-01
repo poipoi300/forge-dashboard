@@ -216,6 +216,20 @@ to their section.
   only after checks pass and the generation is still current. A local
   fast-forward or a merged PR for the checked commit marks the issue done.
   The ledger never writes issue labels to GitHub.
+- **Agent reports enter the same issue ledger.** When the repository enables
+  automatic `create-issue`, issue implementation and dependency-update runs
+  can end their successful harness response with a single `forge-issue`
+  JSON block containing a title and body. The dashboard supplies the
+  destination, run ID, commit SHA, and parent issue, then authorizes and
+  journals the write through the broker. Reports reuse an open issue with
+  the same case-insensitive, whitespace-normalized title. The audit records
+  both matches and creations, so replay resolves to the same issue even
+  after it closes. Polling recovers interrupted creates by checking the
+  marker, payload and GitHub creator ID. Plausible matches with edited
+  provenance stay untrusted and cannot spawn follow-up reports while the
+  write is unresolved. At most three follow-up generations can descend
+  from an issue. Created issues enter the lifecycle as `untrusted`,
+  including when the GitHub credential belongs to the maintainer.
 - **Vouched pickup fails closed against post-vouch tampering.**
   `fetch_vouch_subject` reads issue/PR content, labels, timeline events
   (including PR commits and head/base mutations), GraphQL `userContentEdits`

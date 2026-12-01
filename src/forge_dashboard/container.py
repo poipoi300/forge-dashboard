@@ -48,7 +48,7 @@ def build_runtime(paths: DataPaths) -> Runtime:
     github = GitHubService(runtime, projects, jobs)
     vouched = VouchedPickupService(runtime, projects, automation, github, agents)
     bridge = GitHubBridge(github)
-    agents.connect_github(github, bridge)
+    agents.connect_github(github, bridge, github)
     github.add_snapshot_listener(agents.sync_issues)
     forks.connect_github(bridge.parent_clone_url)
     # Events starts first so its bus subscription records everything later services publish;

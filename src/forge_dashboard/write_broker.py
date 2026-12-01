@@ -12,17 +12,25 @@ from collections.abc import AsyncIterator, Awaitable, Callable, Iterator, Mappin
 from contextlib import asynccontextmanager, contextmanager
 from contextvars import ContextVar
 from dataclasses import dataclass
+from datetime import UTC, datetime, timedelta
 from pathlib import Path
 from tempfile import TemporaryDirectory
 from typing import TYPE_CHECKING, Literal
 from weakref import WeakValueDictionary
 
-from pydantic import JsonValue
+from pydantic import BaseModel, JsonValue
 
 from forge_dashboard import gitops
 from forge_dashboard.core.service import ActionError
-from forge_dashboard.github.client import GitHubClient, GitHubError, UnexpectedResponseError
-from forge_dashboard.github.payloads import RunPayload
+from forge_dashboard.domain.agent_issue import MAX_AGENT_ISSUE_DEPTH, AgentIssueOrigin, AgentIssueReport
+from forge_dashboard.github.client import (
+    REQUEST_TIMEOUT_S,
+    GitHubClient,
+    GitHubError,
+    UnexpectedResponseError,
+    validate_payload,
+)
+from forge_dashboard.github.payloads import IssuePayload, RunPayload
 from forge_dashboard.github.remote import parse_github_slug
 from forge_dashboard.process import tree
 from forge_dashboard.services.automation import AutomationAction, AutomationService
@@ -31,6 +39,7 @@ if TYPE_CHECKING:
     from sqlite3 import Row
 
     from forge_dashboard.core.runtime import Runtime
+    from forge_dashboard.domain.vouch import VouchSubject
 
 request_intent: ContextVar[str | None] = ContextVar("remote_write_intent", default=None)
 automatic_invocation: ContextVar[bool] = ContextVar("automatic_invocation", default=False)
@@ -48,6 +57,7 @@ _GITHUB_ROUTES: Mapping[GitHubAction, tuple[Literal["POST", "PUT", "PATCH"], str
     "rerun-failed-jobs": ("POST", "/actions/runs/{number}/rerun-failed-jobs", None),
     "open-pull-request": ("POST", "/pulls", "number"),
 }
+_GITHUB_CLOCK_SKEW = timedelta(minutes=5)
 
 
 @contextmanager
@@ -82,6 +92,25 @@ class _Intent:
         key = request_intent.get()
         identity = _digest([action, scope, key]) if key is not None and scope is not None else fingerprint
         return cls(action, destination, target, identity, fingerprint)
+
+    @property
+    def marker(self) -> str:
+        return f"<!-- forge-dashboard-write:{self.key} -->"
+
+
+class _IssueCreator(BaseModel):
+    id: int
+
+
+class _AgentIssueWrite(BaseModel, frozen=True):
+    origin: AgentIssueOrigin
+    creator_id: int
+
+
+@dataclass(frozen=True)
+class _IssueRecovery:
+    issue: IssuePayload | None
+    candidates: set[int]
 
 
 @dataclass(frozen=True)
@@ -120,6 +149,152 @@ class WriteBroker:
             (repo, number),
         )
         return row is not None
+
+    async def agent_issue_numbers(self, repo: str) -> set[int]:
+        rows = await self._runtime.db.fetch_all(
+            "SELECT DISTINCT receipt FROM remote_write_audit WHERE destination = ? AND action = 'create-issue' "
+            "AND phase = 'done' AND evidence IS NOT NULL AND receipt IS NOT NULL",
+            (repo,),
+        )
+        return {int(row["receipt"]) for row in rows}
+
+    async def _agent_issue_origin(self, repo: str, number: int) -> AgentIssueOrigin | None:
+        row = await self._runtime.db.fetch_one(
+            "SELECT evidence FROM remote_write_audit WHERE destination = ? AND action = 'create-issue' "
+            "AND phase = 'done' AND receipt = ? ORDER BY id DESC LIMIT 1",
+            (repo, number),
+        )
+        return (
+            _AgentIssueWrite.model_validate_json(row["evidence"]).origin
+            if row is not None and row["evidence"]
+            else None
+        )
+
+    async def _pending_agent_writes(self, repo: str) -> list[Row]:
+        return await self._runtime.db.fetch_all(
+            "SELECT intent, fingerprint, target, ts, approval, evidence FROM remote_write_audit AS write "
+            "WHERE destination = ? AND action = 'create-issue' AND approval = 'policy' "
+            "AND evidence IS NOT NULL "
+            "AND (phase = 'started' OR (phase = 'failed' AND failure != 'rejected')) "
+            "AND id = (SELECT max(id) FROM remote_write_audit "
+            "WHERE intent = write.intent AND approval != 'denied')",
+            (repo,),
+        )
+
+    async def may_be_pending_agent_issue(self, repo: str, issue: VouchSubject) -> bool:
+        edited = (
+            issue.last_edited_at is not None
+            or bool(issue.edits)
+            or any(event.event == "renamed" for event in issue.timeline)
+        )
+        if not edited and "<!-- forge-dashboard-write:" not in issue.body:
+            return False
+        for row in await self._pending_agent_writes(repo):
+            intent = _Intent("create-issue", repo, row["target"], row["intent"], row["fingerprint"])
+            write = _AgentIssueWrite.model_validate_json(row["evidence"])
+            since, until = _recovery_window(row)
+            if (
+                since <= issue.created_at <= until
+                and issue.author_id in (None, write.creator_id)
+                and (edited or intent.marker in issue.body)
+            ):
+                return True
+        return False
+
+    async def recover_agent_issues(self, api: GitHubClient, repo: str, *, essential: bool = False) -> set[int]:
+        """Find acknowledged GitHub creates left without a receipt by an interrupted request."""
+        repo = repo.lower()
+        async with self._lock(f"repo:{repo}"):
+            pending: set[int] = set()
+            for row in await self._pending_agent_writes(repo):
+                intent = _Intent("create-issue", repo, row["target"], row["intent"], row["fingerprint"])
+                result = await _find_agent_issue(api, intent, row, essential=essential)
+                if result.issue is None:
+                    pending.update(result.candidates)
+                else:
+                    await self._audit(intent, "policy", "done", evidence=row["evidence"], receipt=result.issue.number)
+            return pending
+
+    async def submit_agent_issue(
+        self,
+        api: GitHubClient,
+        repo: str,
+        report: AgentIssueReport,
+        *,
+        run_id: str,
+        sha: str,
+        parent: VouchSubject | None,
+        before_write: Callable[[], Awaitable[None]],
+    ) -> IssuePayload:
+        """Submit one report per run, using the same durable audit as other GitHub writes."""
+        repo = repo.lower()
+        path = f"/repos/{repo}/issues"
+        parent_origin = None
+        if parent is not None:
+            await self.recover_agent_issues(api, repo, essential=True)
+            unresolved = await self.may_be_pending_agent_issue(repo, parent)
+            parent_origin = await self._agent_issue_origin(repo, parent.number)
+            if parent_origin is None and unresolved:
+                raise ActionError("The parent issue's agent origin is still being reconciled", 409)
+        depth = parent_origin.depth + 1 if parent_origin is not None else int(parent is not None)
+        if depth > MAX_AGENT_ISSUE_DEPTH:
+            raise ActionError("Agent issue lineage reached the depth limit", 409)
+        origin = AgentIssueOrigin(run_id=run_id, sha=sha, parent_number=parent.number if parent else None, depth=depth)
+        provenance = f"Reported by Forge Dashboard run `{origin.run_id}` at commit `{origin.sha}`."
+        if origin.parent_number is not None:
+            provenance += f" Found while working on #{origin.parent_number}."
+        body: dict[str, JsonValue] = {"title": report.title, "body": f"{provenance}\n\n{report.body}"}
+        with write_scope(f"agent-report:{run_id}", automatic=True):
+            intent = _Intent.make("create-issue", repo, "/issues", body, repo)
+            credential = api.auth
+
+            async def prepare() -> str:
+                creator = await api.get_model("/user", _IssueCreator, essential=True)
+                return _AgentIssueWrite(origin=origin, creator_id=creator.id).model_dump_json()
+
+            async def reconcile(previous: Row) -> tuple[IssuePayload, int | None] | None:
+                if previous["failure"] == "rejected":
+                    return None
+                evidence: str = previous["evidence"]
+                if evidence.startswith("matched:"):
+                    match = await api.get_model(
+                        f"{path}/{evidence.removeprefix('matched:')}", IssuePayload, essential=True
+                    )
+                    return match, None
+                if previous["receipt"] is not None:
+                    issue = await api.get_model(f"{path}/{previous['receipt']}", IssuePayload, essential=True)
+                else:
+                    recovered = await _find_agent_issue(api, intent, previous, essential=True)
+                    if recovered.issue is None:
+                        raise ActionError("The earlier agent report has no confirmed GitHub receipt", 409)
+                    issue = recovered.issue
+                return issue, issue.number
+
+            async def duplicate() -> tuple[IssuePayload, str] | None:
+                page = await api.get_pages(path, IssuePayload, {"state": "open"}, max_pages=None, essential=True)
+                title = _issue_title_key(report.title)
+                matches = (
+                    issue
+                    for issue in page.items
+                    if issue.state == "open" and not issue.is_pull_request and _issue_title_key(issue.title) == title
+                )
+                match = min(matches, key=lambda issue: issue.number, default=None)
+                return (match, f"matched:{match.number}") if match is not None else None
+
+            async def confirm() -> None:
+                await before_write()
+                await self._authorize(intent, False)
+                if api.auth is not credential:
+                    raise ActionError("The GitHub credential changed during issue submission", 409)
+
+            async def dispatch(_evidence: str | None) -> tuple[IssuePayload, int]:
+                response = await api.post(path, {**body, "body": f"{body['body']}\n\n{intent.marker}"})
+                issue = validate_payload(path, IssuePayload, response)
+                return issue, issue.number
+
+            return await self._execute(
+                intent, False, prepare, reconcile, dispatch, find_duplicate=duplicate, before_dispatch=confirm
+            )
 
     async def _authorize(self, intent: _Intent, approved: bool) -> Approval:
         settings = self._runtime.services.get(AutomationService.id)
@@ -162,7 +337,7 @@ class WriteBroker:
 
     async def _previous(self, intent: _Intent) -> Row | None:
         previous = await self._runtime.db.fetch_one(
-            "SELECT fingerprint, phase, evidence, receipt, failure FROM remote_write_audit "
+            "SELECT fingerprint, phase, evidence, receipt, failure, ts FROM remote_write_audit "
             "WHERE intent = ? AND approval != 'denied' ORDER BY id DESC LIMIT 1",
             (intent.key,),
         )
@@ -177,6 +352,9 @@ class WriteBroker:
         prepare: Callable[[], Awaitable[str | None]],
         reconcile: Callable[[Row], Awaitable[tuple[T, int | None] | None]],
         dispatch: Callable[[str | None], Awaitable[tuple[T, int | None]]],
+        *,
+        find_duplicate: Callable[[], Awaitable[tuple[T, str] | None]] | None = None,
+        before_dispatch: Callable[[], Awaitable[None]] | None = None,
     ) -> T:
         async with self._lock(f"key:{intent.key}"), self._lock(f"repo:{intent.destination}"):
             approval = await self._authorize(intent, approved)
@@ -188,13 +366,30 @@ class WriteBroker:
                     if previous["phase"] != "done":
                         await self._audit(intent, approval, "done", evidence=previous["evidence"], receipt=receipt)
                     return result
-            evidence = previous["evidence"] if previous is not None and previous["phase"] != "done" else await prepare()
+            if find_duplicate is not None:
+                duplicate = await find_duplicate()
+                if duplicate is not None:
+                    result, duplicate_evidence = duplicate
+                    await self._audit(intent, approval, "done", evidence=duplicate_evidence)
+                    return result
+            if (
+                previous is None
+                or previous["phase"] == "done"
+                or (intent.action == "create-issue" and previous["failure"] == "rejected")
+            ):
+                evidence = await prepare()
+            else:
+                evidence = previous["evidence"]
             approval = await self._authorize(intent, approved)
             await self._audit(intent, approval, "started", evidence=evidence)
+            dispatching = False
             try:
+                if before_dispatch is not None:
+                    await before_dispatch()
+                dispatching = True
                 result, receipt = await dispatch(evidence)
             except (Exception, asyncio.CancelledError) as error:
-                failure = "rejected" if _request_rejected(error) else type(error).__name__
+                failure = "rejected" if not dispatching or _request_rejected(error) else type(error).__name__
                 await self._audit(intent, approval, "failed", evidence=evidence, failure=failure)
                 raise
             await self._audit(intent, approval, "done", evidence=evidence, receipt=receipt)
@@ -220,7 +415,7 @@ class WriteBroker:
         if action == "open-pull-request":
             target = f"{body['head']} -> {body['base']}"
         intent = _Intent.make(action, repo.lower(), target, body, project_id or repo.lower())
-        marker = f"<!-- forge-dashboard-write:{intent.key} -->"
+        marker = intent.marker
         outgoing = {**body, "body": f"{body['body']}\n\n{marker}"} if receipt_field is not None else body
 
         async def prepare() -> str | None:
@@ -518,6 +713,55 @@ def _receipt(value: JsonValue, field: str | None) -> int | None:
     return number
 
 
+def _issue_title_key(title: str) -> str:
+    return " ".join(title.casefold().split())
+
+
+def _recovery_window(row: Row) -> tuple[datetime, datetime]:
+    started = datetime.fromtimestamp(row["ts"], UTC)
+    # The audit is written before the repository/generation check and the POST.
+    until = started + timedelta(seconds=2 * REQUEST_TIMEOUT_S) + _GITHUB_CLOCK_SKEW
+    return started - _GITHUB_CLOCK_SKEW, until
+
+
+async def _find_agent_issue(api: GitHubClient, intent: _Intent, row: Row, *, essential: bool) -> _IssueRecovery:
+    write = _AgentIssueWrite.model_validate_json(row["evidence"])
+    path = f"/repos/{intent.destination}/issues"
+    since, until = _recovery_window(row)
+    suffix = f"\n\n{intent.marker}"
+    matches: dict[int, IssuePayload] = {}
+    candidates: set[int] = set()
+    for page in range(1, 11):
+        issues = await api.get_json(
+            path, {"state": "all", "since": since.isoformat(), "page": page, "per_page": 100}, essential=essential
+        )
+        if not isinstance(issues, list):
+            raise UnexpectedResponseError("GitHub did not return a list for issue reconciliation")
+        for item in issues:
+            if not isinstance(item, dict) or item.get("pull_request") is not None:
+                continue
+            user = item.get("user")
+            body = item.get("body")
+            if not isinstance(user, dict) or user.get("id") != write.creator_id:
+                continue
+            issue = validate_payload(path, IssuePayload, item)
+            if not since <= issue.created_at <= until:
+                continue
+            candidates.add(issue.number)
+            if not isinstance(body, str) or not body.endswith(suffix):
+                continue
+            submitted = {"title": item.get("title"), "body": body.removesuffix(suffix)}
+            if (
+                _Intent.make("create-issue", intent.destination, intent.target, submitted).fingerprint
+                != intent.fingerprint
+            ):
+                continue
+            matches[issue.number] = issue
+        if len(issues) < 100:
+            return _IssueRecovery(next(iter(matches.values())) if len(matches) == 1 else None, candidates)
+    return _IssueRecovery(None, candidates)
+
+
 async def _find_created(
     api: GitHubClient,
     path: str,
@@ -543,6 +787,8 @@ async def _find_created(
         if not isinstance(items, list):
             raise UnexpectedResponseError("GitHub did not return a list for write reconciliation")
         for item in items:
+            if action == "create-issue" and isinstance(item, dict) and item.get("pull_request") is not None:
+                continue
             text = item.get("body") if isinstance(item, dict) else None
             if isinstance(text, str) and text.rstrip().endswith(marker):
                 return item

@@ -45,6 +45,7 @@ from forge_dashboard.core.service import ActionError, JobRef, NoInput, ProjectRe
 from forge_dashboard.core.tasks import repeat
 from forge_dashboard.core.ui import ui
 from forge_dashboard.domain import claude_sessions, harness
+from forge_dashboard.domain.agent_issue import REPORT_INSTRUCTIONS, AgentIssueReport
 from forge_dashboard.domain.claude_sessions import ClaudeProcess, ClaudeSession
 from forge_dashboard.domain.harness import HarnessConfig, RunKind, RunKinds, RunResult
 from forge_dashboard.domain.issue_lifecycle import (
@@ -58,6 +59,7 @@ from forge_dashboard.domain.vouch import VouchSubject
 from forge_dashboard.github.fetch import RepoSnapshot
 from forge_dashboard.github.models import IssueRef
 from forge_dashboard.github.payloads import display_issue_body
+from forge_dashboard.github.remote import origin_github_slug
 from forge_dashboard.process import tree
 from forge_dashboard.process.delegate_model import DelegateModel
 from forge_dashboard.process.sandbox import PROMPT, Sandbox
@@ -116,6 +118,20 @@ class PullRequestOpener(Protocol):
         expected_repo: str | None = None,
         before_write: Callable[[], Awaitable[None]] | None = None,
     ) -> str: ...
+
+
+class AgentIssueSubmitter(Protocol):
+    async def submit_agent_issue(
+        self,
+        project_id: str,
+        repo: str,
+        report: AgentIssueReport,
+        *,
+        run_id: str,
+        sha: str,
+        parent: VouchSubject | None,
+        before_write: Callable[[], Awaitable[None]],
+    ) -> int: ...
 
 
 class AgentRunRecord(BaseModel):
@@ -380,16 +396,20 @@ class AgentsService(Service[AgentsConfig, AgentsState], ProjectListener):
         self._issue_store: IssueLifecycleStore | None = None
         self._issues: IssueSource | None = None
         self._pulls: PullRequestOpener | None = None
+        self._issue_reports: AgentIssueSubmitter | None = None
         self._insight_task: asyncio.Task[None] | None = None
         self._index = claude_sessions.TranscriptIndex()
         self._branch_work: BranchWork | None = None
         self._branch_actions: WeakValueDictionary[int, asyncio.Lock] = WeakValueDictionary()
         projects.listen(self)
 
-    def connect_github(self, issues: IssueSource, pulls: PullRequestOpener) -> None:
+    def connect_github(
+        self, issues: IssueSource, pulls: PullRequestOpener, issue_reports: AgentIssueSubmitter | None = None
+    ) -> None:
         self._issues = issues
         self._issue_store = IssueLifecycleStore(self.runtime, issues, self._automation, self._issue_has_landed)
         self._pulls = pulls
+        self._issue_reports = issue_reports
 
     @property
     def issue_store(self) -> IssueLifecycleStore:
@@ -834,6 +854,9 @@ class AgentsService(Service[AgentsConfig, AgentsState], ProjectListener):
     ) -> JobOutcome:
         ref = run.issue_generation
         rendered_prompt = await prompt_for(worktree)
+        report_repo = await self._issue_report_repo(record, ref)
+        if report_repo is not None:
+            rendered_prompt += f"\n\n{REPORT_INSTRUCTIONS}"
         retry_prompt = ""
         git_env = await gitops.without_project_code(worktree) if delegation else None
         while True:
@@ -843,7 +866,7 @@ class AgentsService(Service[AgentsConfig, AgentsState], ProjectListener):
                 if before_start is not None and run.agent_attempts:
                     await before_start(config)
                 if ref is not None:
-                    async with self._issue_work(record.id, ref, context.job_id) as tracked:
+                    async with self._issue_work(record.id, ref, context.job_id) as (tracked, _):
                         await self.issue_store.set_stage(
                             tracked, IssueStage.IN_PROGRESS, attempts=run.agent_attempts + 1, branch_run_id=run.id
                         )
@@ -886,6 +909,8 @@ class AgentsService(Service[AgentsConfig, AgentsState], ProjectListener):
                 git_env=git_env,
             )
             sha = (await gitops.output(worktree, "rev-parse", "HEAD", env=git_env)).strip()
+            if report_repo is not None:
+                await self._submit_issue_report(context, record.id, report_repo, agent, sha, ref)
             checks = record.manifest.checks if record.manifest is not None else []
             results = await self._checks.run_checks_in(
                 context,
@@ -906,7 +931,7 @@ class AgentsService(Service[AgentsConfig, AgentsState], ProjectListener):
             if ref is None:
                 run = await self.finish_branch_run(run, record, summary=summary)
                 break
-            async with self._issue_work(record.id, ref, context.job_id) as tracked:
+            async with self._issue_work(record.id, ref, context.job_id) as (tracked, _):
                 policy = self._automation.policy_for_repo(ref.repo) if self._automation is not None else None
                 retries = policy.issue_check_retries if policy is not None else 0
                 if failing and run.agent_attempts <= retries:
@@ -930,16 +955,47 @@ class AgentsService(Service[AgentsConfig, AgentsState], ProjectListener):
         status = JobStatus.ATTENTION if run.state is BranchRunState.READY else JobStatus.FAILED
         return JobOutcome(status=status, summary=f"{run.files_changed} files changed; {summary}")
 
+    async def _issue_report_repo(self, record: ProjectRecord, ref: IssueGeneration | None) -> str | None:
+        if self._issue_reports is None or self._automation is None:
+            return None
+        repo = ref.repo if ref is not None else await origin_github_slug(record.path)
+        policy = self._automation.policy_for_repo(repo) if repo is not None else None
+        return policy.repo if policy is not None and policy.allows_automatic("create-issue") else None
+
+    async def _submit_issue_report(
+        self, context: JobContext, project_id: str, repo: str, agent: AgentRun, sha: str, ref: IssueGeneration | None
+    ) -> None:
+        report = AgentIssueReport.from_result(agent.result.result if agent.result is not None else None)
+        if report is None or self._issue_reports is None:
+            return
+
+        async def confirm() -> None:
+            if ref is not None:
+                await self._current_issue(project_id, ref, context.job_id)
+
+        try:
+            parent = None
+            if ref is not None:
+                async with self._issue_work(project_id, ref, context.job_id) as (_, snapshot):
+                    parent = snapshot
+            number = await self._issue_reports.submit_agent_issue(
+                project_id, repo, report, run_id=agent.run_id, sha=sha, parent=parent, before_write=confirm
+            )
+        except ActionError as error:
+            context.log(f"agent issue report {agent.run_id} was not submitted (status {error.status})")
+        else:
+            context.log(f"agent issue report {agent.run_id} recorded as {repo}#{number}")
+
     @contextlib.asynccontextmanager
     async def _issue_work(
         self, project_id: str, ref: IssueGeneration, job_id: str | None
-    ) -> AsyncIterator[TrackedIssue]:
-        async with self.issue_store.observe(project_id, ref.number, repo=ref.repo) as (tracked, _):
+    ) -> AsyncIterator[tuple[TrackedIssue, VouchSubject]]:
+        async with self.issue_store.observe(project_id, ref.number, repo=ref.repo) as (tracked, snapshot):
             self.issue_store.require_generation(tracked, ref)
             self.issue_store.require_stage(tracked, *ACTIVE_STAGES)
             if job_id is None or tracked.lifecycle.job_id != job_id:
                 raise ActionError(f"Issue #{ref.number} belongs to another job", 409)
-            yield tracked
+            yield tracked, snapshot
 
     async def _current_issue(self, project_id: str, ref: IssueGeneration, job_id: str) -> None:
         async with self._issue_work(project_id, ref, job_id):
@@ -1065,6 +1121,8 @@ class AgentsService(Service[AgentsConfig, AgentsState], ProjectListener):
         known = await store.list(repo)
         policy = self._automation.policy_for_repo(repo) if self._automation is not None else None
         candidates = {tracked.lifecycle.ref.number for tracked in known}
+        candidates.update(await self.runtime.writes.agent_issue_numbers(repo))
+        candidates.update(snapshot.pending_agent_issues)
         if policy is not None and policy.allows_automatic("queue-issue"):
             candidates.update(
                 issue.number
@@ -1412,7 +1470,7 @@ class AgentsService(Service[AgentsConfig, AgentsState], ProjectListener):
             raise ActionError(
                 "This issue branch has no generation with passing checks. Delegate the current issue again.", 409
             )
-        async with self._issue_work(run.project_id, ref, run.job_id) as tracked:
+        async with self._issue_work(run.project_id, ref, run.job_id) as (tracked, _):
             if tracked.lifecycle.branch_run_id != run.id:
                 raise ActionError(f"Issue #{ref.number} belongs to another branch", 409)
 

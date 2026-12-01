@@ -100,6 +100,7 @@ class RepoSnapshot:
     workflows: list[WorkflowPayload]
     latest_runs: list[RunPayload]
     milestone: MilestonePayload | None
+    pending_agent_issues: frozenset[int] = frozenset()
 
 
 async def take_snapshot(

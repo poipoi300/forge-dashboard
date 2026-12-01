@@ -178,9 +178,14 @@ class IssueLifecycleStore:
             return False
         if any(event.event == "renamed" and event.actor != policy.owner for event in snapshot.timeline):
             return False
+        # Check pending first so an intervening recovery is visible to the receipt lookup.
+        unresolved_origin = await self._runtime.writes.may_be_pending_agent_issue(repo, snapshot)
         dashboard_created = await self._runtime.writes.was_created_by_dashboard(repo, snapshot.number, snapshot.body)
         return (
-            not dashboard_created and self._automation is not None and self._automation.policy_for_repo(repo) == policy
+            not dashboard_created
+            and not unresolved_origin
+            and self._automation is not None
+            and self._automation.policy_for_repo(repo) == policy
         )
 
     @staticmethod

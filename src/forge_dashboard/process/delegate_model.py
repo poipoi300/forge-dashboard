@@ -54,10 +54,10 @@ class DelegateModel:
     ) -> tree.CompletedRun:
         started = time.monotonic()
         on_line(json.dumps({"type": "system", "subtype": "init", "model": self.model}))
-        reason, turns = "timeout", 0
+        reason, turns, result = "timeout", 0, None
         try:
             async with asyncio.timeout(timeout_s):
-                reason, turns = await self._conversation(sandbox, worktree, prompt, on_line)
+                reason, turns, result = await self._conversation(sandbox, worktree, prompt, on_line)
         except TimeoutError:
             pass
         except httpx.HTTPStatusError as error:
@@ -74,6 +74,7 @@ class DelegateModel:
                     "is_error": not ok,
                     "num_turns": turns,
                     "duration_ms": round(duration * 1000),
+                    "result": result,
                 }
             )
         )
@@ -81,7 +82,7 @@ class DelegateModel:
 
     async def _conversation(
         self, sandbox: Sandbox, worktree: Path, prompt: str, on_line: Callable[[str], None]
-    ) -> tuple[str, int]:
+    ) -> tuple[str, int, str | None]:
         messages: list[dict[str, JsonValue]] = [{"role": "user", "content": prompt}]
         headers = {"x-api-key": self.api_key, "anthropic-version": "2023-06-01"}
         async with httpx.AsyncClient(headers=headers, trust_env=False, timeout=120) as client:
@@ -95,7 +96,12 @@ class DelegateModel:
                 assistant: dict[str, JsonValue] = {"role": "assistant", "content": [*message.content]}
                 on_line(json.dumps({"type": "assistant", "message": assistant}))
                 if message.stop_reason != "tool_use":
-                    return message.stop_reason, turn
+                    text = "\n".join(
+                        value
+                        for block in message.content
+                        if block.get("type") == "text" and isinstance(value := block.get("text"), str)
+                    )
+                    return message.stop_reason, turn, text or None
                 if turn == self.max_turns:
                     break
                 results = [
@@ -106,7 +112,7 @@ class DelegateModel:
                 user: dict[str, JsonValue] = {"role": "user", "content": [*results]}
                 on_line(json.dumps({"type": "user", "message": user}))
                 messages.extend((assistant, user))
-        return "maximum model turns reached", self.max_turns
+        return "maximum model turns reached", self.max_turns, None
 
 
 async def _tool_result(sandbox: Sandbox, worktree: Path, block: dict[str, JsonValue]) -> dict[str, JsonValue]:

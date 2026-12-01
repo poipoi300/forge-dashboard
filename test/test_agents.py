@@ -9,6 +9,7 @@ import sys
 import threading
 import time
 from collections.abc import AsyncIterator, Awaitable, Callable
+from contextlib import aclosing
 from datetime import UTC, datetime
 from pathlib import Path
 from typing import cast
@@ -18,6 +19,7 @@ import pytest
 from conftest import MANIFEST, Git, write_hook
 from pydantic import JsonValue
 from respx import MockRouter
+from test_github_service import issue_json
 from testing_support import FAKE_HARNESS, fake_harness_config, wait_for
 
 from forge_dashboard import gitops, worktrees, write_broker
@@ -30,6 +32,8 @@ from forge_dashboard.domain.admission import SOURCES, ProviderRoute, QuotaPolicy
 from forge_dashboard.domain.harness import HarnessConfig, RunKindSettings
 from forge_dashboard.domain.issue_lifecycle import IssueGeneration, IssueProposal, IssueStage
 from forge_dashboard.domain.vouch import ContentEdit, TimelineEvent, VouchSubject
+from forge_dashboard.github.auth import AuthSource, GitHubAuth
+from forge_dashboard.github.client import GitHubClient
 from forge_dashboard.github.fetch import RepoSnapshot
 from forge_dashboard.github.models import IssueRef
 from forge_dashboard.github.payloads import IssuePayload, RepoPayload
@@ -58,6 +62,7 @@ from forge_dashboard.services.automation import (
 from forge_dashboard.services.checks import ChecksService
 from forge_dashboard.services.discovery import DiscoveryService, PathInput
 from forge_dashboard.services.git import GitService
+from forge_dashboard.services.github import GitHubService
 from forge_dashboard.services.jobs import JobContext, JobIdInput, JobOutcome, JobsService, JobStatus
 from forge_dashboard.services.manifests import ManifestsService
 from forge_dashboard.services.projects import ProjectsService
@@ -141,6 +146,8 @@ class FakeGitHub:
         self.issue_title = "Add a greeting"
         self.issue_body = "Say hello."
         self.author = "contributor"
+        self.author_id: int | None = None
+        self.created_at = datetime(2026, 1, 1, tzinfo=UTC)
         self.labels: tuple[str, ...] = ("maintainer-label",)
         self.remote_state = "open"
         self.edits: tuple[ContentEdit, ...] | None = ()
@@ -155,17 +162,17 @@ class FakeGitHub:
     ) -> tuple[str, VouchSubject]:
         if expected_repo is not None and expected_repo != self.repo:
             raise ActionError("origin changed", 409)
-        created = datetime(2026, 1, 1, tzinfo=UTC)
         return self.repo, VouchSubject(
             number=number,
             node_id=f"I_{self.repo}_{number}",
             title=self.issue_title,
             body=self.issue_body,
             author=self.author,
+            author_id=self.author_id,
             state=self.remote_state,
             labels=self.labels,
-            created_at=created,
-            updated_at=created,
+            created_at=self.created_at,
+            updated_at=self.created_at,
             edits=self.edits,
             timeline=self.timeline,
         )
@@ -968,6 +975,101 @@ async def test_owner_auto_approval_uses_local_agent_provenance(
     await agents.sync_issues(projects.record("alpha"), "o/r", _repo_snapshot(7))
     edited = (await agents.issue_lifecycle(IssueRef(project_id="alpha", number=7))).lifecycle
     assert edited is not None and edited.stage is IssueStage.UNTRUSTED and edited.ref.generation == 2
+
+
+@pytest.mark.parametrize("delivery", ["acknowledged", "lost-reply", "edited-before-recovery"])
+async def test_delegated_agent_report_enters_untrusted_intake(
+    agents_env: AgentsEnv,
+    make_project: Callable[..., Path],
+    git: Git,
+    isolated_harness: None,
+    monkeypatch: pytest.MonkeyPatch,
+    respx_mock: MockRouter,
+    delivery: str,
+) -> None:
+    agents, projects, discovery, jobs, source, runtime = agents_env
+    github = GitHubService(runtime, projects, jobs)
+    github.add_snapshot_listener(agents.sync_issues)
+    agents.connect_github(source, source, github)
+    checkout = make_project("Alpha")
+    git(checkout, "remote", "add", "origin", "https://github.com/o/r")
+    await discovery.add_project(PathInput(path=str(checkout)))
+    policy = await configure_issue_policy(runtime, queue=True)
+    automation = runtime.services["automation"]
+    assert isinstance(automation, AutomationService)
+    policy = policy.model_copy(update={"automatic_actions": ("queue-issue", "create-issue")})
+    await automation.update_config(AutomationConfig(repositories=(policy,)))
+    await agents.update_config(AgentsConfig())
+    monkeypatch.setenv(KEY_ENV, "fixture-model-key")
+    report = 'Done.\n\n```forge-issue\n{"title":"A separate defect","body":"Reproduced with the fixture."}\n```'
+    model = respx_mock.post("https://api.anthropic.com/v1/messages").mock(
+        side_effect=[
+            httpx.Response(
+                200,
+                json={
+                    "stop_reason": "tool_use",
+                    "content": [
+                        {"type": "tool_use", "id": "edit", "name": "run_command", "input": {"command": "touch fixed"}}
+                    ],
+                },
+            ),
+            httpx.Response(200, json={"stop_reason": "end_turn", "content": [{"type": "text", "text": report}]}),
+        ]
+    )
+    url = "https://api.github.com/repos/o/r/issues"
+    respx_mock.get(url, params={"state": "open"}).respond(200, json=[])
+    respx_mock.get("https://api.github.com/user").respond(200, json={"id": 123})
+    opened: list[dict[str, object]] = []
+    respx_mock.get(url, params={"state": "all"}).mock(side_effect=lambda _: httpx.Response(200, json=opened))
+
+    def create_issue(request: httpx.Request) -> httpx.Response:
+        submitted = json.loads(request.content)
+        issue = issue_json(8, submitted["title"], body=submitted["body"], created_ago=0)
+        opened.append(issue)
+        if delivery != "acknowledged":
+            raise httpx.ReadTimeout("GitHub accepted the post before the reply timed out")
+        return httpx.Response(201, json=issue)
+
+    create = respx_mock.post(url).mock(side_effect=create_issue)
+    async with aclosing(GitHubClient(runtime.db, GitHubAuth(AuthSource.ENVIRONMENT, "fixture-token"))) as api:
+
+        async def github_client() -> GitHubClient:
+            return api
+
+        monkeypatch.setattr(github, "_api", github_client)
+        dispatched = await agents.delegate_issue(DelegateInput(project_id="alpha", issue_number=7))
+        finished = await jobs.wait(dispatched.job_id)
+        assert finished.status is JobStatus.ATTENTION, finished
+        expected_receipts = {8} if delivery == "acknowledged" else set()
+        assert await runtime.writes.agent_issue_numbers("o/r") == expected_receipts
+
+        # Polling must discover the report even when the issue sample omits it.
+        async def snapshot(*_args: object, **_kwargs: object) -> RepoSnapshot:
+            return _repo_snapshot()
+
+        monkeypatch.setattr("forge_dashboard.services.github.take_snapshot", snapshot)
+        source.author = "owner"
+        source.author_id = 123
+        source.created_at = datetime.now(UTC)
+        source.issue_body = "The maintainer edited the body and removed the marker."
+        if delivery == "edited-before-recovery":
+            opened[0]["body"] = source.issue_body
+            source.edits = (ContentEdit(id="edit", editor="owner", edited_at=datetime.now(UTC)),)
+        await github.refresh("alpha")
+
+    [branch] = (await agents.branch_runs(BranchRunsInput(project_id="alpha"))).runs
+    assert create.call_count == 1
+    submitted = json.loads(create.calls.last.request.content)
+    assert set(submitted) == {"title", "body"}
+    assert f"run `{branch.agent_run_ids[0]}` at commit `{branch.checked_sha}`." in submitted["body"]
+    assert "Found while working on #7." in submitted["body"]
+    assert "forge-issue" in json.loads(model.calls[0].request.content)["messages"][0]["content"]
+
+    tracked = await agents.issue_store.get("o/r", 8)
+    assert tracked is not None and tracked.lifecycle.stage is IssueStage.UNTRUSTED
+    assert tracked.lifecycle.approval is None
+    expected_receipts = set() if delivery == "edited-before-recovery" else {8}
+    assert await runtime.writes.agent_issue_numbers("o/r") == expected_receipts
 
 
 @pytest.fixture

@@ -5,8 +5,8 @@ it in the background (every few minutes, faster while CI runs on the default
 branch, and never past the rate-limit reserve), and publishes `IssueFacts`
 and `CiFacts` for the overview. A project without a GitHub remote is a normal
 state, not an error. On-demand queries serve the project page; the writes
-(create an issue, comment, close, label, re-run, open a pull request) exist
-only as explicit user actions and refuse to run unauthenticated.
+(create an issue, comment, close, label, re-run, open a pull request) require
+an authenticated credential and broker approval.
 """
 
 from __future__ import annotations
@@ -15,7 +15,7 @@ import asyncio
 import contextlib
 import time
 from collections.abc import Awaitable, Callable, Iterator
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from typing import TYPE_CHECKING, ClassVar, Literal, override
 
 from keyring.errors import KeyringError
@@ -25,6 +25,7 @@ from forge_dashboard.core.events import Event, Severity
 from forge_dashboard.core.service import ActionError, Done, NoInput, ProjectRef, Service, action
 from forge_dashboard.core.tasks import BackgroundTasks, repeat
 from forge_dashboard.core.ui import ui
+from forge_dashboard.domain.agent_issue import AgentIssueReport
 from forge_dashboard.domain.summary import CiFacts, GitHubLink, IssueFacts
 from forge_dashboard.domain.vouch import VouchSubject
 from forge_dashboard.github.auth import (
@@ -592,6 +593,12 @@ class GitHubService(Service[GitHubConfig, GitHubState], ProjectListener):
                 rate_limit_wait_s = error.reset_at - time.time()
         else:
             self._record_snapshot(tracked, tracked.slug, snapshot)
+            try:
+                pending = await self.runtime.writes.recover_agent_issues(api, tracked.slug)
+            except GitHubError as error:
+                self.runtime.log.debug("Agent issue recovery deferred for %s: %s", tracked.slug, type(error).__name__)
+            else:
+                snapshot = replace(snapshot, pending_agent_issues=frozenset(pending))
             await self._notify_snapshot(tracked.record, tracked.slug, snapshot)
         interval_s = self.config.active_poll_s if tracked.ci_active else self.config.idle_poll_s
         tracked.due_at = time.monotonic() + max(interval_s, rate_limit_wait_s)
@@ -885,7 +892,7 @@ class GitHubService(Service[GitHubConfig, GitHubState], ProjectListener):
             deployments=shown,
         )
 
-    # --- writes: only ever a user's explicit action ---
+    # --- writes ---
 
     @action(title="Refresh GitHub data")
     async def refresh_now(self, request: ProjectRef) -> Done:
@@ -911,6 +918,33 @@ class GitHubService(Service[GitHubConfig, GitHubState], ProjectListener):
             )
         self._wake(request.project_id)
         return GitHubIssue.from_payload(created)
+
+    async def submit_agent_issue(
+        self,
+        project_id: str,
+        repo: str,
+        report: AgentIssueReport,
+        *,
+        run_id: str,
+        sha: str,
+        parent: VouchSubject | None,
+        before_write: Callable[[], Awaitable[None]],
+    ) -> int:
+        api, slug = await self._writer(project_id)
+        if slug.lower() != repo:
+            raise ActionError("The project's GitHub origin changed during the agent run", 409)
+
+        async def confirm() -> None:
+            await before_write()
+            if await self.issue_repository(project_id) != repo:
+                raise ActionError("The project's GitHub origin changed during the agent run", 409)
+
+        with self._github_errors():
+            issue = await self.runtime.writes.submit_agent_issue(
+                api, repo, report, run_id=run_id, sha=sha, parent=parent, before_write=confirm
+            )
+        self._wake(project_id)
+        return issue.number
 
     @action(title="Comment")
     async def comment(self, request: CommentInput) -> GitHubComment:

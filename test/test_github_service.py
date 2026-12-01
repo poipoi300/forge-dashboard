@@ -129,7 +129,7 @@ def issue_json(
         "title": title,
         "state": state,
         "body": body,
-        "user": {"login": "monalisa"},
+        "user": {"login": "monalisa", "id": 123},
         "html_url": f"{REPO_URL}/issues/{number}",
         "labels": [{"name": label, "color": "ededed"} for label in labels],
         "assignees": [{"login": login} for login in assignees],
