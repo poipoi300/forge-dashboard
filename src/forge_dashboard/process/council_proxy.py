@@ -57,6 +57,8 @@ async def _connect_provider(reader: asyncio.StreamReader, writer: asyncio.Stream
 @contextlib.asynccontextmanager
 async def provider_proxy(socket: Path) -> AsyncIterator[None]:
     """Allow only the native model endpoint through the sandbox's Unix socket."""
+    if sys.platform == "win32":
+        raise OSError("Council proxy requires Unix-domain sockets")
     clients: set[asyncio.Task[None]] = set()
 
     def accept(reader: asyncio.StreamReader, writer: asyncio.StreamWriter) -> None:
@@ -76,6 +78,8 @@ async def provider_proxy(socket: Path) -> AsyncIterator[None]:
 
 
 async def _forward(reader: asyncio.StreamReader, writer: asyncio.StreamWriter) -> None:
+    if sys.platform == "win32":
+        raise OSError("Council proxy requires Unix-domain sockets")
     try:
         upstream, downstream = await asyncio.open_unix_connection(_SOCKET)
         await _tunnel(reader, writer, upstream, downstream)

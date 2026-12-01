@@ -3,7 +3,10 @@
 import asyncio
 import json
 import socket
+import sys
 from pathlib import Path
+from tempfile import TemporaryDirectory
+from unittest.mock import AsyncMock
 
 import pytest
 
@@ -54,6 +57,19 @@ async def test_issue_subscription_accepts_only_one_structured_decision(
     assert result.ok is (outcome == "success")
     assert result.timed_out is (outcome == "timeout")
     assert len(lines) == 2 and json.loads(lines[-1])["subtype"] == outcome
+
+
+async def test_windows_rejects_the_unix_proxy_before_opening_sockets(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setattr(sys, "platform", "win32")
+    with pytest.raises(OSError, match="Council proxy requires Unix-domain sockets"):
+        async with council_proxy.provider_proxy(tmp_path / "provider.sock"):
+            pytest.fail("Windows must reject the proxy before starting a server")
+    reader = AsyncMock(spec=asyncio.StreamReader)
+    writer = AsyncMock(spec=asyncio.StreamWriter)
+    with pytest.raises(OSError, match="Council proxy requires Unix-domain sockets"):
+        await council_proxy._forward(reader, writer)
 
 
 async def test_native_council_call_has_no_workspace_or_network_access(
@@ -110,10 +126,9 @@ print(json.dumps({{"type": "result", "result": "fixture findings"}}))
     assert confirmed
 
 
-async def test_proxy_only_dials_the_provider_and_relays_bytes(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, council_sandbox: Sandbox
-) -> None:
-    del council_sandbox
+async def test_proxy_only_dials_the_provider_and_relays_bytes(monkeypatch: pytest.MonkeyPatch) -> None:
+    if sys.platform == "win32":
+        pytest.skip("Test requires asyncio Unix-domain sockets")
     opened: list[tuple[str, int]] = []
     connect = asyncio.open_connection
 
@@ -130,16 +145,17 @@ async def test_proxy_only_dials_the_provider_and_relays_bytes(
         return await connect("127.0.0.1", port)
 
     monkeypatch.setattr(asyncio, "open_connection", redirected)
-    proxy_path = tmp_path / "provider.sock"
-    async with server, council_proxy.provider_proxy(proxy_path), asyncio.timeout(5):
-        reader, writer = await asyncio.open_unix_connection(proxy_path)
-        writer.write(b"CONNECT api.anthropic.com:443 HTTP/1.1\r\n\r\n")
-        await writer.drain()
-        assert await reader.readuntil(b"\r\n\r\n") == b"HTTP/1.1 200 Connection Established\r\n\r\n"
-        writer.write(b"model request")
-        await writer.drain()
-        assert await reader.readexactly(13) == b"model request"
-        writer.close()
+    with TemporaryDirectory(prefix="forge-council-test-", dir="/tmp") as scratch:
+        proxy_path = Path(scratch) / "provider.sock"
+        async with server, council_proxy.provider_proxy(proxy_path), asyncio.timeout(5):
+            reader, writer = await asyncio.open_unix_connection(proxy_path)
+            writer.write(b"CONNECT api.anthropic.com:443 HTTP/1.1\r\n\r\n")
+            await writer.drain()
+            assert await reader.readuntil(b"\r\n\r\n") == b"HTTP/1.1 200 Connection Established\r\n\r\n"
+            writer.write(b"model request")
+            await writer.drain()
+            assert await reader.readexactly(13) == b"model request"
+            writer.close()
     assert opened == [("api.anthropic.com", 443)]
 
 
