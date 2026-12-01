@@ -1,6 +1,7 @@
 """Exercise the real Council process boundary without using provider credentials or networking."""
 
 import asyncio
+import json
 import socket
 from pathlib import Path
 
@@ -9,6 +10,7 @@ import pytest
 from forge_dashboard.core.service import ActionError
 from forge_dashboard.process import council_proxy, tree
 from forge_dashboard.process.council_model import council_text
+from forge_dashboard.process.delegate_model import run_subscription_issue
 from forge_dashboard.process.sandbox import Sandbox
 from forge_dashboard.services.automation import ModelDispatch
 
@@ -19,6 +21,39 @@ async def council_sandbox() -> Sandbox:
         return await Sandbox.require()
     except ActionError as error:
         pytest.skip(error.message)
+
+
+@pytest.mark.parametrize(
+    ("reply", "outcome"),
+    [
+        ('```json\n{"done":"Edited the fixture"}\n```', "success"),
+        ('{"done":"Ambiguous reply","command":"false"}', "invalid agent response"),
+        (None, "timeout"),
+    ],
+)
+async def test_issue_subscription_accepts_only_one_structured_decision(
+    tmp_path: Path, reply: str | None, outcome: str
+) -> None:
+    async def complete(prompt: str) -> str:
+        assert "exactly one JSON object" in prompt
+        if reply is None:
+            raise TimeoutError
+        return reply
+
+    lines: list[str] = []
+    result = await run_subscription_issue(
+        Sandbox("unused"),
+        tmp_path,
+        "fixture",
+        lines.append,
+        model="sonnet",
+        max_turns=1,
+        timeout_s=10,
+        complete=complete,
+    )
+    assert result.ok is (outcome == "success")
+    assert result.timed_out is (outcome == "timeout")
+    assert len(lines) == 2 and json.loads(lines[-1])["subtype"] == outcome
 
 
 async def test_native_council_call_has_no_workspace_or_network_access(

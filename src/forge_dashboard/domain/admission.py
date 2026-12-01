@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import re
+from collections.abc import Collection, Mapping
 from typing import Annotated, Literal, Self
 
 from pydantic import BaseModel, Field, model_validator
@@ -112,6 +113,7 @@ class WindowAccount(BaseModel):
 class Hold(BaseModel, frozen=True):
     before: QuotaWindow
     percent: float
+    observed_percent: float = 0
 
 
 class Reservation(BaseModel):
@@ -120,6 +122,7 @@ class Reservation(BaseModel):
     job_id: str
     floor: float
     windows: dict[str, Hold]
+    dispatched: bool = True
     ended_at: float | None = None
 
 
@@ -163,53 +166,142 @@ class QuotaLedger(BaseModel):
             else:
                 raise AdmissionDenied(f"quota window {label!r} changed before its previous reset")
             self.windows[label] = account
-            for reservation in settling.values():
-                self._settle(provider, label, account, reservation)
+            previous_usage = (
+                previous.observed.used_percent
+                if previous is not None and _same_window(provider, previous.observed, window)
+                else 0.0
+            )
+            credits = self._attribute(provider, label, window, max(0.0, window.used_percent - previous_usage), settling)
+            for key, reservation in settling.items():
+                self._settle(label, account, reservation, credits.get(key, 0.0))
             account.booked = max(account.booked, window.used_percent)
         self.observed_at = snapshot.observed_at
         for key in settling:
             del self.reservations[key]
 
-    def _settle(self, provider: ProviderRoute, label: str, account: WindowAccount, reservation: Reservation) -> None:
+    def _attribute(
+        self,
+        provider: ProviderRoute,
+        label: str,
+        window: QuotaWindow,
+        delta: float,
+        settling: Mapping[str, Reservation],
+    ) -> dict[str, float]:
+        """Assign a provider debit once, sharing a batch debit by its reservation sizes."""
+        start = window.resets_at - window.window_seconds
+        eligible = {
+            key: reservation
+            for key, reservation in self.reservations.items()
+            if reservation.dispatched and (reservation.ended_at is None or reservation.ended_at > start)
+        }
+        holds: dict[str, Hold] = {}
+        for key, reservation in eligible.items():
+            held = reservation.windows.get(label)
+            if held is None or not _same_window(provider, held.before, window):
+                held = Hold(before=window, percent=held.percent if held is not None else reservation.floor)
+            holds[key] = held
+            reservation.windows[label] = held
+
+        charged = holds.keys() & settling.keys()
+        credits = {key: holds[key].observed_percent for key in charged}
+        if not charged:
+            charged = set(holds)
+        total = sum(holds[key].percent for key in sorted(charged))
+        for key in charged:
+            held = holds[key]
+            observed_percent = held.observed_percent + delta * (held.percent / total)
+            eligible[key].windows[label] = held.model_copy(update={"observed_percent": observed_percent})
+        return credits
+
+    def _settle(self, label: str, account: WindowAccount, reservation: Reservation, credit: float) -> None:
         window = account.observed
         if reservation.ended_at is not None and reservation.ended_at <= window.resets_at - window.window_seconds:
             return
-        held = reservation.windows.get(label)
-        cost = held.percent if held is not None else reservation.floor
-        if held is not None and _same_window(provider, held.before, window):
-            delta = max(0.0, window.used_percent - held.before.used_percent)
-            estimates = self.estimates.setdefault(reservation.kind, {})
-            estimates[label] = max(delta, estimates.get(label, 0.0))
-            cost = max(cost, delta)
+        held = reservation.windows[label]
+        cost = max(held.percent, held.observed_percent)
+        estimates = self.estimates.setdefault(reservation.kind, {})
+        estimates[label] = max(held.observed_percent, estimates.get(label, 0.0))
         # Retain at least the reserved cost when the provider rounds or delays a debit.
-        account.booked += held.percent if held is not None else reservation.floor
+        account.booked += max(0.0, held.percent - credit)
         account.projects[reservation.repo] = account.projects.get(reservation.repo, 0.0) + cost
 
     def reserve(
-        self, call_id: str, *, job_id: str, repo: str, kind: str, policy: QuotaPolicy, share: float, now: float
+        self,
+        call_id: str,
+        *,
+        job_id: str,
+        repo: str,
+        kind: str,
+        policy: QuotaPolicy,
+        shares: Mapping[str, float],
+        waiting: Collection[str],
+        now: float,
     ) -> None:
+        holds = self.quote(repo, kind, policy, shares, waiting, now)
+        self.reservations[call_id] = Reservation(
+            repo=repo, job_id=job_id, kind=kind, floor=policy.initial_call_percent, windows=holds, dispatched=False
+        )
+
+    def _spend(self, label: str, account: WindowAccount) -> tuple[float, dict[str, float]]:
+        projects = account.projects.copy()
+        reserved = 0.0
+        for reservation in self.reservations.values():
+            hold = reservation.windows.get(label)
+            amount = hold.percent if hold is not None else reservation.floor
+            observed = hold.observed_percent if hold is not None else 0.0
+            reserved += max(0.0, amount - observed)
+            projects[reservation.repo] = projects.get(reservation.repo, 0.0) + max(amount, observed)
+        return account.booked + reserved, projects
+
+    def priority(self, repo: str, kind: str, policy: QuotaPolicy, share: float) -> float:
+        """The largest projected fraction of this project's share spent across its windows."""
+        return max(
+            (
+                (self._spend(label, account)[1].get(repo, 0.0) + self._estimate(kind, label, policy))
+                / policy.budget
+                / share
+                for label, account in self.windows.items()
+            ),
+            default=policy.initial_call_percent / policy.budget / share,
+        )
+
+    def _estimate(self, kind: str, label: str, policy: QuotaPolicy) -> float:
+        return max(policy.initial_call_percent, self.estimates.get(kind, {}).get(label, 0.0))
+
+    def quote(
+        self,
+        repo: str,
+        kind: str,
+        policy: QuotaPolicy,
+        shares: Mapping[str, float],
+        waiting: Collection[str],
+        now: float,
+    ) -> dict[str, Hold]:
+        share = shares.get(repo, 0.0)
+        if not share:
+            raise AdmissionDenied("project allocation is zero")
         holds: dict[str, Hold] = {}
         for label, account in self.windows.items():
             window = account.observed
-            estimate = max(policy.initial_call_percent, self.estimates.get(kind, {}).get(label, 0.0))
-            reserved = project_reserved = 0.0
-            for active in self.reservations.values():
-                held = active.windows.get(label)
-                amount = held.percent if held is not None else active.floor
-                reserved += amount
-                if active.repo == repo:
-                    project_reserved += amount
-            projected = account.booked + reserved + estimate
+            if window.resets_at <= now:
+                raise AdmissionDenied(f"quota window {label!r} has no current observation")
+            estimate = self._estimate(kind, label, policy)
+            booked, projects = self._spend(label, account)
+            projected = booked + estimate
             if projected > policy.budget:
                 raise AdmissionDenied(f"quota ceiling or interactive reserve reached for {label!r}")
             if projected > policy.budget * window.pace(now):
                 raise AdmissionDenied(f"quota pace would be exceeded for {label!r}")
-            if account.projects.get(repo, 0.0) + project_reserved + estimate > policy.budget * share:
-                raise AdmissionDenied(f"project allocation reached for {label!r}")
+            if projects.get(repo, 0.0) + estimate > policy.budget * share:
+                protected = sum(
+                    max(0.0, policy.budget * shares.get(other, 0.0) - projects.get(other, 0.0))
+                    for other in sorted(waiting)
+                    if other != repo
+                )
+                if projected + protected > policy.budget:
+                    raise AdmissionDenied(f"project allocation is protected for queued work in {label!r}")
             holds[label] = Hold(before=window, percent=estimate)
-        self.reservations[call_id] = Reservation(
-            repo=repo, job_id=job_id, kind=kind, floor=policy.initial_call_percent, windows=holds
-        )
+        return holds
 
 
 def _same_window(provider: ProviderRoute, previous: QuotaWindow, current: QuotaWindow) -> bool:

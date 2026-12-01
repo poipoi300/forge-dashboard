@@ -1963,6 +1963,26 @@ export interface paths {
         patch?: never;
         trace?: never;
     };
+    "/api/services/agents/actions/delegate-next-issue": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        /**
+         * Delegate next queued issue
+         * @description Use the sandboxed Claude subscription to start the next quota-admissible issue.
+         */
+        post: operations["agents_delegate_next_issue"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
     "/api/services/agents/actions/discard-branch": {
         parameters: {
             query?: never;
@@ -7271,7 +7291,7 @@ export interface components {
              * @description Actions allowed automatically when automation is enabled. All other actions require approval.
              * @default []
              */
-            automatic_actions: ("push" | "open-pull-request" | "merge-branch" | "create-issue" | "comment" | "close-issue" | "reopen-issue" | "set-labels" | "rerun-failed-jobs" | "queue-issue" | "review-branch" | "investigate-issue" | "apply-issue-triage" | "apply-high-severity")[];
+            automatic_actions: ("push" | "open-pull-request" | "merge-branch" | "create-issue" | "comment" | "close-issue" | "reopen-issue" | "set-labels" | "rerun-failed-jobs" | "queue-issue" | "dispatch-issue" | "review-branch" | "investigate-issue" | "apply-issue-triage" | "apply-high-severity")[];
             /**
              * Provider route
              * @description Provider account to use for this repository's automated model calls.
@@ -7279,8 +7299,8 @@ export interface components {
              */
             provider_route: "claude" | "codex" | "grok";
             /**
-             * Quota Weight
-             * @description Share of this provider's automation budget relative to other enabled repos.
+             * Quota allocation weight
+             * @description Relative to other enabled repositories on this provider. Zero disables automated model calls. Repositories with queued work can use idle allocation.
              * @default 1
              */
             quota_weight: number;
@@ -8264,7 +8284,7 @@ export interface components {
              * Reason
              * @enum {string}
              */
-            reason: "vouched" | "not-open" | "missing-label" | "labels-incomplete" | "timeline-incomplete" | "comments-incomplete" | "untrusted-voucher" | "untrusted-title-rename" | "untrusted-edit-after-vouch" | "unverified-edit-history" | "missing-pr-sha" | "pr-head-changed-after-vouch" | "unattested-pr-sha" | "provider-route-mismatch";
+            reason: "vouched" | "not-open" | "missing-label" | "labels-incomplete" | "timeline-incomplete" | "comments-incomplete" | "untrusted-voucher" | "untrusted-title-rename" | "untrusted-edit-after-vouch" | "unverified-edit-history" | "missing-pr-sha" | "pr-head-changed-after-vouch" | "unattested-pr-sha" | "provider-route-mismatch" | "quota-route-unavailable";
             /** Vouched By */
             vouched_by: string | null;
             /** Vouched At */
@@ -8304,7 +8324,7 @@ export interface components {
              * Reason
              * @enum {string}
              */
-            reason: "vouched" | "not-open" | "missing-label" | "labels-incomplete" | "timeline-incomplete" | "comments-incomplete" | "untrusted-voucher" | "untrusted-title-rename" | "untrusted-edit-after-vouch" | "unverified-edit-history" | "missing-pr-sha" | "pr-head-changed-after-vouch" | "unattested-pr-sha" | "provider-route-mismatch";
+            reason: "vouched" | "not-open" | "missing-label" | "labels-incomplete" | "timeline-incomplete" | "comments-incomplete" | "untrusted-voucher" | "untrusted-title-rename" | "untrusted-edit-after-vouch" | "unverified-edit-history" | "missing-pr-sha" | "pr-head-changed-after-vouch" | "unattested-pr-sha" | "provider-route-mismatch" | "quota-route-unavailable";
             /** Vouched By */
             vouched_by: string | null;
             /** Vouch Key */
@@ -11922,6 +11942,39 @@ export interface operations {
         requestBody: {
             content: {
                 "application/json": components["schemas"]["DelegateInput"];
+            };
+        };
+        responses: {
+            /** @description Successful Response */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["JobRef"];
+                };
+            };
+            /** @description Validation Error */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["HTTPValidationError"];
+                };
+            };
+        };
+    };
+    agents_delegate_next_issue: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["NoInput"];
             };
         };
         responses: {

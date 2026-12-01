@@ -9,7 +9,7 @@ import sys
 import threading
 import time
 from collections.abc import AsyncIterator, Awaitable, Callable
-from contextlib import aclosing
+from contextlib import aclosing, asynccontextmanager
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
 from typing import Literal, cast
@@ -28,7 +28,13 @@ from forge_dashboard.core.paths import DataPaths
 from forge_dashboard.core.runtime import Runtime
 from forge_dashboard.core.service import ActionError, JobRef, NoInput, ProjectRef
 from forge_dashboard.domain import claude_sessions, harness
-from forge_dashboard.domain.admission import SOURCES, ProviderRoute, QuotaPolicy, QuotaSnapshot, QuotaWindow
+from forge_dashboard.domain.admission import (
+    SOURCES,
+    ProviderRoute,
+    QuotaPolicy,
+    QuotaSnapshot,
+    QuotaWindow,
+)
 from forge_dashboard.domain.harness import HarnessConfig, RunKindSettings
 from forge_dashboard.domain.issue_lifecycle import CouncilProposal, IssueGeneration, IssueProposal, IssueStage
 from forge_dashboard.domain.vouch import ContentEdit, TimelineEvent, VouchSubject
@@ -39,6 +45,7 @@ from forge_dashboard.github.models import IssueRef
 from forge_dashboard.github.payloads import IssuePayload, RepoPayload
 from forge_dashboard.process import sandbox, tree
 from forge_dashboard.process.delegate_model import KEY_ENV
+from forge_dashboard.services.admission import NAMESPACE
 from forge_dashboard.services.agents import (
     AgentRun,
     AgentsConfig,
@@ -59,6 +66,7 @@ from forge_dashboard.services.automation import (
     AutomationService,
     ModelAdmissionError,
     ModelDispatch,
+    ModelQuotaUnavailable,
     RepoAutomationPolicy,
 )
 from forge_dashboard.services.checks import ChecksService
@@ -67,7 +75,7 @@ from forge_dashboard.services.git import GitService
 from forge_dashboard.services.github import GitHubService
 from forge_dashboard.services.jobs import JobContext, JobIdInput, JobOutcome, JobsService, JobStatus
 from forge_dashboard.services.manifests import ManifestsService
-from forge_dashboard.services.projects import ProjectsService
+from forge_dashboard.services.projects import ProjectRecord, ProjectsService
 from forge_dashboard.services.scheduler import SchedulerService
 
 
@@ -254,6 +262,8 @@ async def agents_env(
     git = GitService(runtime, projects, jobs)
     checks = ChecksService(runtime, projects, git, jobs, scheduler)
 
+    reset = time.time() + 1800
+
     async def quota_feed(provider: ProviderRoute) -> QuotaSnapshot:
         now = time.time()
         labels = ("5h", "7d") if provider == "claude" else ("codex/primary (300m)", "codex/secondary (10080m)")
@@ -261,8 +271,8 @@ async def agents_env(
             source=SOURCES[provider],
             observed_at=now,
             windows=(
-                QuotaWindow(label=labels[0], used_percent=2, resets_at=now + 1800, window_seconds=18000),
-                QuotaWindow(label=labels[1], used_percent=2, resets_at=now + 1800, window_seconds=604800),
+                QuotaWindow(label=labels[0], used_percent=2, resets_at=reset, window_seconds=18000),
+                QuotaWindow(label=labels[1], used_percent=2, resets_at=reset, window_seconds=604800),
             ),
         )
 
@@ -271,6 +281,7 @@ async def agents_env(
     agents = AgentsService(runtime, projects, jobs, checks, automation)
     github = FakeGitHub()
     agents.connect_github(github, github)
+    automation.connect_issue_queue(agents.quota_demand)
     runtime.register([jobs, scheduler, manifests, projects, git, checks, automation, agents, discovery])
     await runtime.open()
     await runtime.db.kv_put("config", "discovery", {"roots": [str(tmp_path / "none")]})
@@ -299,6 +310,39 @@ async def test_runs_outside_dashboard_worktrees_are_refused(
 
     await jobs.wait((await jobs.submit(kind="t", title="t", work=work)).job_id)
     assert errors and "only in dashboard worktrees" in errors[0]
+
+
+async def test_automation_rechecks_expired_quota_after_waiting_for_agent_slot(
+    agents_env: "AgentsEnv", monkeypatch: pytest.MonkeyPatch
+) -> None:
+    agents, _projects, _discovery, jobs, _github, runtime = agents_env
+    steps: list[str] = []
+    cwd = runtime.paths.worktrees / "quota-fixture"
+    cwd.mkdir()
+
+    @asynccontextmanager
+    async def model_call(*_args: object) -> AsyncIterator[ModelDispatch]:
+        fresh = bool(steps)
+        steps.append("fresh" if fresh else "expired")
+
+        async def confirm() -> None:
+            assert fresh
+            steps.append("confirmed")
+            raise ActionError("fixture stops before launching provider")
+
+        try:
+            yield ModelDispatch("claude", "unused", (), confirm, time.time() + (60 if fresh else -1))
+        finally:
+            steps.append("released")
+
+    async def work(context: JobContext) -> JobOutcome:
+        await agents.run_agent(context, kind="fork_sync", project_id="alpha", prompt="fixture", cwd=cwd)
+        return JobOutcome()
+
+    monkeypatch.setattr(agents, "_model_call", model_call)
+    job = await jobs.submit(kind="fixture", title="Fixture", work=work, automated=True)
+    assert (await jobs.wait(job.job_id)).error == "fixture stops before launching provider"
+    assert steps == ["expired", "released", "fresh", "confirmed", "released"]
 
 
 async def test_automated_delegation_cannot_use_an_unmetered_sandbox_route(
@@ -646,6 +690,133 @@ async def configure_issue_policy(runtime: Runtime, *, retries: int = 0, queue: b
     assert isinstance(automation, AutomationService)
     await automation.update_config(AutomationConfig(repositories=(policy,)))
     return policy
+
+
+async def test_queued_issue_dispatch_selects_severity_and_effort_and_charges_each_turn(
+    agents_env: AgentsEnv,
+    make_project: Callable[..., Path],
+    git: Git,
+    isolated_harness: None,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    agents, projects, discovery, jobs, github, runtime = agents_env
+    monkeypatch.setattr("forge_dashboard.services.automation.provider_executable", lambda _provider: "/fixture/claude")
+    prompts: list[str] = []
+
+    async def complete(_sandbox: sandbox.Sandbox, dispatch: ModelDispatch, *, model: str, prompt: str) -> str:
+        assert dispatch.provider == "claude" and model == "sonnet"
+        await dispatch.confirm()
+        prompts.append(prompt)
+        if '"output"' in prompt:
+            return '{"done":"Added the fixture file"}'
+        return json.dumps({"command": "printf 'fixed\n' > AGENT_WAS_HERE.md"})
+
+    agents.connect_issue_completion(complete)
+    repo = make_project("Alpha")
+    git(repo, "remote", "add", "origin", "https://github.com/o/r.git")
+    await discovery.add_project(PathInput(path=str(repo)))
+    other = make_project("Beta")
+    git(other, "remote", "add", "origin", "https://github.com/o/other.git")
+    await discovery.add_project(PathInput(path=str(other)))
+    policy = RepoAutomationPolicy(
+        repo="o/r",
+        owner="owner",
+        enabled=True,
+        provider_route="claude",
+        automatic_actions=("queue-issue", "dispatch-issue"),
+    )
+    automation = cast(AutomationService, runtime.services["automation"])
+    await automation.update_config(
+        AutomationConfig(repositories=(policy, policy.model_copy(update={"repo": "o/other"})))
+    )
+    github.author = "owner"
+    github.repo = "o/other"
+    await agents._sync_issue(projects.record("beta"), "o/other", 4)
+    github.repo = "o/r"
+    ledger = await automation.quota_ledger("claude")
+    for account in ledger.windows.values():
+        account.projects["o/other"] = 3
+    await runtime.db.kv_put(NAMESPACE, "claude", ledger.model_dump(mode="json"))
+    original_call = automation.model_call
+    denied = False
+
+    @asynccontextmanager
+    async def call_once_after_quota(
+        record: ProjectRecord, *, call_id: str, job_id: str, kind: str, expected_repo: str | None = None
+    ) -> AsyncIterator[ModelDispatch]:
+        nonlocal denied
+        if len(prompts) == 1 and not denied:
+            denied = True
+            raise ModelQuotaUnavailable("fixture quota pause", 409)
+        async with original_call(
+            record, call_id=call_id, job_id=job_id, kind=kind, expected_repo=expected_repo
+        ) as dispatch:
+            yield dispatch
+
+    monkeypatch.setattr(automation, "model_call", call_once_after_quota)
+    monkeypatch.setattr("forge_dashboard.services.agents.ISSUE_DISPATCH_PERIOD_S", 0)
+    for number, proposal in (
+        (1, IssueProposal(summary="Quick fix", disposition="triage", severity="medium", effort="small")),
+        (2, IssueProposal(summary="Larger fix", disposition="triage", severity="high", effort="large")),
+        (3, IssueProposal(summary="Small fix", disposition="triage", severity="high", effort="small")),
+    ):
+        ref = await agents.begin_issue_investigation("alpha", "o/r", number)
+        await agents.propose_issue("alpha", ref, proposal)
+        await agents.apply_issue_proposal("alpha", ref)
+        await agents._sync_issue(projects.record("alpha"), "o/r", number)
+    assert await agents.quota_demand("claude") == {"o/r", "o/other"}
+    git(other, "remote", "set-url", "origin", "https://github.com/o/moved.git")
+    assert await agents.quota_demand("claude") == {"o/r"}
+    git(other, "remote", "set-url", "origin", "https://github.com/o/other.git")
+    scheduler = cast(SchedulerService, runtime.services["scheduler"])
+    await scheduler.pause(NoInput())
+    await agents._schedule_issue()
+    assert not prompts
+    await scheduler.resume(NoInput())
+    first = await agents._schedule_issue()
+    assert first is not None
+    assert (await jobs.wait(first.job_id)).status is JobStatus.ATTENTION
+    [branch] = (await agents.branch_runs(BranchRunsInput(project_id="alpha"))).runs
+    assert branch.state is BranchRunState.READY
+    assert branch.issue_generation == IssueGeneration(repo="o/r", number=3, generation=1)
+    assert not (repo / "AGENT_WAS_HERE.md").exists()
+    ledger = await automation.quota_ledger("claude")
+    assert all(account.projects == {"o/other": 3, "o/r": 4} for account in ledger.windows.values())
+    assert len(prompts) == 2
+    assert denied
+    for number in (1, 2):
+        tracked = await agents.issue_store.get("o/r", number)
+        assert tracked is not None and tracked.lifecycle.stage is IssueStage.QUEUED
+        assert tracked.lifecycle.job_id is None
+
+    # The first job's two admissions change which project has the largest deficit.
+    github.repo = "o/other"
+    second = await agents.delegate_next_issue(NoInput())
+    assert (await jobs.wait(second.job_id)).status is JobStatus.ATTENTION
+    [next_branch] = (await agents.branch_runs(BranchRunsInput(project_id="beta"))).runs
+    assert next_branch.issue_generation == IssueGeneration(repo="o/other", number=4, generation=1)
+
+    github.repo = "o/r"
+    locked, released = asyncio.Event(), asyncio.Event()
+
+    async def hold_slot(context: JobContext) -> JobOutcome:
+        async with context.hold("agent"):
+            locked.set()
+            await released.wait()
+        return JobOutcome()
+
+    blocker = await jobs.submit(kind="fixture", title="Hold the agent slot", work=hold_slot)
+    await asyncio.wait_for(locked.wait(), 5)
+    try:
+        blocked = await agents.delegate_next_issue(NoInput())
+        await automation.update_config(
+            AutomationConfig(repositories=(policy.model_copy(update={"owner": "new-maintainer"}),))
+        )
+    finally:
+        released.set()
+    await jobs.wait(blocker.job_id)
+    assert (await jobs.wait(blocked.job_id)).error == "Issue #2 is no longer enabled for quota-backed dispatch"
+    assert len(prompts) == 4
 
 
 async def test_issue_branch_reaches_advisory_review_after_checks(

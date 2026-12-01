@@ -5,6 +5,7 @@ from __future__ import annotations
 from forge_dashboard.core.paths import DataPaths
 from forge_dashboard.core.runtime import Runtime
 from forge_dashboard.github.bridge import GitHubBridge
+from forge_dashboard.process.council_model import council_text
 from forge_dashboard.services.actions import ActionsService
 from forge_dashboard.services.agents import AgentsService
 from forge_dashboard.services.automation import AutomationService
@@ -49,6 +50,8 @@ def build_runtime(paths: DataPaths) -> Runtime:
     vouched = VouchedPickupService(runtime, projects, automation, github, agents)
     bridge = GitHubBridge(github)
     agents.connect_github(github, bridge, github)
+    agents.connect_issue_completion(council_text)
+    automation.connect_issue_queue(agents.quota_demand)
     github.add_snapshot_listener(agents.sync_issues)
     forks.connect_github(bridge.parent_clone_url)
     # Events starts first so its bus subscription records everything later services publish;

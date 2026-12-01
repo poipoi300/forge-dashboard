@@ -34,9 +34,10 @@ from forge_dashboard.github.fetch import RepoSnapshot
 from forge_dashboard.github.models import IssueRef
 from forge_dashboard.github.remote import origin_github_slug
 from forge_dashboard.services.agents import AgentsConfig, AgentsService, IssueAlreadyDispatched, provider_route_of
-from forge_dashboard.services.automation import AutomationService, RepoAutomationPolicy
+from forge_dashboard.services.automation import AutomationService, ModelAdmissionError, RepoAutomationPolicy
 from forge_dashboard.services.github import GitHubService
 from forge_dashboard.services.projects import ProjectRecord, ProjectsService
+from forge_dashboard.write_broker import automatic_invocation
 
 if TYPE_CHECKING:
     from forge_dashboard.core.runtime import Runtime
@@ -44,6 +45,9 @@ if TYPE_CHECKING:
 KV_NAMESPACE = "vouched_pickups"
 KV_DISPATCHED = "vouched_dispatched"
 MAX_RECORDS_SHOWN = 50
+QUOTA_ROUTE_UNAVAILABLE = (
+    "Automatic model calls require a quota-backed sandbox route. Use Scan vouched issues to run manually."
+)
 PickupStatus = Literal["dispatched", "skipped"]
 
 
@@ -150,7 +154,7 @@ def _dispatch_key(repo: str, number: int, vouch_key: str) -> str:
 
 def _is_transient_preflight_error(error: BaseException) -> bool:
     """Whether a pre-worktree failure is transient (network/rate-limit/cancellation) and safely retryable."""
-    if isinstance(error, (asyncio.CancelledError, UnavailableError, RateLimitedError, OSError)):
+    if isinstance(error, (asyncio.CancelledError, UnavailableError, RateLimitedError, OSError, ModelAdmissionError)):
         return True
     if isinstance(error.__cause__, (UnavailableError, RateLimitedError, OSError)):
         return True
@@ -203,10 +207,15 @@ class VouchedPickupService(Service[NoInput, VouchedState]):
             {"repo": repo.lower(), "number": number, "vouch_key": vouch_key, "status": "reserved", "at": time.time()},
         )
 
-    async def _record_dispatched_job(self, repo: str, number: int, vouch_key: str, job_id: str) -> None:
-        await self.runtime.db.kv_put(
+    async def _record_dispatched_job(self, repo: str, number: int, vouch_key: str, job_id: str) -> bool:
+        key = _dispatch_key(repo, number, vouch_key)
+        previous = await self.runtime.db.kv_get(KV_DISPATCHED, key)
+        if previous is None:
+            return False
+        return await self.runtime.db.kv_compare_and_set(
             KV_DISPATCHED,
-            _dispatch_key(repo, number, vouch_key),
+            key,
+            previous,
             {
                 "repo": repo.lower(),
                 "number": number,
@@ -276,6 +285,7 @@ class VouchedPickupService(Service[NoInput, VouchedState]):
         skipped = 0
         already = 0
         touched: list[VouchedPickupRecord] = []
+        automatic = not essential or automatic_invocation.get()
         for number in numbers:
             # Re-read the live policy before every item so a mid-scan disable or voucher removal applies immediately.
             policy = await self._automation.policy_for_project(record)
@@ -325,9 +335,16 @@ class VouchedPickupService(Service[NoInput, VouchedState]):
                     continue
 
                 active_route = self._agents.active_provider_route()
-                if active_route != policy.provider_route:
+                use_subscription = automatic and self._agents.config.uses_builtin_issue_model()
+                quota_unavailable = use_subscription and not self._agents.supports_issue_subscription(
+                    policy.provider_route
+                )
+                if active_route != policy.provider_route or quota_unavailable:
+                    reason: VouchReason = "quota-route-unavailable" if quota_unavailable else "provider-route-mismatch"
                     detail = (
-                        f"Repository requires provider route {policy.provider_route!r}, "
+                        QUOTA_ROUTE_UNAVAILABLE
+                        if quota_unavailable
+                        else f"Repository requires provider route {policy.provider_route!r}, "
                         f"but the configured harness serves {active_route or 'unknown'!r}."
                     )
                     entry = await self._record_skip(
@@ -335,7 +352,7 @@ class VouchedPickupService(Service[NoInput, VouchedState]):
                         policy.repo,
                         number,
                         subject.title,
-                        "provider-route-mismatch",
+                        reason,
                         detail,
                         vouched_by=verdict.vouched_by,
                         vouch_key=verdict.vouch_key,
@@ -348,7 +365,9 @@ class VouchedPickupService(Service[NoInput, VouchedState]):
                 # trigger duplicate execution of the same vouch event.
                 await self._reserve_dispatch(policy.repo, number, verdict.vouch_key)
                 try:
-                    job = await self._dispatch_verified(record, policy.repo, subject, verdict)
+                    job = await self._dispatch_verified(
+                        record, policy.repo, subject, verdict, automatic=automatic, use_subscription=use_subscription
+                    )
                 except IssueAlreadyDispatched:
                     await self._release_dispatch(policy.repo, number, verdict.vouch_key)
                     already += 1
@@ -356,7 +375,8 @@ class VouchedPickupService(Service[NoInput, VouchedState]):
                 except BaseException:
                     await self._release_dispatch(policy.repo, number, verdict.vouch_key)
                     raise
-                await self._record_dispatched_job(policy.repo, number, verdict.vouch_key, job.job_id)
+                if not await self._record_dispatched_job(policy.repo, number, verdict.vouch_key, job.job_id):
+                    continue
 
                 entry = VouchedPickupRecord(
                     repo=policy.repo,
@@ -396,15 +416,26 @@ class VouchedPickupService(Service[NoInput, VouchedState]):
         )
 
     async def _dispatch_verified(
-        self, record: ProjectRecord, expected_repo: str, subject: VouchSubject, verdict: VouchVerdict
+        self,
+        record: ProjectRecord,
+        expected_repo: str,
+        subject: VouchSubject,
+        verdict: VouchVerdict,
+        *,
+        automatic: bool,
+        use_subscription: bool,
     ) -> JobRef:
         instructions = render_vouched_instructions(subject, verdict)
         verified_subject: VouchSubject = subject
 
         def require_live_policy(config_snapshot: AgentsConfig) -> RepoAutomationPolicy:
+            if automatic and config_snapshot.uses_builtin_issue_model() != use_subscription:
+                raise ModelAdmissionError(QUOTA_ROUTE_UNAVAILABLE, status=409)
             live_policy = self._automation.policy_for_repo(expected_repo)
             if live_policy is None or not live_policy.allows_vouched_pickup():
                 raise ActionError(f"vouched auto-pickup was disabled for {expected_repo} while queued", status=409)
+            if use_subscription and not self._agents.supports_issue_subscription(live_policy.provider_route):
+                raise ModelAdmissionError(QUOTA_ROUTE_UNAVAILABLE, status=409)
             if provider_route_of(config_snapshot) != live_policy.provider_route:
                 raise ActionError(
                     f"harness route no longer matches policy route {live_policy.provider_route!r}", status=409
@@ -455,6 +486,7 @@ class VouchedPickupService(Service[NoInput, VouchedState]):
             subject,
             verdict.vouch_key,
             instructions=instructions,
+            use_subscription=use_subscription,
             before_start=revalidate_before_start,
             assert_still_allowed=assert_still_allowed,
             on_preflight_abort=on_preflight_abort,

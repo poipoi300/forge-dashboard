@@ -5,7 +5,7 @@ from __future__ import annotations
 import asyncio
 import sys
 import time
-from collections.abc import AsyncIterator, Awaitable, Callable
+from collections.abc import AsyncIterator, Awaitable, Callable, Mapping
 from pathlib import Path
 
 import pytest
@@ -23,7 +23,14 @@ from forge_dashboard.domain.admission import (
     QuotaWindow,
 )
 from forge_dashboard.process import tree
-from forge_dashboard.services.admission import NAMESPACE, ModelAdmission, provider_executable, refresh_usage
+from forge_dashboard.services.admission import (
+    NAMESPACE,
+    ModelAdmission,
+    QueuedCall,
+    _next_call,
+    provider_executable,
+    refresh_usage,
+)
 
 NOW = 1_800_000_000.0
 SHORT = NOW + 600
@@ -85,10 +92,18 @@ async def reserve(
     provider: ProviderRoute = "claude",
     kind: str = "fix",
     repo: str = REPO,
-    share: float = 1,
+    shares: Mapping[str, float] | None = None,
     policy: QuotaPolicy = POLICY,
 ) -> None:
-    await admission.reserve(provider, key, job_id=key, repo=repo, kind=kind, policy=policy, share=share)
+    await admission.reserve(
+        provider,
+        key,
+        job_id=key,
+        repo=repo,
+        kind=kind,
+        policy=policy,
+        shares=shares or {repo: 1},
+    )
 
 
 async def load(db: Database, provider: ProviderRoute = "claude") -> QuotaLedger:
@@ -138,18 +153,217 @@ async def test_concurrent_calls_cannot_spend_one_windows_headroom_twice(
 
 
 async def test_project_allocation_charges_each_kind_and_keeps_another_projects_share(db: Database) -> None:
-    feed = SimulatedFeed(claude())
-    admission = ModelAdmission(db, feed=feed.read, clock=feed.clock)
+    feed = SimulatedFeed(claude(short_used=0, weekly_used=0))
+    other = "team/other"
+    shares = {REPO: 0.25, other: 0.75}
     policy = QuotaPolicy(ceiling_percent=30, interactive_reserve_percent=2, initial_call_percent=2)
-    feed.snapshot = claude(short_used=0, weekly_used=0)
-    for kind in ("council", "composer", "review"):
-        await reserve(admission, kind, kind=kind, share=0.25, policy=policy)
-    with pytest.raises(AdmissionDenied, match="project allocation"):
-        await reserve(admission, "fix", share=0.25, policy=policy)
-    await reserve(admission, "other", repo="team/other", share=0.75, policy=policy)
+    entered, ready = asyncio.Event(), asyncio.Event()
+
+    async def delayed_feed(provider: ProviderRoute) -> QuotaSnapshot:
+        entered.set()
+        await ready.wait()
+        return await feed.read(provider)
+
+    admission = ModelAdmission(db, feed=delayed_feed, clock=feed.clock)
+    burst = [
+        asyncio.create_task(reserve(admission, str(i), kind=kind, shares=shares, policy=policy))
+        for i, kind in enumerate(("council", "composer", "review", "fix") * 4)
+    ]
+    await entered.wait()
+    other_jobs = [
+        asyncio.create_task(reserve(admission, f"other-{i}", repo=other, shares=shares, policy=policy))
+        for i in range(10)
+    ]
+    ready.set()
+    results = await asyncio.wait_for(asyncio.gather(*burst, *other_jobs, return_exceptions=True), timeout=5)
+    assert results[-10:] == [None] * 10
+    assert sum(result is None for result in results[:16]) == 3
+    assert all(result is None or isinstance(result, AdmissionDenied) for result in results)
     ledger = await load(db)
-    for label in ledger.windows:
-        assert sum(item.windows[label].percent for item in ledger.reservations.values()) <= policy.budget
+    assert {item.kind for item in ledger.reservations.values() if item.repo == REPO} == {
+        "council",
+        "composer",
+        "review",
+    }
+
+
+async def test_idle_allocation_can_be_borrowed_below_the_interactive_reserve(db: Database) -> None:
+    feed = SimulatedFeed(claude(short_used=0, weekly_used=0))
+    admission = ModelAdmission(db, feed=feed.read, clock=feed.clock)
+    shares = {REPO: 0.25, "team/idle": 0.75}
+    for index in range(38):
+        await reserve(admission, str(index), shares=shares)
+    with pytest.raises(AdmissionDenied, match="pace"):
+        await reserve(admission, "beyond-pace", shares=shares)
+    with pytest.raises(AdmissionDenied, match="allocation is zero"):
+        await reserve(admission, "disabled", shares=shares, repo="team/disabled")
+    ledger = await load(db)
+    assert sum(hold.windows["5h"].percent for hold in ledger.reservations.values()) == 76
+
+
+async def test_a_triage_burst_preserves_an_upstream_projects_share(db: Database) -> None:
+    feed = SimulatedFeed(claude(short_used=0, weekly_used=0))
+    admission = ModelAdmission(db, feed=feed.read, clock=feed.clock)
+    other = "team/issue-queued"
+    shares = {REPO: 0.25, other: 0.75}
+    policy = QuotaPolicy(ceiling_percent=30, interactive_reserve_percent=2, initial_call_percent=2)
+
+    async def upstream(_provider: ProviderRoute) -> set[str]:
+        return {other}
+
+    admission.queued_repos = upstream
+    for kind in ("council", "composer", "review"):
+        await reserve(admission, kind, kind=kind, shares=shares, policy=policy)
+    with pytest.raises(AdmissionDenied, match="allocation is protected"):
+        await reserve(admission, "more-triage", kind="council", shares=shares, policy=policy)
+    for index in range(10):
+        await reserve(admission, f"fix-{index}", repo=other, shares=shares, policy=policy)
+    ledger = await load(db)
+    assert sum(hold.windows["5h"].percent for hold in ledger.reservations.values() if hold.repo == other) == 20
+
+
+@pytest.mark.parametrize("observe_while_active", [False, True])
+async def test_overlapping_calls_share_one_provider_debit(db: Database, observe_while_active: bool) -> None:
+    other = "team/other"
+    shares = {REPO: 0.5, other: 0.5}
+    feed = SimulatedFeed(claude(short_used=0, weekly_used=0))
+    admission = ModelAdmission(db, feed=feed.read, clock=feed.clock)
+    ledger = QuotaLedger(estimates={"fix": dict.fromkeys(("5h", "7d", "7d-Fable"), 6)})
+    await db.kv_put(NAMESPACE, "claude", ledger.model_dump(mode="json"))
+    await reserve(admission, "council", kind="council", shares=shares)
+    await reserve(admission, "fix", repo=other, shares=shares)
+    await admission.start_call("claude", "council")
+    await admission.start_call("claude", "fix")
+    if observe_while_active:
+        feed.now += 1
+        feed.snapshot = claude(now=feed.now, short_used=8, weekly_used=8)
+        observed = await admission.refresh_ledger("claude", POLICY)
+        narrow = QuotaPolicy(ceiling_percent=14, interactive_reserve_percent=2, initial_call_percent=2)
+        assert observed.quote(REPO, "council", narrow, shares, (), feed.now)["5h"].percent == 2
+    await admission.finish("claude", "council")
+    await admission.finish("claude", "fix")
+    feed.now += 1
+    feed.snapshot = claude(now=feed.now, short_used=8, weekly_used=8)
+
+    ledger = await admission.refresh_ledger("claude", POLICY)
+    assert not ledger.reservations
+    assert ledger.windows["5h"].projects == {REPO: 2, other: 6}
+    assert ledger.windows["5h"].booked == 8
+    assert ledger.estimates["fix"]["5h"] == 6 and ledger.estimates["council"]["5h"] == 2
+
+
+async def test_cancelling_the_selected_call_wakes_the_next_waiter(db: Database) -> None:
+    other = "team/other"
+    shares = {REPO: 0.25, other: 0.75}
+    first_feed, choose, selected_feed = asyncio.Event(), asyncio.Event(), asyncio.Event()
+    feed_reads = 0
+
+    async def feed(_provider: ProviderRoute) -> QuotaSnapshot:
+        nonlocal feed_reads
+        feed_reads += 1
+        if feed_reads == 1:
+            first_feed.set()
+            await choose.wait()
+        elif feed_reads == 2:
+            selected_feed.set()
+            await asyncio.Future[None]()
+        return claude(short_used=0, weekly_used=0)
+
+    admission = ModelAdmission(db, feed=feed, clock=lambda: NOW)
+    first = asyncio.create_task(reserve(admission, "first", shares=shares))
+    await first_feed.wait()
+    selected = asyncio.create_task(reserve(admission, "selected", shares=shares, repo=other))
+    choose.set()
+    try:
+        await asyncio.wait_for(selected_feed.wait(), 5)
+        selected.cancel()
+        with pytest.raises(asyncio.CancelledError):
+            await selected
+        await asyncio.wait_for(first, 5)
+    finally:
+        first.cancel()
+        selected.cancel()
+    assert set((await load(db)).reservations) == {"first"}
+
+
+def test_weighted_mix_tracks_shares_across_independent_resets() -> None:
+    other = "team/other"
+    shares = {REPO: 0.60, other: 0.40}
+    policy = QuotaPolicy(ceiling_percent=90, interactive_reserve_percent=10, initial_call_percent=1)
+    durations = {"5h": 100, "7d": 250}
+    windows = dict.fromkeys(durations, 0)
+    usage = dict.fromkeys(durations, 0)
+    costs = {"council": 1, "composer": 2, "review": 1, "fix": 3}
+    ledger = QuotaLedger(estimates={kind: dict.fromkeys(durations, cost) for kind, cost in costs.items()})
+    serial = 0
+    completed = dict.fromkeys(durations, 0)
+    kind_index = dict.fromkeys(shares, 0)
+    kinds = tuple(costs)
+    used_kinds: set[str] = set()
+
+    def observe(step: int, serial: int) -> float:
+        now = NOW + step + serial / 1000
+        snapshot = QuotaSnapshot(
+            source=SOURCES["claude"],
+            observed_at=now,
+            windows=tuple(
+                window(label, usage[label], NOW + (windows[label] + 1) * seconds, seconds)
+                for label, seconds in durations.items()
+            ),
+        )
+        ledger.reconcile(snapshot, "claude", policy, now)
+        return now
+
+    for step in range(5, 501, 5):
+        for label, duration in durations.items():
+            if step % duration == 0:
+                spend = ledger.windows[label].projects
+                total = sum(spend.values())
+                assert total > 0
+                # A whole call is indivisible. Allow one largest call's cost per completed window.
+                assert spend[REPO] == pytest.approx(shares[REPO] * total, abs=max(costs.values()))
+                completed[label] += 1
+                windows[label] += 1
+                usage[label] = 0
+        now = observe(step, serial)
+        # Both projects remain backlogged with a recurring mix of triage, reviews and fixes.
+        while True:
+            waiting = {repo: QueuedCall(repo, kinds[kind_index[repo] % len(kinds)]) for repo in shares}
+            eligible = {}
+            for key, call in waiting.items():
+                try:
+                    ledger.quote(call.repo, call.kind, policy, shares, shares.keys(), now)
+                except AdmissionDenied:
+                    continue
+                eligible[key] = call
+            if not eligible:
+                break
+            selected = _next_call(ledger, eligible, policy, shares, set(shares), now)
+            assert selected is not None
+            call = eligible[selected]
+            used_kinds.add(call.kind)
+            kind_index[call.repo] += 1
+            call_id = str(serial)
+            ledger.reserve(
+                call_id,
+                job_id=call_id,
+                repo=call.repo,
+                kind=call.kind,
+                policy=policy,
+                shares=shares,
+                waiting=shares.keys(),
+                now=now,
+            )
+            ledger.reservations[call_id].dispatched = True
+            ledger.reservations[call_id].ended_at = now + 0.0001
+            for label in usage:
+                usage[label] += costs[call.kind]
+                assert usage[label] <= policy.ceiling_percent - policy.interactive_reserve_percent
+            serial += 1
+            now = observe(step, serial)
+
+    assert completed == {"5h": 5, "7d": 2}
+    assert used_kinds == costs.keys()
 
 
 async def test_next_post_call_observation_trains_each_window_and_keeps_largest_delta(db: Database) -> None:
@@ -305,16 +519,20 @@ async def test_restart_preserves_holds_until_a_new_observation(db: Database) -> 
     feed = SimulatedFeed(claude())
     before = ModelAdmission(db, feed=feed.read, clock=feed.clock)
     await reserve(before, "interrupted")
+    await before.start_call("claude", "interrupted")
+    await reserve(before, "never-launched")
     await reserve(before, "live")
-    await db.execute(
-        "INSERT INTO jobs (id, kind, title, status, created_at, ended_at, log_path) VALUES (?, ?, ?, ?, ?, ?, ?)",
-        ("interrupted", "test", "test", "failed", NOW, NOW + 1, "test.log"),
-    )
+    for interrupted in ("interrupted", "never-launched"):
+        await db.execute(
+            "INSERT INTO jobs (id, kind, title, status, created_at, ended_at, log_path) VALUES (?, ?, ?, ?, ?, ?, ?)",
+            (interrupted, "test", "test", "failed", NOW, NOW + 1, "test.log"),
+        )
 
     feed.now = NOW + 2
     restarted = ModelAdmission(db, feed=feed.read, clock=feed.clock)
     await restarted.recover()
     holds = (await load(db)).reservations
+    assert "never-launched" not in holds
     assert holds["interrupted"].ended_at == feed.now
     assert holds["live"].ended_at is None
 
@@ -332,6 +550,7 @@ async def test_recovery_keeps_the_reservation_while_an_orphan_harness_can_spend(
     original = ModelAdmission(db, feed=feed.read, clock=feed.clock)
     with original.lease("orphan") as pass_fds:
         await reserve(original, "orphan")
+        await original.start_call("claude", "orphan")
         process = await tree.spawn(
             [sys.executable, "-c", "import time; time.sleep(30)"],
             tmp_path,

@@ -18,6 +18,7 @@ import asyncio
 import contextlib
 import json
 import shutil
+import sys
 import tempfile
 import time
 import uuid
@@ -45,6 +46,7 @@ from forge_dashboard.core.service import ActionError, JobRef, NoInput, ProjectRe
 from forge_dashboard.core.tasks import repeat
 from forge_dashboard.core.ui import ui
 from forge_dashboard.domain import claude_sessions, harness
+from forge_dashboard.domain.admission import AdmissionDenied, ProviderRoute
 from forge_dashboard.domain.agent_issue import REPORT_INSTRUCTIONS, AgentIssueReport
 from forge_dashboard.domain.claude_sessions import ClaudeProcess, ClaudeSession
 from forge_dashboard.domain.harness import HarnessConfig, RunKind, RunKinds, RunResult
@@ -62,9 +64,14 @@ from forge_dashboard.github.models import IssueRef
 from forge_dashboard.github.payloads import display_issue_body
 from forge_dashboard.github.remote import origin_github_slug
 from forge_dashboard.process import tree
-from forge_dashboard.process.delegate_model import DelegateModel
+from forge_dashboard.process.delegate_model import DelegateModel, run_subscription_issue
 from forge_dashboard.process.sandbox import PROMPT, Sandbox
-from forge_dashboard.services.automation import AutomationService, ModelAdmissionError, ModelDispatch
+from forge_dashboard.services.automation import (
+    AutomationService,
+    ModelAdmissionError,
+    ModelDispatch,
+    ModelQuotaUnavailable,
+)
 from forge_dashboard.services.checks import ChecksService
 from forge_dashboard.services.issue_council import IssueCouncil
 from forge_dashboard.services.issue_lifecycle import (
@@ -76,6 +83,7 @@ from forge_dashboard.services.issue_lifecycle import (
 )
 from forge_dashboard.services.jobs import JobContext, JobOutcome, JobsService, JobStatus
 from forge_dashboard.services.projects import ProjectListener, ProjectRecord, ProjectsService
+from forge_dashboard.services.scheduler import SchedulerService
 from forge_dashboard.write_broker import write_scope
 
 if TYPE_CHECKING:
@@ -83,6 +91,7 @@ if TYPE_CHECKING:
 
 INSIGHT_REFRESH_S = 30
 TRANSCRIPT_BATCH_S = 0.2
+ISSUE_DISPATCH_PERIOD_S = 60
 
 AgentOutcomeName = Literal["succeeded", "failed", "cancelled", "timeout", "harness-missing"]
 
@@ -92,6 +101,11 @@ class Delegation:
     sandbox: Sandbox
     harness: HarnessConfig
     model: DelegateModel | None
+    subscription_repo: str | None = None
+
+
+class IssueCompletion(Protocol):
+    async def __call__(self, sandbox: Sandbox, dispatch: ModelDispatch, /, *, model: str, prompt: str) -> str: ...
 
 
 class IssueBrief(BaseModel):
@@ -184,6 +198,9 @@ class AgentsConfig(BaseModel):
             widget="path-dir", advanced=True, help="Claude Code transcripts; defaults to ~/.claude/projects."
         ),
     )
+
+    def uses_builtin_issue_model(self) -> bool:
+        return self.harness == HarnessConfig()
 
 
 class ProjectInsight(BaseModel):
@@ -402,10 +419,12 @@ class AgentsService(Service[AgentsConfig, AgentsState], ProjectListener):
         self._automation = automation
         self._issue_store: IssueLifecycleStore | None = None
         self._council: IssueCouncil | None = None
+        self._issue_completion: IssueCompletion | None = None
         self._issues: IssueSource | None = None
         self._pulls: PullRequestOpener | None = None
         self._issue_reports: AgentIssueSubmitter | None = None
         self._insight_task: asyncio.Task[None] | None = None
+        self._issue_dispatch_task: asyncio.Task[None] | None = None
         self._index = claude_sessions.TranscriptIndex()
         self._branch_work: BranchWork | None = None
         self._branch_actions: WeakValueDictionary[int, asyncio.Lock] = WeakValueDictionary()
@@ -419,6 +438,17 @@ class AgentsService(Service[AgentsConfig, AgentsState], ProjectListener):
         self._council = IssueCouncil(issues, self._issue_store, self._jobs, self._automation)
         self._pulls = pulls
         self._issue_reports = issue_reports
+
+    def connect_issue_completion(self, complete: IssueCompletion) -> None:
+        self._issue_completion = complete
+
+    def supports_issue_subscription(self, provider: ProviderRoute) -> bool:
+        return (
+            provider == "claude"
+            and self._issue_completion is not None
+            and sys.platform == "linux"
+            and shutil.which("bwrap") is not None
+        )
 
     @property
     def issue_store(self) -> IssueLifecycleStore:
@@ -451,13 +481,24 @@ class AgentsService(Service[AgentsConfig, AgentsState], ProjectListener):
         self._insight_task = asyncio.create_task(
             repeat(self._insight_once, lambda: INSIGHT_REFRESH_S, label="agent insight"), name="agents-insight"
         )
+        if self.supports_issue_subscription("claude"):
+            self._issue_dispatch_task = asyncio.create_task(
+                repeat(
+                    self._schedule_issue,
+                    lambda: ISSUE_DISPATCH_PERIOD_S,
+                    label="issue dispatch",
+                    first_run_after_s=ISSUE_DISPATCH_PERIOD_S,
+                ),
+                name="issue-dispatch",
+            )
 
     @override
     async def stop(self) -> None:
-        if self._insight_task is not None:
-            self._insight_task.cancel()
-            with contextlib.suppress(asyncio.CancelledError):
-                await self._insight_task
+        for task in (self._insight_task, self._issue_dispatch_task):
+            if task is not None:
+                task.cancel()
+                with contextlib.suppress(asyncio.CancelledError):
+                    await task
 
     @override
     async def on_config_changed(self, previous: AgentsConfig) -> None:
@@ -550,7 +591,8 @@ class AgentsService(Service[AgentsConfig, AgentsState], ProjectListener):
         self._check_isolated(cwd)
         if kind == "delegate" and delegation is None:
             raise ActionError("Issue delegation requires Bubblewrap", status=409)
-        if context.automated and delegation is not None:
+        subscription_repo = delegation.subscription_repo if delegation is not None else None
+        if context.automated and delegation is not None and subscription_repo is None:
             raise ModelAdmissionError("automated issue delegation requires a quota-backed sandbox route", status=409)
         cfg = config_snapshot if config_snapshot is not None else self.config
         settings = getattr(cfg.kinds, kind)
@@ -559,6 +601,7 @@ class AgentsService(Service[AgentsConfig, AgentsState], ProjectListener):
         transcript_path = self.runtime.paths.transcripts / f"{run_id}.jsonl"
         prompt_path = self.runtime.paths.transcripts / f"{run_id}.prompt.md"
         model = delegation.model if delegation else None
+        subscription_model = (settings.model or "sonnet") if subscription_repo is not None else None
 
         async def start_manual(on_line: Callable[[str], None]) -> tree.CompletedRun:
             if delegation is None:
@@ -568,6 +611,52 @@ class AgentsService(Service[AgentsConfig, AgentsState], ProjectListener):
                     await before_spawn()
                 return await tree.stream(
                     argv, cwd, tree.minimal_env(), on_line, timeout_s=settings.timeout_s, stdin=stdin
+                )
+            if subscription_repo is not None and subscription_model is not None:
+                automation = self._automation
+                complete = self._issue_completion
+                if automation is None or complete is None or project_id is None:
+                    raise ModelAdmissionError("no quota-backed sandbox route for issue delegation", 409)
+                project = self._projects.record(project_id)
+
+                async def turn(message: str) -> str:
+                    while True:
+                        if before_spawn is not None:
+                            await before_spawn()
+                        call_id = f"{run_id}-{uuid.uuid4().hex[:6]}"
+                        try:
+                            async with (
+                                context.hold("agent"),
+                                automation.model_call(
+                                    project,
+                                    call_id=call_id,
+                                    job_id=context.job_id,
+                                    kind="issue_fix",
+                                    expected_repo=subscription_repo,
+                                ) as dispatch,
+                            ):
+                                if dispatch.provider != "claude":
+                                    raise ModelAdmissionError(
+                                        "issue delegation requires the sandboxed Claude route", 409
+                                    )
+                                if before_spawn is not None:
+                                    await before_spawn()
+                                return await complete(
+                                    delegation.sandbox, dispatch, model=subscription_model, prompt=message
+                                )
+                        except ModelQuotaUnavailable as error:
+                            context.log(f"waiting for issue quota: {error.message}")
+                            await asyncio.sleep(ISSUE_DISPATCH_PERIOD_S)
+
+                return await run_subscription_issue(
+                    delegation.sandbox,
+                    cwd,
+                    prompt,
+                    on_line,
+                    model=subscription_model,
+                    max_turns=settings.max_turns or 30,
+                    timeout_s=settings.timeout_s,
+                    complete=turn,
                 )
             if model is not None:
                 if before_spawn is not None:
@@ -592,11 +681,22 @@ class AgentsService(Service[AgentsConfig, AgentsState], ProjectListener):
             kind=kind,
             project_id=project_id,
             started_at=time.time(),
-            model=model.model if model else settings.model,
+            model=model.model if model else subscription_model or settings.model,
             transcript_path=str(transcript_path),
         )
         slot: AbstractAsyncContextManager[None] = context.hold("agent") if hold_agent_slot else contextlib.nullcontext()
-        async with slot, self._model_call(context, project_id, kind, run_id) as dispatch:
+        permit = (
+            contextlib.nullcontext()
+            if subscription_repo is not None
+            else self._model_call(context, project_id, kind, run_id)
+        )
+        async with contextlib.AsyncExitStack() as slot_stack, contextlib.AsyncExitStack() as permit_stack:
+            dispatch = await permit_stack.enter_async_context(permit)
+            await slot_stack.enter_async_context(slot)
+            if dispatch is not None and time.time() >= dispatch.valid_until:
+                # A busy agent slot can outlast the observation selected while this call was queued.
+                await permit_stack.aclose()
+                dispatch = await permit_stack.enter_async_context(self._model_call(context, project_id, kind, run_id))
             provider = dispatch.provider if dispatch is not None else review_route
 
             async def start(on_line: Callable[[str], None]) -> tree.CompletedRun:
@@ -761,19 +861,22 @@ class AgentsService(Service[AgentsConfig, AgentsState], ProjectListener):
         """Wrap the work on a branch run so that an error or a cancellation never leaves it `running`."""
         return self.branch_work.guarded(run, repo, on_change=self._branch_changed)
 
-    def _delegation_for(self, sandbox: Sandbox, config: AgentsConfig) -> Delegation:
+    def _delegation_for(
+        self, sandbox: Sandbox, config: AgentsConfig, *, subscription_repo: str | None = None
+    ) -> Delegation:
         harness_cfg = config.harness
         settings = config.kinds.delegate
         model = None
-        if harness_cfg == HarnessConfig():
+        if config.uses_builtin_issue_model():
             defaults = RunKinds().delegate
             tool_settings = {"permission_mode", "allowed_tools", "disallowed_tools"}
             if settings.model_dump(include=tool_settings) != defaults.model_dump(include=tool_settings):
                 raise ActionError(
                     "Custom issue tool and permission settings require an offline custom harness", status=409
                 )
-            model = DelegateModel.require(model=settings.model, max_turns=settings.max_turns)
-        return Delegation(sandbox, harness_cfg, model)
+            if subscription_repo is None:
+                model = DelegateModel.require(model=settings.model, max_turns=settings.max_turns)
+        return Delegation(sandbox, harness_cfg, model, subscription_repo)
 
     async def branch_flow(
         self,
@@ -809,7 +912,11 @@ class AgentsService(Service[AgentsConfig, AgentsState], ProjectListener):
                         if before_start is not None:
                             await before_start(config_snapshot)
                         active_delegation = (
-                            self._delegation_for(delegation.sandbox, config_snapshot) if delegation else None
+                            self._delegation_for(
+                                delegation.sandbox, config_snapshot, subscription_repo=delegation.subscription_repo
+                            )
+                            if delegation
+                            else None
                         )
                         git_env = await gitops.without_project_code(record.path) if active_delegation else None
                         base_branch = await base_branch_of(record, env=git_env)
@@ -851,7 +958,12 @@ class AgentsService(Service[AgentsConfig, AgentsState], ProjectListener):
                     raise
 
         return await self._jobs.submit(
-            kind=f"agents.{kind}", title=title, work=work, project_id=record.id, resources=[f"repo:{record.id}"]
+            kind=f"agents.{kind}",
+            title=title,
+            work=work,
+            project_id=record.id,
+            resources=[f"repo:{record.id}"],
+            automated=delegation is not None and delegation.subscription_repo is not None,
         )
 
     async def _implement_branch(
@@ -875,9 +987,14 @@ class AgentsService(Service[AgentsConfig, AgentsState], ProjectListener):
         retry_prompt = ""
         git_env = await gitops.without_project_code(worktree) if delegation else None
         while True:
-            async with context.hold("agent"):
+            metered_issue = delegation is not None and delegation.subscription_repo is not None
+            async with contextlib.nullcontext() if metered_issue else context.hold("agent"):
                 config = self.config
-                active = self._delegation_for(delegation.sandbox, config) if delegation else None
+                active = (
+                    self._delegation_for(delegation.sandbox, config, subscription_repo=delegation.subscription_repo)
+                    if delegation
+                    else None
+                )
                 if before_start is not None and run.agent_attempts:
                     await before_start(config)
                 if ref is not None:
@@ -1321,6 +1438,153 @@ class AgentsService(Service[AgentsConfig, AgentsState], ProjectListener):
             tracked = await self.issue_store.triage(tracked)
             return await self._queue_issue(record, tracked, live, request.instructions)
 
+    async def _queued_owner_issues(self, repo: str, *, idle_only: bool = False) -> list[IssueLifecycle]:
+        tracked_issues = await self.issue_store.list(repo)
+        if idle_only and any(
+            tracked.lifecycle.job_id and self._jobs.is_active(tracked.lifecycle.job_id) for tracked in tracked_issues
+        ):
+            return []
+        return [
+            tracked.lifecycle
+            for tracked in tracked_issues
+            if tracked.evidence.open
+            and tracked.lifecycle.stage is IssueStage.QUEUED
+            and tracked.lifecycle.approval == "owner"
+            and tracked.lifecycle.job_id is None
+        ]
+
+    async def quota_demand(self, provider: ProviderRoute) -> set[str]:
+        """Include work waiting upstream of the admission queue."""
+        automation = self._automation
+        if automation is None:
+            return set()
+        waiting_projects = self._jobs.queued_model_projects()
+        subscription_ready = self.supports_issue_subscription(provider)
+        queued_repos = {
+            policy.repo
+            for policy in automation.config.repositories
+            if subscription_ready
+            and policy.provider_route == provider
+            and policy.quota_weight
+            and policy.allows_automatic("queue-issue")
+            and await self._queued_owner_issues(policy.repo)
+        }
+        repos = set()
+        for record in self._projects.records():
+            if record.id not in waiting_projects and not queued_repos:
+                continue
+            policy = await automation.policy_for_project(record)
+            if (
+                policy is not None
+                and policy.provider_route == provider
+                and policy.enabled
+                and (record.id in waiting_projects or policy.repo in queued_repos)
+            ):
+                repos.add(policy.repo)
+        return repos
+
+    async def _next_queued_issue(self, *, automatic: bool) -> tuple[ProjectRecord, IssueGeneration] | None:
+        automation = self._automation
+        if automation is None or not self.supports_issue_subscription("claude"):
+            return None
+        config = automation.config
+        shares = config.shares_for("claude")
+        eligible = {
+            policy.repo
+            for policy in config.repositories
+            if shares.get(policy.repo)
+            and policy.allows_automatic("queue-issue")
+            and (not automatic or policy.allows_automatic("dispatch-issue"))
+        }
+        queued = {
+            repo: issues
+            for repo in sorted(eligible)
+            if (issues := await self._queued_owner_issues(repo, idle_only=True))
+        }
+        if not queued:
+            return None
+        projects: dict[str, ProjectRecord] = {}
+        for record in sorted(self._projects.records(), key=lambda project: project.id):
+            policy = await automation.policy_for_project(record)
+            if policy is not None and policy.repo in queued:
+                projects.setdefault(policy.repo, record)
+        if not projects:
+            return None
+
+        ledger = await automation.quota_ledger("claude")
+        quota = config.quota_for("claude")
+        demand = await self.quota_demand("claude")
+        now = time.time()
+        candidates: list[tuple[float, str, ProjectRecord, IssueGeneration]] = []
+        for repo, record in projects.items():
+            try:
+                ledger.quote(repo, "issue_fix", quota, shares, demand, now)
+            except AdmissionDenied:
+                continue
+            issue = min(queued[repo], key=IssueLifecycle.scheduling_priority)
+            score = ledger.priority(repo, "issue_fix", quota, shares[repo])
+            candidates.append((score, repo, record, issue.ref))
+        if not candidates:
+            raise ModelAdmissionError("The queued issues are waiting for quota", 409)
+        if automation.config is not config:
+            raise ActionError("Automation settings changed while selecting a queued issue", 409)
+        _, _, record, ref = min(candidates, key=lambda candidate: candidate[:2])
+        return record, ref
+
+    @action(title="Delegate next queued issue", long_running=True, confirm=True)
+    async def delegate_next_issue(self, _request: NoInput) -> JobRef:
+        """Use the sandboxed Claude subscription to start the next quota-admissible issue."""
+        self.issue_store.require_maintainer()
+        job = await self._dispatch_next_issue(automatic=False)
+        if job is None:
+            raise ActionError("No approved issues are waiting on the sandboxed Claude route", 409)
+        return job
+
+    async def _schedule_issue(self) -> JobRef | None:
+        if not self._projects.state.loaded:
+            return None
+        scheduler = self.runtime.services.get("scheduler")
+        if isinstance(scheduler, SchedulerService) and scheduler.config.paused:
+            return None
+        try:
+            return await self._dispatch_next_issue(automatic=True)
+        except ActionError as error:
+            self.runtime.log.debug("Queued issue dispatch deferred: %s", error.message)
+            return None
+
+    async def _dispatch_next_issue(self, *, automatic: bool) -> JobRef | None:
+        selected = await self._next_queued_issue(automatic=automatic)
+        if selected is None:
+            return None
+        record, ref = selected
+
+        async with self.issue_store.observe(record.id, ref.number, repo=ref.repo) as (tracked, live):
+            self.issue_store.require_generation(tracked, ref)
+            self.issue_store.require_stage(tracked, IssueStage.QUEUED)
+            if tracked.lifecycle.approval != "owner" or tracked.lifecycle.job_id is not None:
+                raise ActionError(f"Issue #{ref.number} is no longer available in the queue", 409)
+            if not await self.issue_store.owner_may_queue(ref.repo, live):
+                await self.issue_store.set_stage(tracked, IssueStage.TRIAGED, approval=None)
+                raise ActionError(f"Issue #{ref.number} is no longer approved for dispatch", 409)
+            approving_owner = (live.author or "").lower()
+
+            def require_account(_config: AgentsConfig) -> None:
+                policy = self._automation.policy_for_repo(ref.repo) if self._automation else None
+                if (
+                    policy is None
+                    or policy.owner != approving_owner
+                    or policy.provider_route != "claude"
+                    or not policy.quota_weight
+                    or not policy.allows_automatic("queue-issue")
+                    or (automatic and not policy.allows_automatic("dispatch-issue"))
+                ):
+                    raise ActionError(f"Issue #{ref.number} is no longer enabled for quota-backed dispatch", 409)
+
+            require_account(self.config)
+            return await self._queue_issue(
+                record, tracked, live, None, use_subscription=True, assert_still_allowed=require_account
+            )
+
     async def delegate_verified_issue(
         self,
         record: ProjectRecord,
@@ -1329,6 +1593,7 @@ class AgentsService(Service[AgentsConfig, AgentsState], ProjectListener):
         vouch_key: str,
         *,
         instructions: str,
+        use_subscription: bool = False,
         before_start: Callable[[AgentsConfig], Awaitable[None]],
         assert_still_allowed: Callable[[AgentsConfig], None],
         on_preflight_abort: Callable[[BaseException], Awaitable[None]],
@@ -1348,6 +1613,7 @@ class AgentsService(Service[AgentsConfig, AgentsState], ProjectListener):
                 issue,
                 instructions,
                 vouch_key=vouch_key,
+                use_subscription=use_subscription,
                 before_start=before_start,
                 assert_still_allowed=assert_still_allowed,
                 on_preflight_abort=on_preflight_abort,
@@ -1361,6 +1627,7 @@ class AgentsService(Service[AgentsConfig, AgentsState], ProjectListener):
         instructions: str | None,
         *,
         vouch_key: str | None = None,
+        use_subscription: bool = False,
         before_start: Callable[[AgentsConfig], Awaitable[None]] | None = None,
         assert_still_allowed: Callable[[AgentsConfig], None] | None = None,
         on_preflight_abort: Callable[[BaseException], Awaitable[None]] | None = None,
@@ -1370,9 +1637,12 @@ class AgentsService(Service[AgentsConfig, AgentsState], ProjectListener):
         if not tracked.evidence.open:
             raise ActionError(f"Issue #{snapshot.number} is closed on GitHub", 409)
         sandbox = await Sandbox.require()
-        delegation = self._delegation_for(sandbox, self.config)
+        subscription_repo = tracked.lifecycle.ref.repo if use_subscription else None
+        delegation = self._delegation_for(sandbox, self.config, subscription_repo=subscription_repo)
         issue = IssueBrief(number=snapshot.number, title=snapshot.title, body=snapshot.body, url=snapshot.html_url)
-        approval = "vouch" if vouch_key is not None else "maintainer"
+        approval = (
+            "vouch" if vouch_key is not None else (tracked.lifecycle.approval if use_subscription else "maintainer")
+        )
         queued = await store.set_stage(
             tracked,
             IssueStage.QUEUED,

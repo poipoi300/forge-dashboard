@@ -45,6 +45,7 @@ VouchReason = Literal[
     "pr-head-changed-after-vouch",
     "unattested-pr-sha",
     "provider-route-mismatch",
+    "quota-route-unavailable",
 ]
 
 

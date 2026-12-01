@@ -46,7 +46,7 @@ from forge_dashboard.services.jobs import JobContext, JobOutcome, JobsService, J
 from forge_dashboard.services.manifests import ManifestsService
 from forge_dashboard.services.projects import ProjectsService
 from forge_dashboard.services.scheduler import SchedulerService
-from forge_dashboard.services.vouched import PickupsInput, VouchedPickupService
+from forge_dashboard.services.vouched import KV_DISPATCHED, PickupsInput, VouchedPickupService
 
 ORIGIN = datetime(2026, 11, 25, 12, 0, tzinfo=UTC)
 SLUG = "team/widget"
@@ -844,6 +844,45 @@ argv = ["/usr/bin/python3", "-c", {json.dumps(probe_check_code)}]
     second_scan = await vouched_env.vouched.scan(ProjectRef(project_id="widget"))
     assert (second_scan.dispatched, second_scan.already_dispatched) == (0, 1)
     assert len((await vouched_env.agents.branch_runs(BranchRunsInput(project_id="widget"))).runs) == 1
+
+
+@respx.mock
+async def test_background_pickup_skips_unmetered_model_transport(
+    vouched_env: VouchedEnv, make_project: Callable[..., Path], git: Git, respx_mock: respx.MockRouter
+) -> None:
+    repo = make_project("Widget")
+    git(repo, "remote", "add", "origin", f"{REPO_URL}.git")
+    issue = _issue_rest_payload(9, "Approved issue", labels=["vouched"])
+    _install_github_mocks(
+        respx_mock,
+        listed_issues=[issue],
+        subject_for=lambda number, _is_pr: _vouch_gql_node(number, "Approved issue"),
+    )
+    await vouched_env.automation.update_config(
+        AutomationConfig(repositories=(make_policy(enabled=True, provider_route="claude"),))
+    )
+    await vouched_env.agents.update_config(
+        vouched_env.agents.config.model_copy(update={"harness": HarnessConfig(), "harness_route": "claude"})
+    )
+    await vouched_env.discovery.add_project(PathInput(path=str(repo)))
+
+    await vouched_env.github.refresh("widget")
+
+    await wait_for(lambda: len(vouched_env.vouched.state.records) == 1)
+    [record] = (await vouched_env.vouched.pickups(PickupsInput(project_id="widget"))).records
+    assert record.reason == "quota-route-unavailable"
+    assert record.status == "skipped" and record.job_id is None
+    assert await vouched_env.runtime.db.kv_all(KV_DISPATCHED) == {}
+    assert (await vouched_env.agents.branch_runs(BranchRunsInput(project_id="widget"))).runs == []
+
+
+async def test_pickup_receipt_cannot_recreate_an_early_released_vouch(vouched_env: VouchedEnv) -> None:
+    vouched = vouched_env.vouched
+    await vouched._reserve_dispatch(SLUG, 9, "event:fixture")
+    await vouched._release_dispatch(SLUG, 9, "event:fixture")
+
+    assert not await vouched._record_dispatched_job(SLUG, 9, "event:fixture", "aborted-job")
+    assert not await vouched._is_dispatched(SLUG, 9, "event:fixture")
 
 
 @respx.mock

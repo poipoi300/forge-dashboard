@@ -4170,6 +4170,48 @@
         }
       }
     },
+    "/api/services/agents/actions/delegate-next-issue": {
+      "post": {
+        "tags": [
+          "agents"
+        ],
+        "summary": "Delegate next queued issue",
+        "description": "Use the sandboxed Claude subscription to start the next quota-admissible issue.",
+        "operationId": "agents_delegate_next_issue",
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/NoInput"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "description": "Successful Response",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/JobRef"
+                }
+              }
+            }
+          },
+          "422": {
+            "description": "Validation Error",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
     "/api/services/agents/actions/discard-branch": {
       "post": {
         "tags": [
@@ -20881,6 +20923,7 @@
                 "set-labels",
                 "rerun-failed-jobs",
                 "queue-issue",
+                "dispatch-issue",
                 "review-branch",
                 "investigate-issue",
                 "apply-issue-triage",
@@ -20893,6 +20936,7 @@
                   "close-issue": "Close issue",
                   "comment": "Comment",
                   "create-issue": "Create issue",
+                  "dispatch-issue": "Start queued issue fixes",
                   "investigate-issue": "Investigate issues with Council",
                   "merge-branch": "Merge branch",
                   "open-pull-request": "Open pull request",
@@ -20930,9 +20974,12 @@
           "quota_weight": {
             "type": "integer",
             "minimum": 0.0,
-            "title": "Quota Weight",
-            "description": "Share of this provider's automation budget relative to other enabled repos.",
-            "default": 1
+            "title": "Quota allocation weight",
+            "description": "Relative to other enabled repositories on this provider. Zero disables automated model calls. Repositories with queued work can use idle allocation.",
+            "default": 1,
+            "x-ui": {
+              "widget": "slider"
+            }
           },
           "issue_check_retries": {
             "type": "integer",
@@ -24243,7 +24290,8 @@
               "missing-pr-sha",
               "pr-head-changed-after-vouch",
               "unattested-pr-sha",
-              "provider-route-mismatch"
+              "provider-route-mismatch",
+              "quota-route-unavailable"
             ],
             "title": "Reason"
           },
@@ -24366,7 +24414,8 @@
               "missing-pr-sha",
               "pr-head-changed-after-vouch",
               "unattested-pr-sha",
-              "provider-route-mismatch"
+              "provider-route-mismatch",
+              "quota-route-unavailable"
             ],
             "title": "Reason",
             "x-ui": {

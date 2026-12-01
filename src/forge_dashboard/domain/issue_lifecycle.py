@@ -70,6 +70,16 @@ class IssueLifecycle(BaseModel):
     attempts: int = 0
     failure: str | None = None
 
+    def scheduling_priority(self) -> tuple[int, int, int]:
+        """Rank higher severity and smaller effort first within a repository."""
+        severity = self.proposal.severity if self.proposal else None
+        effort = self.proposal.effort if self.proposal else None
+        return (
+            -("low", "medium", "high", "critical").index(severity or "medium"),
+            ("small", "medium", "large").index(effort or "medium"),
+            self.ref.number,
+        )
+
 
 class IssueEvidence(BaseModel, frozen=True):
     """Identity and audit records rather than an updatedAt timestamp or content hash."""

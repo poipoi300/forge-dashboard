@@ -23790,6 +23790,45 @@
         "query": false
       },
       {
+        "id": "delegate-next-issue",
+        "title": "Delegate next queued issue",
+        "description": "Use the sandboxed Claude subscription to start the next quota-admissible issue.",
+        "input_schema": {
+          "description": "Input of an action that takes no parameters.",
+          "properties": {},
+          "title": "NoInput",
+          "type": "object"
+        },
+        "output_schema": {
+          "description": "Handle to a long-running action; progress is reported by the jobs service.",
+          "properties": {
+            "job_id": {
+              "title": "Job Id",
+              "type": "string"
+            },
+            "kind": {
+              "title": "Kind",
+              "type": "string"
+            },
+            "title": {
+              "title": "Title",
+              "type": "string"
+            }
+          },
+          "required": [
+            "job_id",
+            "kind",
+            "title"
+          ],
+          "title": "JobRef",
+          "type": "object"
+        },
+        "long_running": true,
+        "danger": false,
+        "confirm": true,
+        "query": false
+      },
+      {
         "id": "discard-branch",
         "title": "Discard",
         "description": "Remove the worktree and delete the branch.",
@@ -35187,6 +35226,7 @@
                   "set-labels",
                   "rerun-failed-jobs",
                   "queue-issue",
+                  "dispatch-issue",
                   "review-branch",
                   "investigate-issue",
                   "apply-issue-triage",
@@ -35200,6 +35240,7 @@
                     "close-issue": "Close issue",
                     "comment": "Comment",
                     "create-issue": "Create issue",
+                    "dispatch-issue": "Start queued issue fixes",
                     "investigate-issue": "Investigate issues with Council",
                     "merge-branch": "Merge branch",
                     "open-pull-request": "Open pull request",
@@ -35234,10 +35275,13 @@
             },
             "quota_weight": {
               "default": 1,
-              "description": "Share of this provider's automation budget relative to other enabled repos.",
+              "description": "Relative to other enabled repositories on this provider. Zero disables automated model calls. Repositories with queued work can use idle allocation.",
               "minimum": 0,
-              "title": "Quota Weight",
-              "type": "integer"
+              "title": "Quota allocation weight",
+              "type": "integer",
+              "x-ui": {
+                "widget": "slider"
+              }
             },
             "issue_check_retries": {
               "default": 0,
@@ -35435,7 +35479,8 @@
                 "missing-pr-sha",
                 "pr-head-changed-after-vouch",
                 "unattested-pr-sha",
-                "provider-route-mismatch"
+                "provider-route-mismatch",
+                "quota-route-unavailable"
               ],
               "title": "Reason",
               "type": "string",
@@ -35729,7 +35774,8 @@
                     "missing-pr-sha",
                     "pr-head-changed-after-vouch",
                     "unattested-pr-sha",
-                    "provider-route-mismatch"
+                    "provider-route-mismatch",
+                    "quota-route-unavailable"
                   ],
                   "title": "Reason",
                   "type": "string"
@@ -36032,7 +36078,8 @@
                     "missing-pr-sha",
                     "pr-head-changed-after-vouch",
                     "unattested-pr-sha",
-                    "provider-route-mismatch"
+                    "provider-route-mismatch",
+                    "quota-route-unavailable"
                   ],
                   "title": "Reason",
                   "type": "string"
@@ -36233,7 +36280,8 @@
                     "missing-pr-sha",
                     "pr-head-changed-after-vouch",
                     "unattested-pr-sha",
-                    "provider-route-mismatch"
+                    "provider-route-mismatch",
+                    "quota-route-unavailable"
                   ],
                   "title": "Reason",
                   "type": "string",
@@ -36422,7 +36470,8 @@
                     "missing-pr-sha",
                     "pr-head-changed-after-vouch",
                     "unattested-pr-sha",
-                    "provider-route-mismatch"
+                    "provider-route-mismatch",
+                    "quota-route-unavailable"
                   ],
                   "title": "Reason",
                   "type": "string",
@@ -36640,7 +36689,8 @@
                 "missing-pr-sha",
                 "pr-head-changed-after-vouch",
                 "unattested-pr-sha",
-                "provider-route-mismatch"
+                "provider-route-mismatch",
+                "quota-route-unavailable"
               ],
               "title": "Reason",
               "type": "string"

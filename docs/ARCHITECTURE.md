@@ -189,20 +189,26 @@ to their section.
   native CLI with its default local login. Each reported window, including
   model-scoped limits, must have current data and room below the even
   pace line. The line reaches the configured ceiling minus the interactive
-  reserve at reset. Enabled repositories sharing an account divide that
-  amount by their configured quota weights.
-  Automated issue delegation requires a quota-backed sandbox route.
+  reserve at reset. The quota allocation sliders in Automation settings
+  divide that budget among enabled repositories on each account. A zero
+  weight disables automated model calls for that repository. Admission
+  favors the repository whose next call would use the smallest fraction
+  of its allocation in its most constrained window. A queued call can
+  borrow idle allocation after preserving the remaining shares of other
+  repositories with approved issues, automated jobs waiting on resources,
+  or model calls in the admission queue. The ceiling and pace line still
+  apply to every call.
 - **Reservations survive restart.** The quota ledger stores the before
   observation and reservation in SQLite before launch. The first
   accepted post-call observation settles an ended or interrupted call.
   On POSIX the launched process inherits a file lock, so recovery can
   recognize a still-running harness after a dashboard crash.
-  The largest observed increase for a call type is its future estimate,
-  bounded below by the configured minimum. Overlapping calls and
-  interactive usage can contribute to that increase. The ledger charges
-  at least the reserve when a feed rounds or delays usage. Limits govern
-  dashboard dispatch using these estimates, and provider usage is shared
-  with interactive sessions.
+  Each observed increase is attributed once. When several calls settle
+  together, the ledger divides the increase by their reservation sizes.
+  The largest attributed increase for a call type is its future estimate,
+  bounded below by the configured minimum. Interactive usage can also
+  contribute to the observed increase. The ledger charges at least the
+  reservation when a feed rounds or delays usage.
 - **Issue approval belongs to a local generation.** The ledger uses the
   canonical GitHub repository and issue number. GitHub edit IDs and timeline
   events record changes even when an issue returns to its earlier text or
@@ -210,7 +216,17 @@ to their section.
   delegation confirmation. Manual approval and verified vouches share one
   dispatch slot. The `queue-issue` policy also queues maintainers' own issues
   for delegation, excluding issues created through the dashboard write
-  broker. Maintainers can dispatch those queued issues in the Issues tab.
+  broker. Maintainers can dispatch a specific issue in the Issues tab.
+  The **Delegate next queued issue** action and the opt-in **Start queued
+  issue fixes** policy use the same quota scheduler. It takes the highest
+  severity and smallest effort issue in each eligible repository, with
+  issue number as the tiebreaker, then picks the repository with the largest
+  deficit against its quota allocation. Unassessed issues receive medium
+  severity and effort. The scheduled path honors the Scheduler pause.
+  Queued fixes use a Claude subscription on Linux. Each model turn runs
+  in a tool-free sandbox and takes a separate quota reservation. The
+  dashboard executes returned commands in the offline worktree sandbox
+  and keeps the resulting branch for review.
   The `issue_check_retries` repository setting limits extra implementation
   attempts on the same worktree after check failures. The branch can land
   only after checks pass and the generation is still current. A local
@@ -253,7 +269,10 @@ to their section.
   authorization synchronously after GitHub awaits, before worktree creation,
   and immediately before harness spawn), runs inside Bubblewrap isolation with
   `gitops.without_project_code` (including credential-helper lockdown), and
-  lands strictly on local worktree review branches.
+  lands strictly on local worktree review branches. Background pickup can
+  run a custom offline harness or use the sandboxed Claude subscription
+  with quota admission. Explicit **Scan vouched issues** can use the
+  separately billed built-in API model.
 
 ## Projects, launch, and logs
 

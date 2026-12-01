@@ -308,6 +308,11 @@ async def test_disabling_automation_during_refresh_prevents_dispatch(
         policy = RepoAutomationPolicy(repo="team/widget", owner="maintainer", enabled=True, provider_route="claude")
         await service.update_config(AutomationConfig(repositories=(policy,)))
 
+        async def unexpected_dispatch(*_args: object) -> None:
+            pytest.fail("recorded dispatch before validating the live automation policy")
+
+        monkeypatch.setattr(service._admission, "start_call", unexpected_dispatch)
+
         async def dispatch() -> None:
             async with service.model_call(project_at(checkout), call_id="call", job_id="job", kind="fix") as permit:
                 await permit.confirm()
