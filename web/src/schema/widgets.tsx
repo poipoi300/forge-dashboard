@@ -18,7 +18,7 @@ import { Switch } from "@/components/ui/switch";
 import { Textarea } from "@/components/ui/textarea";
 import { cn } from "@/lib/utils";
 import { describeCron } from "./cron";
-import { enumLabel, type Field, hints, type JsonSchema, resolve } from "./schema";
+import { enumLabel, type Field, hints, type JsonSchema, labelOf, resolve } from "./schema";
 
 export interface WidgetProps {
   field: Field;
@@ -89,12 +89,13 @@ export function NumberWidget({ field, value, onChange, id }: WidgetProps) {
 
 export function SliderWidget({ field, value, onChange, id }: WidgetProps) {
   const min = field.ui.min ?? field.schema.minimum ?? 0;
-  const max = field.ui.max ?? field.schema.maximum ?? 100;
   const current = typeof value === "number" ? value : min;
+  const max = field.ui.max ?? field.schema.maximum ?? Math.max(100, current);
   return (
     <div className="flex items-center gap-3" data-widget="slider">
       <Slider
         id={id}
+        thumbLabel={labelOf(field.name, field.schema)}
         min={min}
         max={max}
         step={field.ui.step ?? 1}
@@ -102,7 +103,7 @@ export function SliderWidget({ field, value, onChange, id }: WidgetProps) {
         onValueChange={([next]) => onChange(next ?? min)}
         className="max-w-64"
       />
-      <span className="figures w-8 text-right text-sm">{current}</span>
+      <span className="figures min-w-8 text-right text-sm">{current}</span>
     </div>
   );
 }
