@@ -387,6 +387,7 @@ async def run(
     timeout_s: float | None = None,
     stdin: bytes | None = None,
     output_limit: int | None = None,
+    pass_fds: tuple[int, ...] = (),
 ) -> CompletedRun:
     """Run a command to completion with separate stdout and stderr.
 
@@ -397,7 +398,7 @@ async def run(
         ExecutableNotFoundError: when argv[0] does not resolve.
     """
     started = time.monotonic()
-    owned = await spawn(argv, cwd, env, stdin=stdin, merge_stderr=False)
+    owned = await spawn(argv, cwd, env, stdin=stdin, merge_stderr=False, pass_fds=pass_fds)
     communicate = asyncio.ensure_future(_read_both(owned.process, output_limit))
     timed_out = False
     try:
