@@ -8070,6 +8070,13 @@
           },
           "provider": {
             "type": "string",
+            "enum": [
+              "claude",
+              "codex",
+              "grok",
+              "opencode",
+              "custom"
+            ],
             "title": "Provider",
             "default": "claude",
             "x-ui": {

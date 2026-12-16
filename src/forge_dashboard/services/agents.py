@@ -155,7 +155,7 @@ class AgentRunRecord(BaseModel):
     id: str = Field(json_schema_extra=ui(format="code", hidden=True))
     job_id: str = Field(json_schema_extra=ui(hidden=True))
     kind: str = Field(json_schema_extra=ui(format="badge"))
-    provider: str = Field("claude", json_schema_extra=ui(format="badge"))
+    provider: HarnessProvider = Field("claude", json_schema_extra=ui(format="badge"))
     project_id: str | None = Field(None, json_schema_extra=ui(short_label="project"))
     started_at: float = Field(json_schema_extra=ui(format="relative-time", short_label="started"))
     ended_at: float | None = Field(None, json_schema_extra=ui(format="relative-time", hidden=True))

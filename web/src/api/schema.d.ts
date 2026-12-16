@@ -3688,8 +3688,9 @@ export interface components {
             /**
              * Provider
              * @default claude
+             * @enum {string}
              */
-            provider: string;
+            provider: "claude" | "codex" | "grok" | "opencode" | "custom";
             /** Project Id */
             project_id: string | null;
             /** Started At */

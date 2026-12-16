@@ -19,7 +19,7 @@ import httpx
 import psutil
 import pytest
 from conftest import MANIFEST, Git, write_hook
-from pydantic import JsonValue
+from pydantic import JsonValue, ValidationError
 from respx import MockRouter
 from test_github_service import issue_json
 from testing_support import FAKE_HARNESS, fake_harness_config, wait_for
@@ -50,6 +50,7 @@ from forge_dashboard.process.delegate_model import KEY_ENV
 from forge_dashboard.services.admission import NAMESPACE
 from forge_dashboard.services.agents import (
     AgentRun,
+    AgentRunRecord,
     AgentsConfig,
     AgentsService,
     BranchRunInput,
@@ -1818,6 +1819,14 @@ def test_provider_route_prefers_the_explicit_route_then_the_adapter_then_the_cus
     config: AgentsConfig, route: str | None
 ) -> None:
     assert provider_route_of(config) == route
+
+
+def test_agent_runs_record_only_providers_the_dashboard_runs() -> None:
+    fields = {"id": "r", "job_id": "j", "kind": "update-deps", "started_at": 0.0, "transcript_path": "t.jsonl"}
+    assert AgentRunRecord.model_validate({**fields, "provider": "opencode"}).provider == "opencode"
+    for provider in ("t3", ""):
+        with pytest.raises(ValidationError):
+            AgentRunRecord.model_validate({**fields, "provider": provider})
 
 
 async def test_codex_adapter_refuses_unenforceable_tool_restrictions_before_launch(

@@ -21761,6 +21761,13 @@
             },
             "provider": {
               "default": "claude",
+              "enum": [
+                "claude",
+                "codex",
+                "grok",
+                "opencode",
+                "custom"
+              ],
               "title": "Provider",
               "type": "string",
               "x-ui": {
@@ -26022,6 +26029,13 @@
                 },
                 "provider": {
                   "default": "claude",
+                  "enum": [
+                    "claude",
+                    "codex",
+                    "grok",
+                    "opencode",
+                    "custom"
+                  ],
                   "title": "Provider",
                   "type": "string",
                   "x-ui": {
