@@ -70,7 +70,8 @@ def path_is_within(candidate: str, root: Path) -> bool:
         resolved = path.resolve()
     except (OSError, ValueError):
         return False
-    return resolved == root.resolve() or root.resolve() in resolved.parents
+    resolved_root = root.resolve()
+    return resolved == resolved_root or resolved_root in resolved.parents
 
 
 def _system_listeners() -> list[Listener] | None:

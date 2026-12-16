@@ -14,7 +14,7 @@ import os
 import shutil
 import sqlite3
 import tempfile
-from collections.abc import Iterable, Iterator, Sequence
+from collections.abc import Callable, Iterable, Iterator, Sequence
 from contextlib import closing, contextmanager
 from dataclasses import dataclass
 from datetime import UTC, datetime
@@ -358,6 +358,22 @@ def _parse_codex_file(path: Path) -> AgentSession | None:
     )
 
 
+def _inside(project_path: Path) -> Callable[[str], bool]:
+    """`path_is_within(cwd, project_path)`, resolving each distinct cwd once.
+
+    Stores hold thousands of sessions from a few dozen directories, and resolving a path costs a system call per
+    component, so one scan per project resolves directories rather than sessions.
+    """
+    verdicts: dict[str, bool] = {}
+
+    def inside(cwd: str) -> bool:
+        if cwd not in verdicts:
+            verdicts[cwd] = path_is_within(cwd, project_path)
+        return verdicts[cwd]
+
+    return inside
+
+
 def codex_sessions_for_project(
     codex_dir: Path, project_path: Path, *, index: AgentSessionIndex = DEFAULT_INDEX
 ) -> list[AgentSession]:
@@ -365,9 +381,10 @@ def codex_sessions_for_project(
     if not codex_dir.is_dir():
         return []
     found: list[AgentSession] = []
+    inside = _inside(project_path)
     for path in sorted(codex_dir.rglob("*.jsonl")):
         cwd = index.codex_cwd(path)
-        if cwd is None or not path_is_within(cwd, project_path):
+        if cwd is None or not inside(cwd):
             continue
         session = index.codex_session(path)
         if session is not None:
@@ -526,7 +543,8 @@ def opencode_sessions_for_project(
     db_path: Path, project_path: Path, *, index: AgentSessionIndex = DEFAULT_INDEX
 ) -> list[AgentSession]:
     """OpenCode sessions recorded in `opencode.db` whose directory lies inside `project_path`."""
-    found = [s for s in index.opencode_all(db_path) if s.cwd is not None and path_is_within(s.cwd, project_path)]
+    inside = _inside(project_path)
+    found = [s for s in index.opencode_all(db_path) if s.cwd is not None and inside(s.cwd)]
     return sorted(found, key=lambda s: (-s.end, s.id))
 
 
@@ -574,7 +592,8 @@ def t3_sessions_for_project(
     db_path: Path, project_path: Path, *, index: AgentSessionIndex = DEFAULT_INDEX
 ) -> list[AgentSession]:
     """T3 Code threads from `statev2.sqlite` belonging to `project_path` (excluding deleted threads)."""
-    found = [s for s in index.t3_all(db_path) if s.cwd is not None and path_is_within(s.cwd, project_path)]
+    inside = _inside(project_path)
+    found = [s for s in index.t3_all(db_path) if s.cwd is not None and inside(s.cwd)]
     return sorted(found, key=lambda s: (-s.end, s.id))
 
 

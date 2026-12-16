@@ -26,6 +26,7 @@ from forge_dashboard.domain.agent_sessions import (
     t3_sessions_for_project,
 )
 from forge_dashboard.domain.claude_sessions import encode_project_path
+from forge_dashboard.process.ports import path_is_within
 
 
 @pytest.fixture
@@ -428,6 +429,54 @@ def test_combined_sessions_merge_every_provider_newest_first(tmp_path: Path, pro
     )
     found = sessions_for_project(sources, project, index=AgentSessionIndex())
     assert [(s.provider, s.id) for s in found] == [("t3", "thr-1"), ("codex", "cx-1"), ("claude", "cl-1")]
+
+
+def test_a_project_scan_resolves_each_session_directory_once(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path, project: Path
+) -> None:
+    other = tmp_path / "work" / "other"
+    other.mkdir()
+    codex_dir = tmp_path / "codex"
+    opencode_db = tmp_path / "opencode.db"
+    t3_db = tmp_path / "t3.sqlite"
+    for idx in range(6):
+        cwd = project if idx % 2 else other
+        _write_codex_rollout(codex_dir / f"rollout-{idx}.jsonl", f"cx-{idx}", cwd, "work", include_wrapper=False)
+    _write_opencode_db(
+        opencode_db, [(f"oc-{idx}", str(project if idx % 2 else other), "work", 1, 2, 1, None) for idx in range(6)]
+    )
+    _write_t3_db(
+        t3_db,
+        [
+            (
+                f"thr-{idx}",
+                str(project if idx % 2 else other),
+                "work",
+                "2026-11-28T10:00:00Z",
+                "2026-11-28T10:05:00Z",
+                1,
+                None,
+            )
+            for idx in range(6)
+        ],
+    )
+    checked: list[str] = []
+
+    def counting(candidate: str, root: Path) -> bool:
+        checked.append(candidate)
+        return path_is_within(candidate, root)
+
+    monkeypatch.setattr("forge_dashboard.domain.agent_sessions.path_is_within", counting)
+    index = AgentSessionIndex()
+
+    for scan, store in (
+        (agent_sessions.codex_sessions_for_project, codex_dir),
+        (agent_sessions.opencode_sessions_for_project, opencode_db),
+        (agent_sessions.t3_sessions_for_project, t3_db),
+    ):
+        checked.clear()
+        assert len(scan(store, project, index=index)) == 3
+        assert sorted(checked) == sorted([str(other), str(project)])
 
 
 @pytest.mark.parametrize(
