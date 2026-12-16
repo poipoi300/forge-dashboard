@@ -1,5 +1,6 @@
 """The GitHub client: ETag caching, rate-limit accounting and gating, error mapping, pagination, writes, GraphQL."""
 
+import contextlib
 import math
 import time
 from collections.abc import AsyncIterator, Iterator
@@ -22,7 +23,7 @@ from forge_dashboard.github.client import (
     UnavailableError,
     UnexpectedResponseError,
 )
-from forge_dashboard.github.fetch import fetch_pulls
+from forge_dashboard.github.fetch import PULL_PAGES, fetch_pulls
 from forge_dashboard.github.payloads import IssuePayload, RepoPayload
 
 # Not a credential: a marker that must never show up in output.
@@ -206,6 +207,26 @@ async def test_the_reserve_follows_the_configured_fraction(github: respx.MockRou
     with pytest.raises(RateLimitedError):
         await client.get_json("/widgets/1")
     assert route.call_count == 2
+
+
+async def test_background_headroom_counts_the_requests_left_above_the_reserve(
+    github: respx.MockRouter, client: GitHubClient
+) -> None:
+    assert client.background_headroom() is None
+    github.get("/widgets/1").respond(200, json={}, headers=rate_headers(remaining=10, limit=60))
+    github.get("/widgets/2").respond(200, json={}, headers=rate_headers(remaining=4, limit=60))
+    github.get("/widgets/3").respond(200, json={}, headers=rate_headers(remaining=0, limit=60, reset_in_s=-1))
+    await client.get_json("/widgets/1")
+    assert client.background_headroom() == 4
+    assert client.background_headroom("graphql") is None
+    await client.get_json("/widgets/2", essential=True)
+    assert client.background_headroom() == 0
+    await client.get_json("/widgets/3", essential=True)
+    assert client.background_headroom() is None
+    client.reserve_fraction = 0.5
+    github.get("/widgets/4").respond(200, json={}, headers=rate_headers(remaining=4040, limit=5000))
+    await client.get_json("/widgets/4")
+    assert client.background_headroom() == 1540
 
 
 async def test_polling_resumes_once_the_window_has_reset(github: respx.MockRouter, client: GitHubClient) -> None:
@@ -428,21 +449,108 @@ async def test_graphql_answers_that_are_not_objects_are_rejected(github: respx.M
 
 # --- live ---
 
+HELLO_WORLD = "octocat/Hello-World"
+# Background requests the smoke test spends at most: the repository, one page of
+# issues, and up to `PULL_PAGES` pages of pull requests (`check_limit=0` adds none).
+LIVE_SMOKE_REQUESTS = 2 + PULL_PAGES
+
+
+async def open_live_client(database: Database) -> GitHubClient:
+    """An unauthenticated client; skips when GitHub is unreachable or the smoke test cannot finish above the reserve."""
+    live = GitHubClient(database, ANONYMOUS)
+    try:
+        await live.get_json("/rate_limit", essential=True)  # free: does not count against the limit
+    except UnavailableError:
+        await live.aclose()
+        pytest.skip("GitHub is not reachable")
+    headroom = live.background_headroom()
+    if headroom is not None and headroom < LIVE_SMOKE_REQUESTS:
+        await live.aclose()
+        pytest.skip(f"the rate limit allows {headroom} of the {LIVE_SMOKE_REQUESTS} requests needed above the reserve")
+    return live
+
+
+async def smoke_public_repository(live: GitHubClient) -> None:
+    repo = await live.get_model(f"/repos/{HELLO_WORLD}", RepoPayload)
+    assert (repo.full_name, repo.private, repo.fork) == (HELLO_WORLD, False, False)
+    assert repo.html_url == f"https://github.com/{HELLO_WORLD}" and repo.default_branch
+    issues = await live.get_pages(f"/repos/{HELLO_WORLD}/issues", IssuePayload, {"state": "open"}, max_pages=1)
+    assert all(issue.number > 0 and issue.title for issue in issues.items)
+    pulls = await fetch_pulls(live, HELLO_WORLD, "open", limit=5, check_limit=0)
+    assert all(pull.checks is None for pull in pulls.pulls) and pulls.total >= len(pulls.pulls)
+    assert not live.auth.authenticated and live.budget.limit == 60
+
+
+def spending_github(router: respx.MockRouter, remaining: int) -> respx.Route:
+    """A public repository whose every answer spends one request, with full issue and pull pages as the worst case."""
+    stamp = "2026-01-01T00:00:00Z"
+    repo = {
+        "full_name": HELLO_WORLD,
+        "html_url": f"https://github.com/{HELLO_WORLD}",
+        "default_branch": "master",
+        "private": False,
+        "fork": False,
+        "open_issues_count": 1,
+    }
+    issue = {
+        "number": 1,
+        "title": "An issue",
+        "state": "open",
+        "html_url": "x",
+        "created_at": stamp,
+        "updated_at": stamp,
+    }
+    pull = {
+        "number": 2,
+        "title": "A change",
+        "state": "open",
+        "html_url": "y",
+        "created_at": stamp,
+        "updated_at": stamp,
+        "head": {"ref": "feature", "sha": "a" * 40},
+        "base": {"ref": "master", "sha": "b" * 40},
+    }
+    bodies = {
+        f"/repos/{HELLO_WORLD}": repo,
+        f"/repos/{HELLO_WORLD}/issues": [issue] * 100,
+        f"/repos/{HELLO_WORLD}/pulls": [pull] * 100,
+    }
+    spent = 0
+
+    def answer(request: httpx.Request) -> httpx.Response:
+        nonlocal spent
+        spent += 1
+        return httpx.Response(200, json=bodies[request.url.path], headers=rate_headers(remaining - spent))
+
+    router.get("/rate_limit").respond(200, json={}, headers=rate_headers(remaining))
+    return router.get(url__regex=rf"/repos/{HELLO_WORLD}").mock(side_effect=answer)
+
+
+@pytest.mark.parametrize(
+    ("headroom", "requests_sent"),
+    [(LIVE_SMOKE_REQUESTS - 1, 0), (LIVE_SMOKE_REQUESTS, LIVE_SMOKE_REQUESTS)],
+    ids=["one-short-is-skipped", "exactly-enough-finishes"],
+)
+async def test_the_live_smoke_test_runs_only_when_it_can_finish_above_the_reserve(
+    github: respx.MockRouter, database: Database, headroom: int, requests_sent: int
+) -> None:
+    reserve = 6  # the default 10% of the anonymous limit of 60
+    route = spending_github(github, remaining=reserve + headroom)
+    with contextlib.suppress(pytest.skip.Exception):
+        live = await open_live_client(database)
+        try:
+            await smoke_public_repository(live)
+        finally:
+            await live.aclose()
+    assert route.call_count == requests_sent
+
 
 @pytest.fixture
 async def anonymous_live_client(database: Database, monkeypatch: pytest.MonkeyPatch) -> AsyncIterator[GitHubClient]:
     """An unauthenticated client on the real network; the test is skipped when GitHub is unreachable or spent."""
     monkeypatch.delenv("GH_TOKEN", raising=False)
     monkeypatch.delenv("GITHUB_TOKEN", raising=False)
-    live = GitHubClient(database, GitHubAuth(AuthSource.NONE, None))
-    try:
-        await live.get_json("/rate_limit", essential=True)  # free: does not count against the limit
-    except UnavailableError:
-        await live.aclose()
-        pytest.skip("GitHub is not reachable")
-    if live.budget.remaining is not None and live.budget.remaining < 5:
-        await live.aclose()
-        pytest.skip("the unauthenticated rate limit is spent")
+    live = await open_live_client(database)
     yield live
     await live.aclose()
 
@@ -451,13 +559,4 @@ async def anonymous_live_client(database: Database, monkeypatch: pytest.MonkeyPa
 async def test_public_repository_metadata_issues_and_pulls_parse_from_real_payloads(
     anonymous_live_client: GitHubClient,
 ) -> None:
-    repo = await anonymous_live_client.get_model("/repos/octocat/Hello-World", RepoPayload)
-    assert (repo.full_name, repo.private, repo.fork) == ("octocat/Hello-World", False, False)
-    assert repo.html_url == "https://github.com/octocat/Hello-World" and repo.default_branch
-    issues = await anonymous_live_client.get_pages(
-        "/repos/octocat/Hello-World/issues", IssuePayload, {"state": "open"}, max_pages=1
-    )
-    assert all(issue.number > 0 and issue.title for issue in issues.items)
-    pulls = await fetch_pulls(anonymous_live_client, "octocat/Hello-World", "open", limit=5, check_limit=0)
-    assert all(pull.checks is None for pull in pulls.pulls) and pulls.total >= len(pulls.pulls)
-    assert not anonymous_live_client.auth.authenticated and anonymous_live_client.budget.limit == 60
+    await smoke_public_repository(anonymous_live_client)
