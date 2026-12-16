@@ -161,6 +161,7 @@ MIGRATIONS: tuple[str, ...] = (
     );
     """,
     "ALTER TABLE branch_runs ADD COLUMN review TEXT;",
+    "ALTER TABLE agent_runs ADD COLUMN provider TEXT NOT NULL DEFAULT 'claude';",
 )
 
 
