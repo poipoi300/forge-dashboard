@@ -161,7 +161,7 @@ class OwnedProcess:
             chunk = await stream.read(_READ_CHUNK_BYTES)
             if not chunk:
                 if buffer and not dropping_oversize:
-                    yield buffer.decode("utf-8", errors="replace").rstrip("\r\n")
+                    yield _bounded_line(buffer, max_line_bytes)
                 return
             cursor = 0
             while cursor < len(chunk):
@@ -172,29 +172,19 @@ class OwnedProcess:
                     dropping_oversize = False
                     cursor = newline + 1
                     continue
-                if newline != -1:
-                    segment = chunk[cursor:newline]
-                    if len(buffer) + len(segment) > max_line_bytes:
-                        keep = max(0, max_line_bytes - len(buffer))
-                        buffer.extend(segment[:keep])
-                        yield f"{buffer.decode('utf-8', errors='replace').rstrip('\r')} [line truncated]"
-                        buffer.clear()
-                    else:
-                        buffer.extend(segment)
-                        yield buffer.decode("utf-8", errors="replace").rstrip("\r")
-                        buffer.clear()
-                    cursor = newline + 1
-                else:
-                    remainder = chunk[cursor:]
-                    if len(buffer) + len(remainder) > max_line_bytes:
-                        keep = max(0, max_line_bytes - len(buffer))
-                        buffer.extend(remainder[:keep])
-                        yield f"{buffer.decode('utf-8', errors='replace').rstrip('\r')} [line truncated]"
-                        buffer.clear()
-                        dropping_oversize = True
-                    else:
-                        buffer.extend(remainder)
+                # The limit counts the line without its `\r\n`; one byte more is kept, since it may be the `\r`.
+                room = max(0, max_line_bytes + 1 - len(buffer))
+                end = len(chunk) if newline == -1 else newline
+                cut = end - cursor > room
+                buffer.extend(chunk[cursor : cursor + min(end - cursor, room)])
+                if newline == -1 and not cut:
                     break
+                yield _bounded_line(buffer, max_line_bytes, cut=cut)
+                buffer.clear()
+                if newline == -1:
+                    dropping_oversize = True
+                    break
+                cursor = newline + 1
 
     async def wait(self) -> int:
         code = await self.process.wait()
@@ -393,13 +383,24 @@ async def _spawn_owned(
     return owned
 
 
+def _bounded_line(raw: bytearray, max_line_bytes: int, *, cut: bool = False) -> str:
+    """One output line without its CRLF ending, cut to `max_line_bytes` with a marker when longer.
+
+    `cut` says bytes past `raw` were already dropped, so its last byte is no line ending.
+    """
+    line = bytes(raw) if cut else bytes(raw).removesuffix(b"\r")
+    if cut or len(line) > max_line_bytes:
+        return f"{line[:max_line_bytes].decode('utf-8', errors='replace').rstrip('\r')} [line truncated]"
+    return line.decode("utf-8", errors="replace")
+
+
 async def _send_stdin(process: asyncio.subprocess.Process, stdin: bytes | None) -> None:
     if stdin is None or process.stdin is None:
         return
     # A command can exit before it reads all its input; its exit status reports the failure, not the broken pipe.
     try:
-        process.stdin.write(stdin)
         with contextlib.suppress(ConnectionError, OSError):
+            process.stdin.write(stdin)
             await process.stdin.drain()
     finally:
         with contextlib.suppress(OSError):
@@ -513,18 +514,24 @@ async def stream(
             on_line(line)
         return await owned.wait()
 
+    pump_task = asyncio.create_task(pump())
+    stdin_task = asyncio.create_task(_send_stdin(owned.process, stdin))
     timed_out = False
     code: int | None = None
     try:
-        code, _ = await asyncio.wait_for(asyncio.gather(pump(), _send_stdin(owned.process, stdin)), timeout=timeout_s)
+        code, _ = await asyncio.wait_for(asyncio.gather(pump_task, stdin_task), timeout=timeout_s)
     except TimeoutError:
         timed_out = True
-        await owned.kill()
-        await owned.wait()
+        await owned.kill()  # waits a bounded grace for the child to exit; the run reports no exit code
         code = None
     except BaseException:
         await owned.kill()
         raise
+    finally:
+        for task in (pump_task, stdin_task):
+            if not task.done():
+                task.cancel()
+        await asyncio.gather(pump_task, stdin_task, return_exceptions=True)
     return CompletedRun(
         argv=tuple(argv),
         exit_code=code,

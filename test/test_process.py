@@ -6,6 +6,8 @@ import socket
 import sys
 import time
 from pathlib import Path
+from types import SimpleNamespace
+from typing import cast
 
 import psutil
 import pytest
@@ -388,3 +390,74 @@ async def test_stream_times_out_when_child_ignores_large_stdin(tmp_path: Path) -
     )
     assert completed.timed_out is True and completed.exit_code is None
     assert completed.duration_s < 2.0
+
+
+async def test_stream_timeout_does_not_hang_on_unbounded_wait(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    original_kill = tree.OwnedProcess.kill
+    never_returns: asyncio.Future[int] = asyncio.get_running_loop().create_future()
+
+    async def fake_wait(self: tree.OwnedProcess) -> int:
+        return await never_returns
+
+    async def kill_only(self: tree.OwnedProcess) -> None:
+        await original_kill(self)
+
+    monkeypatch.setattr(tree.OwnedProcess, "wait", fake_wait)
+    monkeypatch.setattr(tree.OwnedProcess, "kill", kill_only)
+
+    completed = await asyncio.wait_for(
+        tree.stream(
+            [PY, "-c", "import time; time.sleep(30)"],
+            tmp_path,
+            tree.minimal_env(),
+            lambda _line: None,
+            timeout_s=0.1,
+        ),
+        timeout=3.0,
+    )
+    assert completed.timed_out is True and completed.exit_code is None
+
+
+async def test_stream_cancels_stdin_writer_when_on_line_raises(tmp_path: Path) -> None:
+    script = "import sys, time; print('boom', flush=True); time.sleep(30)"
+
+    def explode(_line: str) -> None:
+        raise RuntimeError("callback boom")
+
+    with pytest.raises(RuntimeError, match="callback boom"):
+        await tree.stream(
+            [PY, "-c", script],
+            tmp_path,
+            tree.minimal_env(),
+            explode,
+            timeout_s=5.0,
+            stdin=b"x" * (2 * 1024 * 1024),
+        )
+
+
+async def test_owned_lines_exact_crlf_limit_and_broken_stdin_write(tmp_path: Path) -> None:
+    owned = await tree.spawn(
+        [PY, "-c", "import sys; sys.stdout.buffer.write(b'0123456789\\r\\n'); sys.stdout.buffer.flush()"],
+        tmp_path,
+    )
+    try:
+        got = [line async for line in owned.lines(max_line_bytes=10)]
+    finally:
+        await owned.wait()
+    assert got == ["0123456789"]
+
+    closed = False
+
+    class BrokenStdin:
+        def write(self, _data: bytes) -> None:
+            raise BrokenPipeError("pipe already closed")
+
+        async def drain(self) -> None:
+            return None
+
+        def close(self) -> None:
+            nonlocal closed
+            closed = True
+
+    await tree._send_stdin(cast(asyncio.subprocess.Process, SimpleNamespace(stdin=BrokenStdin())), b"payload")
+    assert closed is True
