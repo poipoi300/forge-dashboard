@@ -135,6 +135,19 @@ class GitHubClient:
         """The REST budget; unknown until the first response."""
         return self._budgets.get(CORE, RateBudget())
 
+    def background_headroom(self, resource: str = CORE) -> int | None:
+        """Background requests `resource` still allows before the polling reserve refuses one.
+
+        `None` while the budget is unknown or its window has rolled over, when
+        nothing is refused until the next response reports the new numbers.
+        """
+        budget = self._budgets.get(resource, RateBudget())
+        if budget.limit is None or budget.remaining is None or budget.reset_at is None:
+            return None
+        if time.time() >= budget.reset_at:
+            return None
+        return max(0, budget.remaining - self._reserve(budget.limit))
+
     # --- reads ---
 
     async def get_json(self, path: str, params: QueryParams | None = None, *, essential: bool = False) -> JsonValue:
@@ -325,11 +338,15 @@ class GitHubClient:
             return
         if time.time() >= budget.reset_at:
             return  # the window rolled over; the next response reports the new numbers
-        floor = 0 if essential else math.ceil(budget.limit * self.reserve_fraction)
+        floor = 0 if essential else self._reserve(budget.limit)
         if budget.remaining > floor:
             return
         kind = "exhausted" if budget.remaining == 0 else f"under the {floor} request reserve for background polling"
         raise RateLimitedError(f"GitHub's {resource} rate limit is {kind}", reset_at=budget.reset_at)
+
+    def _reserve(self, limit: int) -> int:
+        """Requests of a `limit` kept back from background polling."""
+        return math.ceil(limit * self.reserve_fraction)
 
     def _raise_for_status(self, response: httpx.Response) -> None:
         status = response.status_code
