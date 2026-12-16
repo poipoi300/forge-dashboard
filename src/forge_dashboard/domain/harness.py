@@ -19,7 +19,7 @@ from collections.abc import Callable, Iterable, Mapping
 from typing import Any, Literal, Self
 from urllib.parse import urlsplit
 
-from pydantic import BaseModel, Field, JsonValue, model_validator
+from pydantic import BaseModel, Field, JsonValue, field_validator, model_validator
 
 from forge_dashboard.core.ui import ui
 from forge_dashboard.domain.admission import ProviderRoute
@@ -271,6 +271,12 @@ class RunKindSettings(BaseModel):
     disallowed_tools: list[str] = Field(default_factory=list, json_schema_extra=ui(widget="tags"))
     max_turns: int | None = Field(None, ge=1, le=500)
     timeout_s: int = Field(1800, ge=60, le=24 * 3600, json_schema_extra=ui(widget="duration"))
+
+    @field_validator("allowed_tools", "disallowed_tools")
+    @classmethod
+    def _strip_tool_rules(cls, rules: list[str]) -> list[str]:
+        """Every adapter matches rules by name, so `" Read "` means `Read`; a blank rule stays and fails closed."""
+        return [rule.strip() for rule in rules]
 
 
 EDIT_ONLY_TOOLS = ["Read", "Edit", "Write", "MultiEdit", "Glob", "Grep"]
@@ -911,7 +917,7 @@ def _normalize_codex_record(record: Mapping[str, JsonValue]) -> list[dict[str, J
                 }
             ]
             exit_code = item.get("exit_code")
-            if isinstance(exit_code, int) and exit_code != 0:
+            if isinstance(exit_code, int) and not isinstance(exit_code, bool) and exit_code != 0:
                 output = item.get("aggregated_output")
                 detail = output if isinstance(output, str) and output else f"exit code {exit_code}"
                 records.append(
@@ -923,17 +929,15 @@ def _normalize_codex_record(record: Mapping[str, JsonValue]) -> list[dict[str, J
             return records
         if item_type == "file_change":
             changes = item.get("changes")
-            first_path = ""
-            if isinstance(changes, list) and changes and isinstance(changes[0], dict):
-                path = changes[0].get("path")
-                if isinstance(path, str):
-                    first_path = path
-            return [
-                {
-                    "type": "assistant",
-                    "message": {"content": [{"type": "tool_use", "name": "Edit", "input": {"file_path": first_path}}]},
-                }
+            paths = [
+                change["path"]
+                for change in (changes if isinstance(changes, list) else [])
+                if isinstance(change, dict) and isinstance(change.get("path"), str)
             ]
+            edits: list[JsonValue] = [
+                {"type": "tool_use", "name": "Edit", "input": {"file_path": path}} for path in paths or [""]
+            ]
+            return [{"type": "assistant", "message": {"content": edits}}]
         if item_type == "mcp_tool_call":
             tool_name = item.get("tool") if isinstance(item.get("tool"), str) else "mcp"
             args = item.get("arguments") if isinstance(item.get("arguments"), dict) else {}
@@ -945,7 +949,13 @@ def _normalize_codex_record(record: Mapping[str, JsonValue]) -> list[dict[str, J
         return [{"type": "result", "subtype": "success", "is_error": False, "num_turns": 1}]
     if kind in ("turn.failed", "error"):
         error = record.get("error")
-        message = error.get("message") if isinstance(error, dict) else record.get("message")
+        message = (
+            error.get("message")
+            if isinstance(error, dict)
+            else error
+            if isinstance(error, str) and error
+            else record.get("message")
+        )
         return [
             {
                 "type": "result",
@@ -1045,31 +1055,36 @@ class TranscriptNormalizer:
         self._opencode_cost_usd: float = 0.0
         self._opencode_has_cost: bool = False
         self._opencode_steps: int = 0
+        self._opencode_reported_steps: int = 0
         self._opencode_session_id: str | None = None
+        self._opencode_text: str | None = None
         self._codex_message: str | None = None
+        self._codex_turns: int = 0
+        self._codex_session_id: str | None = None
         self._grok_result: str | None = None
-        self._emitted_result: bool = False
+        self._grok_text: str = ""
 
     def feed(self, record: Mapping[str, JsonValue]) -> list[dict[str, JsonValue]]:
         # Redact structured keys BEFORE translation so any error/output objects serialized into strings
         # during normalization cannot preserve raw credential values.
         cleaned = redact_record(record, extra_secrets=self._extra_secrets)
         raw = self._translate(cleaned)
-        redacted = [redact_record(item, extra_secrets=self._extra_secrets) for item in raw]
-        if any(item.get("type") == "result" for item in redacted):
-            self._emitted_result = True
-        return redacted
+        return [redact_record(item, extra_secrets=self._extra_secrets) for item in raw]
 
-    def finish(self) -> list[dict[str, JsonValue]]:
-        """Emit any pending accumulated summary when the stream closes without an explicit stop record."""
-        if self.provider == "opencode" and self._opencode_steps > 0 and not self._emitted_result:
-            self._emitted_result = True
-            return [redact_record(self._build_opencode_result(), extra_secrets=self._extra_secrets)]
+    def finish(self, *, ok: bool = True) -> list[dict[str, JsonValue]]:
+        """The totals of steps no result reported yet, when the stream closes; `ok` is whether the run succeeded."""
+        if self.provider == "opencode" and self._opencode_steps > self._opencode_reported_steps:
+            if ok:
+                closing = self._build_opencode_result(result_text=self._opencode_text)
+            else:
+                closing = self._build_opencode_result(subtype="error", is_error=True)
+            return [redact_record(closing, extra_secrets=self._extra_secrets)]
         return []
 
     def _build_opencode_result(
         self, *, subtype: str = "success", is_error: bool = False, result_text: str | None = None
     ) -> dict[str, JsonValue]:
+        self._opencode_reported_steps = self._opencode_steps
         result: dict[str, JsonValue] = {
             "type": "result",
             "subtype": subtype,
@@ -1102,11 +1117,14 @@ class TranscriptNormalizer:
         if kind == "text":
             text = part.get("text")
             if isinstance(text, str) and text:
+                # The text after the last tool call is the run's answer, such as a review verdict.
+                self._opencode_text = text
                 return [{"type": "assistant", "message": {"content": [{"type": "text", "text": text}]}}]
             return []
         if kind == "tool_use":
+            self._opencode_text = None
             raw_tool = part.get("tool")
-            tool = raw_tool if isinstance(raw_tool, str) else "tool"
+            tool = raw_tool if isinstance(raw_tool, str) and raw_tool else "tool"
             raw_state = part.get("state")
             state: dict[str, JsonValue] = raw_state if isinstance(raw_state, dict) else {}
             raw_input = state.get("input")
@@ -1140,7 +1158,7 @@ class TranscriptNormalizer:
                 self._opencode_has_cost = True
             if part.get("reason") != "stop":
                 return []
-            return [self._build_opencode_result()]
+            return [self._build_opencode_result(result_text=self._opencode_text)]
         if kind == "error":
             return [
                 self._build_opencode_result(subtype="error", is_error=True, result_text=_extract_opencode_error(record))
@@ -1155,20 +1173,37 @@ class TranscriptNormalizer:
             self._codex_message = codex_message(record) or self._codex_message
             translated = _normalize_codex_record(record)
             for item in translated:
-                if item.get("type") == "result" and item.get("is_error") is False and self._codex_message is not None:
+                if item.get("type") == "system" and isinstance(item.get("session_id"), str):
+                    self._codex_session_id = str(item["session_id"])
+                if item.get("type") != "result":
+                    continue
+                if str(record.get("type")).startswith("turn."):
+                    self._codex_turns += 1
+                if self._codex_turns:
+                    item["num_turns"] = self._codex_turns
+                if self._codex_session_id is not None:
+                    item["session_id"] = self._codex_session_id
+                if item.get("is_error") is False and self._codex_message is not None:
                     item["result"] = self._codex_message
             return translated
         if self.provider == "opencode":
             return self._normalize_opencode(record)
         if self.provider == "grok":
-            # Grok's closing `end` record carries totals but no text; keep the verdict an earlier result reported.
+            # Grok's closing `end` record carries totals but no text. Its verdict is an earlier result's, or else
+            # the text streamed since the last tool call (`streaming-json` streams text in pieces).
+            kind = record.get("type")
+            if kind in ("tool_call", "tool_result"):
+                self._grok_text = ""
             translated = _normalize_grok_record(record)
             for item in translated:
                 text = item.get("result")
                 if item.get("type") == "result" and item.get("is_error") is False and isinstance(text, str) and text:
                     self._grok_result = text
-                elif record.get("type") == "end" and item.get("is_error") is False and self._grok_result is not None:
-                    item["result"] = self._grok_result
+                elif kind == "end" and item.get("is_error") is False and (self._grok_result or self._grok_text):
+                    item["result"] = self._grok_result or self._grok_text
+            if kind == "text":
+                streamed = record.get("content") if isinstance(record.get("content"), str) else record.get("text")
+                self._grok_text += streamed if isinstance(streamed, str) else ""
             return translated
         return [dict(record)]
 

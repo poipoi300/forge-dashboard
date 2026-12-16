@@ -955,8 +955,8 @@ class AgentsService(Service[AgentsConfig, AgentsState], ProjectListener):
                 except tree.ExecutableNotFoundError as error:
                     context.log(f"agent: {error}")
                     return AgentRun(run_id=record.id, outcome="harness-missing")
-                if completed.ok:
-                    emit(normalizer.finish())
+                # A failed or timed-out run still reports the turns and cost it spent.
+                emit(normalizer.finish(ok=completed.ok))
         finally:
             flush()
         if completed.timed_out:

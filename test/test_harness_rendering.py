@@ -722,3 +722,110 @@ def test_redaction_stays_linear_on_long_identifier_like_runs(run: str) -> None:
     started = time.perf_counter()
     assert harness.redact_text(text) == text
     assert time.perf_counter() - started < 2.0
+
+
+def test_redact_text_masks_prefixed_provider_tokens_in_free_text() -> None:
+    tokens = [
+        "ghp_" + "a" * 16,
+        "github_pat_" + "b" * 16,
+        "sk-" + "c" * 20,
+        "xai-" + "d" * 20,
+        "AKIA" + "E" * 16,
+    ]
+    sample = "using " + " and ".join(tokens)
+    redacted = harness.redact_text(sample)
+    for token in tokens:
+        assert token not in redacted
+    assert redacted.count("[REDACTED]") == len(tokens)
+
+
+def test_tool_rule_normalization_and_enforcement_edge_cases() -> None:
+    # Whitespace-padded tool rules are trimmed before adapter translation.
+    codex_argv = harness.render_argv(
+        HarnessConfig(provider="codex"),
+        RunKindSettings(permission_mode="bypassPermissions", disallowed_tools=[" WebSearch "]),
+        "go",
+        "/p.md",
+    )
+    assert 'web_search="disabled"' in codex_argv
+
+    oc_env = harness.render_env(
+        HarnessConfig(provider="opencode"),
+        RunKindSettings(allowed_tools=[" Read "], disallowed_tools=[" Bash "]),
+    )
+    assert json.loads(oc_env["OPENCODE_CONFIG_CONTENT"])["permission"]["read"] == "allow"
+
+    # A tool listed in both allowed_tools and whole disallowed_tools is omitted from Claude's --tools.
+    claude_argv = harness.render_argv(
+        HarnessConfig(provider="claude"),
+        RunKindSettings(allowed_tools=["Read", "Bash"], disallowed_tools=["Bash"]),
+        "go",
+        "/p.md",
+    )
+    assert claude_argv[claude_argv.index("--tools") + 1] == "Read"
+
+
+def test_codex_normalizer_tracks_turns_session_id_errors_and_multi_file_changes() -> None:
+    normalizer = TranscriptNormalizer("codex")
+    normalizer.feed({"type": "thread.started", "thread_id": "thr_codex_1"})
+    # Boolean exit_code=True is not a non-zero command failure; integer exit_code=2 emits a tool_result error.
+    bool_recs = normalizer.feed(
+        {"type": "item.completed", "item": {"type": "command_execution", "command": "echo ok", "exit_code": True}}
+    )
+    assert len(bool_recs) == 1
+    fail_recs = normalizer.feed(
+        {
+            "type": "item.completed",
+            "item": {
+                "type": "command_execution",
+                "command": "pytest",
+                "exit_code": 2,
+                "aggregated_output": "1 failed",
+            },
+        }
+    )
+    assert len(fail_recs) == 2 and any("tool error: 1 failed" in line for line in harness.describe_record(fail_recs[1]))
+
+    # Multi-file change emits an Edit tool_use for every changed path.
+    edit_recs = normalizer.feed(
+        {
+            "type": "item.completed",
+            "item": {"type": "file_change", "changes": [{"path": "src/a.py"}, {"path": "src/b.py"}]},
+        }
+    )
+    described = harness.describe_record(edit_recs[0])
+    assert any("src/a.py" in line for line in described) and any("src/b.py" in line for line in described)
+
+    # Multi-turn counts accumulate and attach thread_id as session_id.
+    [turn1] = normalizer.feed({"type": "turn.completed"})
+    [turn2] = normalizer.feed({"type": "turn.completed"})
+    assert (harness.result_of(turn1).turns, harness.result_of(turn2).turns) == (1, 2)
+    assert harness.result_of(turn2).session_id == "thr_codex_1"
+
+    # Plain-string error payloads are preserved rather than replaced with a generic message.
+    [err] = harness.normalize_record({"type": "error", "error": "rate limit exceeded"}, "codex")
+    assert harness.result_of(err).result == "rate limit exceeded"
+
+
+def test_grok_and_opencode_normalizers_carry_streamed_text_and_late_steps() -> None:
+    # Grok streaming-json text chunks become the closing `end` result, reset across tool calls.
+    grok = TranscriptNormalizer("grok")
+    grok.feed({"type": "text", "content": "Before tool"})
+    grok.feed({"type": "tool_call", "name": "Read", "arguments": {}})
+    grok.feed({"type": "text", "content": "No regressions "})
+    grok.feed({"type": "text", "content": "found."})
+    [grok_end] = grok.feed({"type": "end", "usage": {"total_cost_usd": 0.01}, "turns": 1})
+    assert harness.result_of(grok_end).result == "No regressions found."
+
+    # OpenCode captures assistant text after the last tool call, defaults empty tool names,
+    # and reports extra steps arriving after an earlier stop on finish().
+    oc = TranscriptNormalizer("opencode")
+    [empty_tool] = oc.feed({"type": "tool_use", "part": {"tool": "", "state": {"input": {}}}})
+    assert harness.describe_record(empty_tool) == ["tool: tool"]
+    oc.feed({"type": "text", "part": {"text": "Completed cleanly."}})
+    [stopped] = oc.feed({"type": "step_finish", "sessionID": "ses_oc", "part": {"reason": "stop", "cost": 0.02}})
+    assert harness.result_of(stopped).result == "Completed cleanly."
+    oc.feed({"type": "step_finish", "sessionID": "ses_oc", "part": {"reason": "tool-calls", "cost": 0.03}})
+    [tail] = oc.finish(ok=False)
+    parsed = harness.result_of(tail)
+    assert parsed.is_error is True and parsed.turns == 2 and parsed.cost_usd == pytest.approx(0.05)

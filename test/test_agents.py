@@ -46,7 +46,7 @@ from forge_dashboard.github.fetch import RepoSnapshot
 from forge_dashboard.github.models import IssueRef
 from forge_dashboard.github.payloads import IssuePayload, RepoPayload
 from forge_dashboard.process import sandbox, tree
-from forge_dashboard.process.delegate_model import KEY_ENV
+from forge_dashboard.process.delegate_model import KEY_ENV, DelegateModel
 from forge_dashboard.services.admission import NAMESPACE
 from forge_dashboard.services.agents import (
     AgentRun,
@@ -1930,6 +1930,151 @@ async def test_stream_callback_failure_kills_child_and_finalizes_run_as_failed(
     assert run.outcome == "failed" and run.ended_at is not None
     child_pid = int(pid_file.read_text(encoding="utf-8"))
     assert not psutil.pid_exists(child_pid)
+
+
+@pytest.mark.parametrize(("exit_code", "expected_outcome"), [(0, "succeeded"), (1, "failed")])
+async def test_opencode_run_without_stop_record_flushes_turns_and_cost(
+    agents_env: AgentsEnv,
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    exit_code: int,
+    expected_outcome: str,
+) -> None:
+    agents, _projects, _discovery, jobs, _github, runtime = agents_env
+    cwd = runtime.paths.worktrees / f"opencode-finish-{exit_code}"
+    cwd.mkdir()
+    bin_dir = tmp_path / f"bin-{exit_code}"
+    bin_dir.mkdir()
+    stub_py = tmp_path / f"opencode_finish_{exit_code}.py"
+    stub_py.write_text(
+        "import json, sys\n"
+        "sys.stdin.read()\n"
+        "print(json.dumps({'type': 'step_start', 'sessionID': 'ses_fin'}), flush=True)\n"
+        "print(json.dumps({'type': 'text', 'part': {'text': 'Partial work'}}), flush=True)\n"
+        "print(json.dumps({'type': 'step_finish', 'sessionID': 'ses_fin', "
+        "'part': {'reason': 'tool-calls', 'cost': 0.04}}), flush=True)\n"
+        f"sys.exit({exit_code})\n",
+        encoding="utf-8",
+    )
+    if sys.platform == "win32":
+        stub = bin_dir / "opencode.cmd"
+        stub.write_text(f'@"{sys.executable}" "{stub_py}" %*\r\n', encoding="utf-8", newline="")
+    else:
+        stub = bin_dir / "opencode"
+        stub.write_text(f'#!/bin/sh\nexec "{sys.executable}" "{stub_py}" "$@"\n', encoding="utf-8")
+        stub.chmod(0o755)
+    monkeypatch.setenv("PATH", f"{bin_dir}{os.pathsep}{os.environ.get('PATH', '')}")
+    await agents.update_config(agents.config.model_copy(update={"harness": HarnessConfig(provider="opencode")}))
+
+    recorded: list[AgentRun] = []
+
+    async def work(context: JobContext) -> JobOutcome:
+        recorded.append(await agents.run_agent(context, kind="update_deps", project_id="alpha", prompt="go", cwd=cwd))
+        return JobOutcome()
+
+    await jobs.wait((await jobs.submit(kind="update_deps", title="opencode finish", work=work)).job_id)
+    [agent_run] = recorded
+    assert agent_run.outcome == expected_outcome
+    assert agent_run.result is not None
+    assert (agent_run.result.turns, agent_run.result.session_id) == (1, "ses_fin")
+    assert agent_run.result.cost_usd == pytest.approx(0.04)
+    assert agent_run.result.is_error is (exit_code != 0)
+
+
+async def test_builtin_model_run_records_claude_provider_and_redacts_host_env_secrets(
+    agents_env: AgentsEnv, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    agents, _projects, _discovery, jobs, _github, runtime = agents_env
+    cwd = runtime.paths.worktrees / "builtin-model-redaction"
+    cwd.mkdir()
+    host_secret = "host-openai-secret-987654321"
+    model_key = "sk-ant-model-key-1234567890"
+    monkeypatch.setenv("OPENAI_API_KEY", host_secret)
+    await agents.update_config(agents.config.model_copy(update={"harness": HarnessConfig(provider="codex")}))
+
+    async def fake_model_run(
+        _self: DelegateModel,
+        _sandbox: object,
+        _cwd: Path,
+        _prompt: str,
+        on_line: Callable[[str], None],
+        *,
+        timeout_s: float,
+    ) -> tree.CompletedRun:
+        _ = timeout_s
+        on_line(json.dumps({"type": "system", "subtype": "init", "model": "claude-sonnet"}))
+        on_line(
+            json.dumps(
+                {
+                    "type": "result",
+                    "subtype": "success",
+                    "is_error": False,
+                    "num_turns": 1,
+                    "result": f"saw {host_secret} and {model_key}",
+                }
+            )
+        )
+        return tree.CompletedRun(argv=("model",), exit_code=0, stdout="", stderr="", timed_out=False, duration_s=0.1)
+
+    monkeypatch.setattr(DelegateModel, "run", fake_model_run)
+    model = DelegateModel(model="claude-sonnet", max_turns=5, api_key=model_key)
+    delegation = Delegation(sandbox.Sandbox("unused"), HarnessConfig(provider="codex"), model)
+
+    async def work(context: JobContext) -> JobOutcome:
+        await agents.run_agent(
+            context, kind="delegate", project_id="alpha", prompt="fix", cwd=cwd, delegation=delegation
+        )
+        return JobOutcome()
+
+    await jobs.wait((await jobs.submit(kind="delegate", title="model redaction", work=work)).job_id)
+    [run] = (await agents.runs(RunsInput(project_id="alpha"))).runs
+    assert run.provider == "claude"
+    transcript = await agents.transcript(TranscriptInput(run_id=run.id))
+    dumped = json.dumps(transcript.records)
+    assert host_secret not in dumped and model_key not in dumped and "[REDACTED]" in dumped
+
+
+async def test_automated_run_skips_configured_adapter_refusal_and_uses_model_dispatch(
+    agents_env: AgentsEnv, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    agents, _projects, _discovery, jobs, _github, runtime = agents_env
+    cwd = runtime.paths.worktrees / "automated-codex-bypass"
+    cwd.mkdir()
+    await agents.update_config(agents.config.model_copy(update={"harness": HarnessConfig(provider="codex")}))
+
+    dispatched: list[str] = []
+
+    @asynccontextmanager
+    async def model_call(*_args: object) -> AsyncIterator[ModelDispatch]:
+        async def confirm() -> None:
+            dispatched.append("confirmed")
+            raise ActionError("stopped at dispatch")
+
+        yield ModelDispatch("claude", "unused", (), confirm, time.time() + 60)
+
+    monkeypatch.setattr(agents, "_model_call", model_call)
+
+    async def work(context: JobContext) -> JobOutcome:
+        await agents.run_agent(context, kind="fork_sync", project_id="alpha", prompt="sync", cwd=cwd)
+        return JobOutcome()
+
+    final = await jobs.wait((await jobs.submit(kind="fork_sync", title="auto sync", work=work, automated=True)).job_id)
+    assert final.error == "stopped at dispatch" and dispatched == ["confirmed"]
+
+
+async def test_offline_delegation_refuses_unusable_harness_before_probing_sandbox(
+    agents_env: AgentsEnv, make_project: Callable[..., Path], monkeypatch: pytest.MonkeyPatch
+) -> None:
+    agents, _projects, discovery, _jobs, _github, _runtime = agents_env
+    await discovery.add_project(PathInput(path=str(make_project("Alpha"))))
+    await agents.update_config(agents.config.model_copy(update={"harness": HarnessConfig(provider="opencode")}))
+
+    async def forbid_sandbox() -> sandbox.Sandbox:
+        raise AssertionError("Sandbox.require must not run when the configured harness cannot execute offline")
+
+    monkeypatch.setattr(sandbox.Sandbox, "require", staticmethod(forbid_sandbox))
+    with pytest.raises(ActionError, match="offline custom harness"):
+        await agents.delegate_issue(DelegateInput(project_id="alpha", issue_number=11))
 
 
 @pytest.fixture
