@@ -563,6 +563,11 @@ def test_a_trailing_grok_end_record_keeps_the_verdict_its_result_carried() -> No
     # A failed `end` reports the failure, not the earlier verdict.
     [failed] = normalizer.feed({"type": "end", "is_error": True})
     assert (harness.result_of(failed).is_error, harness.result_of(failed).result) == (True, None)
+    # An error's message is never carried onto a later successful `end` as its verdict.
+    retried = TranscriptNormalizer("grok")
+    retried.feed({"type": "error", "message": "quota exceeded"})
+    [recovered] = retried.feed({"type": "end", "is_error": False})
+    assert harness.result_of(recovered).result is None
 
 
 def test_opencode_turns_without_a_stop_step_get_one_result_when_the_stream_ends() -> None:

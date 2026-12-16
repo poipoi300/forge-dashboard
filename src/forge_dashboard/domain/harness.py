@@ -1161,7 +1161,7 @@ class TranscriptNormalizer:
             translated = _normalize_grok_record(record)
             for item in translated:
                 text = item.get("result")
-                if item.get("type") == "result" and isinstance(text, str) and text:
+                if item.get("type") == "result" and item.get("is_error") is False and isinstance(text, str) and text:
                     self._grok_result = text
                 elif record.get("type") == "end" and item.get("is_error") is False and self._grok_result is not None:
                     item["result"] = self._grok_result
