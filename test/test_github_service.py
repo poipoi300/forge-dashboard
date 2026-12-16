@@ -758,16 +758,39 @@ async def test_other_failures_are_errors_with_a_reason(
 
 # --- polling schedule ---
 
+# A Windows monotonic tick where `(t + 300) - t` rounds to 300.00000000000006, as in #39.
+WINDOWS_TICK_S = 488.796
+
+
+class FrozenClock:
+    """Stands in for the GitHub service's `time` module: the monotonic clock moves only when a test moves it."""
+
+    def __init__(self, now: float) -> None:
+        self.now = now
+
+    def monotonic(self) -> float:
+        return self.now
+
+    @staticmethod
+    def time() -> float:
+        return time.time()
+
 
 async def test_idle_repos_are_polled_slowly_and_busy_ones_quickly(
-    harness: Harness, hello: ProjectRecord, router: respx.MockRouter
+    harness: Harness, hello: ProjectRecord, router: respx.MockRouter, monkeypatch: pytest.MonkeyPatch
 ) -> None:
+    busy_tick_s = WINDOWS_TICK_S + 10
+    # Reading either gap back would break a `<= 300` or `<= 30` bound.
+    assert (WINDOWS_TICK_S + 300) - WINDOWS_TICK_S > 300 and (busy_tick_s + 30) - busy_tick_s > 30
+    clock = FrozenClock(WINDOWS_TICK_S)
+    monkeypatch.setattr(github_service, "time", clock)
     mock_repository(router)
     await harness.github.refresh("hello")
-    assert 280 < harness.github._tracked["hello"].due_at - time.monotonic() <= 300
+    assert harness.github._tracked["hello"].due_at == WINDOWS_TICK_S + 300
+    clock.now = busy_tick_s  # the busy interval counts from the second poll, not the first
     mock_repository(router, runs=[run_json(104, 1, status="in_progress", conclusion=None, ago=10)])
     await harness.github.refresh("hello")
-    assert 20 < harness.github._tracked["hello"].due_at - time.monotonic() <= 30
+    assert harness.github._tracked["hello"].due_at == busy_tick_s + 30
     (ci, *_rest) = reversed(harness.published(CiFacts))
     assert isinstance(ci, CiFacts) and ci.conclusion == "in_progress"
 
