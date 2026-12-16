@@ -48,6 +48,9 @@ def parse_github_slug(remote_url: str) -> str | None:
 async def origin_github_slug(checkout: Path) -> str | None:
     """Resolve the checkout's current GitHub origin without exposing its URL."""
     completed = await tree.run(
-        ["git", "-C", str(checkout), "--git-dir=.git", "remote", "get-url", "origin"], checkout, timeout_s=10.0
+        ["git", "-C", str(checkout), "--git-dir=.git", "remote", "get-url", "origin"],
+        checkout,
+        tree.minimal_env(),
+        timeout_s=10.0,
     )
     return parse_github_slug(completed.stdout) if completed.ok else None

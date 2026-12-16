@@ -186,12 +186,61 @@ async def test_repository_policy_in_the_manifest_cannot_set_or_override_settings
         {"automatic_actions": ["everything"]},
         {"provider_route": "unknown"},
         {"provider_token": "irrelevant"},
+        {"vouched_label": "   "},
+        {"trusted_vouchers": ["@bad-bot"]},
+        {"trusted_vouchers": ["bad[bot]extra"]},
+        {"trusted_voucher_ids": [0]},
     ],
 )
 def test_policy_rejects_invalid_identifiers_actions_and_routes(invalid: dict[str, Any]) -> None:
     policy = {"repo": "team/widget", "owner": "maintainer", "provider_route": "codex", **invalid}
     with pytest.raises(ValidationError):
         RepoAutomationPolicy.model_validate(policy)
+
+
+async def test_vouched_label_and_trusted_vouchers_persist_and_always_include_owner(data_paths: DataPaths) -> None:
+    payload = {
+        "repositories": [
+            {
+                "repo": "Team/Widget",
+                "owner": "Maintainer",
+                "enabled": True,
+                "automatic_actions": ["queue-issue"],
+                "provider_route": "codex",
+                "vouched_label": "ready-for-bot",
+                "trusted_vouchers": ["Grok-Triage[bot]", "Dependabot[bot]"],
+            }
+        ]
+    }
+    async with running(data_paths) as (service, client):
+        response = await client.put(CONFIG_URL, json=payload)
+        assert response.status_code == 200
+        policy = service.policy_for_repo("team/widget")
+        assert policy is not None
+        assert policy.vouched_label == "ready-for-bot"
+        assert policy.effective_vouchers() == frozenset({"maintainer", "grok-triage[bot]", "dependabot[bot]"})
+        assert policy.is_trusted_voucher("GROK-TRIAGE[BOT]")
+        assert policy.is_trusted_voucher("dependabot[bot]")
+        assert policy.is_trusted_voucher("maintainer")
+        assert not policy.is_trusted_voucher("outsider")
+        assert not policy.is_trusted_voucher(None)
+        assert policy.allows_vouched_pickup()
+
+
+def test_trusted_voucher_ids_require_immutable_id_match() -> None:
+    policy = RepoAutomationPolicy(
+        repo="team/widget",
+        owner="maintainer",
+        enabled=True,
+        automatic_actions=("queue-issue",),
+        provider_route="codex",
+        trusted_vouchers=("grok-triage[bot]",),
+        trusted_voucher_ids=(1001, 2002),
+    )
+    assert policy.is_trusted_voucher("anyone", 1001)
+    assert policy.is_trusted_voucher("grok-triage[bot]", 2002)
+    assert not policy.is_trusted_voucher("maintainer", None)
+    assert not policy.is_trusted_voucher("grok-triage[bot]", 9999)
 
 
 async def test_settings_reject_duplicate_repos_and_cross_origin_writes(data_paths: DataPaths) -> None:
@@ -258,6 +307,11 @@ async def test_disabling_automation_during_refresh_prevents_dispatch(
     async with running(data_paths) as (service, _client):
         policy = RepoAutomationPolicy(repo="team/widget", owner="maintainer", enabled=True, provider_route="claude")
         await service.update_config(AutomationConfig(repositories=(policy,)))
+
+        async def unexpected_dispatch(*_args: object) -> None:
+            pytest.fail("recorded dispatch before validating the live automation policy")
+
+        monkeypatch.setattr(service._admission, "start_call", unexpected_dispatch)
 
         async def dispatch() -> None:
             async with service.model_call(project_at(checkout), call_id="call", job_id="job", kind="fix") as permit:

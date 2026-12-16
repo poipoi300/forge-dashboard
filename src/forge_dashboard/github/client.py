@@ -18,7 +18,7 @@ import re
 import time
 from collections.abc import Callable, Mapping
 from dataclasses import dataclass
-from typing import Any
+from typing import Any, Literal
 
 import httpx
 from pydantic import BaseModel, JsonValue, ValidationError
@@ -54,6 +54,12 @@ class UnauthorizedError(GitHubError):
 
 class NotFoundError(GitHubError):
     """The resource does not exist, or is private and the credential cannot see it."""
+
+    def __init__(
+        self, message: str, status: int = 0, *, resource: Literal["repository", "subject"] | None = None
+    ) -> None:
+        super().__init__(message, status)
+        self.resource = resource
 
 
 class UnexpectedResponseError(GitHubError):
@@ -183,22 +189,24 @@ class GitHubClient:
         params: QueryParams | None = None,
         *,
         page_size: int = 100,
-        max_pages: int = 3,
+        max_pages: int | None = 3,
         essential: bool = False,
     ) -> Page[ModelT]:
-        """GET up to `max_pages` pages of an array endpoint.
+        """GET up to `max_pages` pages of an array endpoint (`None` exhausts every page).
 
         Pages are requested by number, not by following `Link` headers, because
         a cached 304 answer does not carry them.
         """
         items: list[ModelT] = []
-        for number in range(1, max_pages + 1):
+        number = 1
+        while max_pages is None or number <= max_pages:
             batch = await self.get_models(
                 path, model, {**(params or {}), "per_page": page_size, "page": number}, essential=essential
             )
             items.extend(batch)
             if len(batch) < page_size:
                 return Page(items, more_available=False)
+            number += 1
         return Page(items, more_available=True)
 
     # --- writes and GraphQL: never cached ---
@@ -232,10 +240,31 @@ class GitHubClient:
             raise UnexpectedResponseError("GitHub's GraphQL API returned something other than an object")
         errors = document.get("errors")
         if isinstance(errors, list) and errors:
-            first = errors[0] if isinstance(errors[0], dict) else {}
+            error_dicts = [item for item in errors if isinstance(item, dict)]
+            first = error_dicts[0] if error_dicts else {}
             message = str(first.get("message", "GraphQL query failed"))
-            if first.get("type") == "NOT_FOUND":
-                raise NotFoundError(message, 404)
+            types = {str(item.get("type") or "").upper() for item in error_dicts}
+            messages_lower = " ".join(str(item.get("message") or "").lower() for item in error_dicts)
+            if types & {"RATE_LIMITED", "RATE_LIMIT"} or "rate limit" in messages_lower:
+                raise RateLimitedError(message, 429, reset_at=_reset_at(response))
+            if (
+                types & {"SERVICE_UNAVAILABLE", "TIMEOUT"}
+                or "timed out" in messages_lower
+                or "timeout" in messages_lower
+            ):
+                raise UnavailableError(message, 504)
+            if "NOT_FOUND" in types:
+                not_found_paths = [
+                    item.get("path") for item in error_dicts if str(item.get("type") or "").upper() == "NOT_FOUND"
+                ]
+                resource: Literal["repository", "subject"] | None = None
+                if any(path == ["repository"] for path in not_found_paths):
+                    resource = "repository"
+                elif any(
+                    isinstance(path, list) and len(path) >= 2 and path[0] == "repository" for path in not_found_paths
+                ):
+                    resource = "subject"
+                raise NotFoundError(message, 404, resource=resource)
             raise GitHubError(message, response.status_code)
         return validate_payload("/graphql", model, document.get("data"))
 
@@ -315,6 +344,8 @@ class GitHubClient:
             raise UnauthorizedError(message, status)
         if status == httpx.codes.NOT_FOUND:
             raise NotFoundError(message, status)
+        if status in (httpx.codes.BAD_GATEWAY, httpx.codes.SERVICE_UNAVAILABLE, httpx.codes.GATEWAY_TIMEOUT):
+            raise UnavailableError(f"{message} (HTTP {status})", status)
         raise GitHubError(f"{message} (HTTP {status})", status)
 
     @staticmethod

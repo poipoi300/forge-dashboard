@@ -581,3 +581,30 @@ def test_redact_text_strips_cli_flag_and_prefixed_camel_credentials() -> None:
     for leaked in (v1, v2, v3, v4):
         assert leaked not in redacted
     assert "input_tokens=120" in redacted and "author=alice" in redacted
+
+
+def test_claude_branch_review_disables_tools_and_session_persistence() -> None:
+    argv, stdin = harness.subscription_command("claude", "claude", RunKinds().review, "diff", "/p", review=True)
+    assert argv[argv.index("--tools") + 1] == ""
+    assert "--safe-mode" in argv and "--no-session-persistence" in argv and "--strict-mcp-config" in argv
+    assert stdin == b"diff"
+
+
+def test_grok_branch_review_disables_builtin_and_mcp_tools() -> None:
+    argv, stdin = harness.subscription_command("grok", "grok", RunKinds().review, "diff", "/p", review=True)
+    assert argv[argv.index("--tools") + 1] == "todo_write"
+    assert argv[argv.index("--disallowed-tools") + 1].split(",") == ["todo_write", "search_tool", "use_tool"]
+    assert {"MCPTool", "strict", "streaming-messages-json", "--no-memory", "--no-subagents"} <= set(argv)
+    assert argv[argv.index("--prompt-file") + 1] == "/p" and stdin is None
+
+
+def test_codex_normalizer_reports_the_last_agent_message_as_the_result() -> None:
+    normalizer = TranscriptNormalizer("codex")
+    normalizer.feed({"type": "item.completed", "item": {"type": "agent_message", "text": "Draft"}})
+    normalizer.feed({"type": "item.completed", "item": {"type": "agent_message", "text": "Final verdict"}})
+    [done] = normalizer.feed({"type": "turn.completed"})
+    assert harness.result_of(done).result == "Final verdict"
+    [failed] = normalizer.feed({"type": "turn.failed", "error": {"message": "rate limited"}})
+    assert harness.result_of(failed).result == "rate limited"
+    [silent] = TranscriptNormalizer("codex").feed({"type": "turn.completed"})
+    assert "result" not in silent

@@ -5,8 +5,8 @@ it in the background (every few minutes, faster while CI runs on the default
 branch, and never past the rate-limit reserve), and publishes `IssueFacts`
 and `CiFacts` for the overview. A project without a GitHub remote is a normal
 state, not an error. On-demand queries serve the project page; the writes
-(create an issue, comment, close, label, re-run, open a pull request) exist
-only as explicit user actions and refuse to run unauthenticated.
+(create an issue, comment, close, label, re-run, open a pull request) require
+an authenticated credential and broker approval.
 """
 
 from __future__ import annotations
@@ -14,8 +14,8 @@ from __future__ import annotations
 import asyncio
 import contextlib
 import time
-from collections.abc import Iterator
-from dataclasses import dataclass
+from collections.abc import Awaitable, Callable, Iterator
+from dataclasses import dataclass, replace
 from typing import TYPE_CHECKING, ClassVar, Literal, override
 
 from keyring.errors import KeyringError
@@ -25,7 +25,10 @@ from forge_dashboard.core.events import Event, Severity
 from forge_dashboard.core.service import ActionError, Done, NoInput, ProjectRef, Service, action
 from forge_dashboard.core.tasks import BackgroundTasks, repeat
 from forge_dashboard.core.ui import ui
+from forge_dashboard.domain.agent_issue import AgentIssueReport
+from forge_dashboard.domain.issue_lifecycle import IssueGeneration
 from forge_dashboard.domain.summary import CiFacts, GitHubLink, IssueFacts
+from forge_dashboard.domain.vouch import VouchSubject
 from forge_dashboard.github.auth import (
     AuthSource,
     GitHubAuth,
@@ -39,6 +42,7 @@ from forge_dashboard.github.client import (
     NotFoundError,
     RateLimitedError,
     UnauthorizedError,
+    UnavailableError,
     validate_list,
     validate_payload,
 )
@@ -46,6 +50,7 @@ from forge_dashboard.github.facts import ci_facts, has_active_run, issue_facts, 
 from forge_dashboard.github.fetch import (
     RepoSnapshot,
     fetch_pulls,
+    fetch_vouch_subject,
     find_milestone,
     pull_checks_rollup,
     take_snapshot,
@@ -103,6 +108,7 @@ from forge_dashboard.github.remote import origin_github_slug
 from forge_dashboard.services.discovery import ChangeKind
 from forge_dashboard.services.jobs import JobsService
 from forge_dashboard.services.projects import ProjectListener, ProjectRecord, ProjectsService
+from forge_dashboard.write_broker import write_scope
 
 if TYPE_CHECKING:
     from forge_dashboard.core.runtime import Runtime
@@ -337,6 +343,10 @@ def _action_status(error: GitHubError) -> int:
     match error:
         case RateLimitedError():
             return 429
+        case UnavailableError(status=status) if status in (503, 504):
+            return status
+        case UnavailableError():
+            return 503
         case NotFoundError():
             return 404
         case UnauthorizedError():
@@ -363,9 +373,128 @@ class GitHubService(Service[GitHubConfig, GitHubState], ProjectListener):
         self._api_client: GitHubClient | None = None
         self._auth_lock = asyncio.Lock()
         self._announced: set[str] = set()
+        self._snapshot_listeners: list[Callable[[ProjectRecord, str, RepoSnapshot], Awaitable[None]]] = []
         self._wakeup = asyncio.Event()
         self._background = BackgroundTasks()
         projects.listen(self)
+
+    def add_snapshot_listener(self, listener: Callable[[ProjectRecord, str, RepoSnapshot], Awaitable[None]]) -> None:
+        """Register an async callback notified whenever a repository snapshot succeeds."""
+        self._snapshot_listeners.append(listener)
+
+    async def issue_repository(self, project_id: str) -> str:
+        record = self._projects.record(project_id)
+        slug = await self._origin_slug(record)
+        if slug is None:
+            raise ActionError(f"{project_id} is not on GitHub: its origin remote is not a github.com repository", 409)
+        return slug.lower()
+
+    async def _verified_reader(self, project_id: str, expected_repo: str | None) -> tuple[GitHubClient, str]:
+        """Resolve the live origin remote so an origin change cannot read the wrong repository."""
+        slug = await self.issue_repository(project_id)
+        if expected_repo is not None and slug != expected_repo.lower():
+            raise ActionError(f"{project_id} origin is now {slug!r}, not expected {expected_repo!r}", status=409)
+        return await self._api(), slug
+
+    async def vouch_subject(
+        self,
+        project_id: str,
+        number: int,
+        *,
+        expected_repo: str | None = None,
+        is_pull_request: bool = False,
+        essential: bool = False,
+    ) -> VouchSubject:
+        """Fetch an atomic issue or PR snapshot for vouch verification against the live origin repo."""
+        api, slug = await self._verified_reader(project_id, expected_repo)
+        with self._github_errors():
+            return await fetch_vouch_subject(api, slug, number, is_pull_request=is_pull_request, essential=essential)
+
+    async def issue_snapshot(
+        self, project_id: str, number: int, *, expected_repo: str | None = None, essential: bool = True
+    ) -> tuple[str, VouchSubject]:
+        """Resolve the repo and its issue generation evidence in the same read."""
+        api, slug = await self._verified_reader(project_id, expected_repo)
+        with self._github_errors():
+            return slug.lower(), await fetch_vouch_subject(api, slug, number, essential=essential)
+
+    async def council_candidates(self, project_id: str, repo: str) -> list[IssuePayload]:
+        """Return the most recently updated issues for local duplicate ranking."""
+        api, slug = await self._verified_reader(project_id, repo)
+        with self._github_errors():
+            return await api.get_models(
+                f"/repos/{slug}/issues",
+                IssuePayload,
+                {"state": "all", "sort": "updated", "per_page": 100},
+                essential=True,
+            )
+
+    async def publish_council_proposal(
+        self,
+        project_id: str,
+        ref: IssueGeneration,
+        comment: str,
+        *,
+        close: bool,
+        approved: bool,
+        before_write: Callable[[bool], Awaitable[None]],
+    ) -> None:
+        """Publish findings and optionally close only the issue whose generation was approved."""
+        api, slug = await self._writer(project_id)
+        if slug.lower() != ref.repo:
+            raise ActionError("Issue repository changed before applying the proposal", 409)
+        with self._github_errors(), write_scope(f"council:{ref.repo}:{ref.number}:{ref.generation}"):
+            await self.runtime.writes.github(
+                api,
+                slug,
+                "comment",
+                {"body": comment},
+                lambda value: validate_payload("/comments", CommentPayload, value),
+                approved=approved,
+                number=ref.number,
+                before_write=lambda: before_write(False),
+            )
+            if close:
+                await self.runtime.writes.github(
+                    api,
+                    slug,
+                    "close-issue",
+                    {"state": "closed", "state_reason": "not_planned"},
+                    lambda value: validate_payload("/issues", IssuePayload, value),
+                    approved=approved,
+                    number=ref.number,
+                    before_write=lambda: before_write(True),
+                )
+        self._wake(project_id)
+
+    async def issue_pull_landed(self, project_id: str, repo: str, pull_url: str, source_sha: str, base: str) -> bool:
+        prefix = f"https://github.com/{repo}/pull/"
+        if not pull_url.lower().startswith(prefix) or not pull_url[len(prefix) :].isdigit():
+            return False
+        api, slug = await self._verified_reader(project_id, repo)
+        with self._github_errors():
+            pull = await api.get_model(f"/repos/{slug}/pulls/{int(pull_url[len(prefix) :])}", PullPayload)
+        return pull.merged and pull.head.sha == source_sha and pull.base.ref == base
+
+    async def open_issues_with_label(
+        self,
+        project_id: str,
+        label: str,
+        *,
+        expected_repo: str | None = None,
+        essential: bool = False,
+    ) -> list[IssuePayload]:
+        """All open non-PR issues carrying `label` for a project's live origin repository (exhausts pagination)."""
+        api, slug = await self._verified_reader(project_id, expected_repo)
+        with self._github_errors():
+            page = await api.get_pages(
+                f"/repos/{slug}/issues",
+                IssuePayload,
+                {"state": "open", "labels": label, "sort": "created", "direction": "asc"},
+                max_pages=None,
+                essential=essential,
+            )
+            return [item for item in page.items if not item.is_pull_request]
 
     # --- lifecycle ---
 
@@ -515,9 +644,23 @@ class GitHubService(Service[GitHubConfig, GitHubState], ProjectListener):
                 rate_limit_wait_s = error.reset_at - time.time()
         else:
             self._record_snapshot(tracked, tracked.slug, snapshot)
+            try:
+                pending = await self.runtime.writes.recover_agent_issues(api, tracked.slug)
+            except GitHubError as error:
+                self.runtime.log.debug("Agent issue recovery deferred for %s: %s", tracked.slug, type(error).__name__)
+            else:
+                snapshot = replace(snapshot, pending_agent_issues=frozenset(pending))
+            await self._notify_snapshot(tracked.record, tracked.slug, snapshot)
         interval_s = self.config.active_poll_s if tracked.ci_active else self.config.idle_poll_s
         tracked.due_at = time.monotonic() + max(interval_s, rate_limit_wait_s)
         self._publish_state()
+
+    async def _notify_snapshot(self, record: ProjectRecord, slug: str, snapshot: RepoSnapshot) -> None:
+        for listener in self._snapshot_listeners:
+            try:
+                await listener(record, slug, snapshot)
+            except Exception:
+                self.runtime.log.exception("GitHub snapshot listener failed for %s", record.id)
 
     def _record_snapshot(self, tracked: _Tracked, slug: str, snapshot: RepoSnapshot) -> None:
         milestone_title = _milestone_title(tracked.record)
@@ -800,7 +943,7 @@ class GitHubService(Service[GitHubConfig, GitHubState], ProjectListener):
             deployments=shown,
         )
 
-    # --- writes: only ever a user's explicit action ---
+    # --- writes ---
 
     @action(title="Refresh GitHub data")
     async def refresh_now(self, request: ProjectRef) -> Done:
@@ -826,6 +969,33 @@ class GitHubService(Service[GitHubConfig, GitHubState], ProjectListener):
             )
         self._wake(request.project_id)
         return GitHubIssue.from_payload(created)
+
+    async def submit_agent_issue(
+        self,
+        project_id: str,
+        repo: str,
+        report: AgentIssueReport,
+        *,
+        run_id: str,
+        sha: str,
+        parent: VouchSubject | None,
+        before_write: Callable[[], Awaitable[None]],
+    ) -> int:
+        api, slug = await self._writer(project_id)
+        if slug.lower() != repo:
+            raise ActionError("The project's GitHub origin changed during the agent run", 409)
+
+        async def confirm() -> None:
+            await before_write()
+            if await self.issue_repository(project_id) != repo:
+                raise ActionError("The project's GitHub origin changed during the agent run", 409)
+
+        with self._github_errors():
+            issue = await self.runtime.writes.submit_agent_issue(
+                api, repo, report, run_id=run_id, sha=sha, parent=parent, before_write=confirm
+            )
+        self._wake(project_id)
+        return issue.number
 
     @action(title="Comment")
     async def comment(self, request: CommentInput) -> GitHubComment:
@@ -911,7 +1081,18 @@ class GitHubService(Service[GitHubConfig, GitHubState], ProjectListener):
     @action(title="Create pull request")
     async def create_pull_request(self, request: CreatePullRequestInput) -> GitHubPull:
         """Open a pull request from a pushed branch."""
+        return await self.open_pull_request_for_branch(request)
+
+    async def open_pull_request_for_branch(
+        self,
+        request: CreatePullRequestInput,
+        *,
+        expected_repo: str | None = None,
+        before_write: Callable[[], Awaitable[None]] | None = None,
+    ) -> GitHubPull:
         api, slug = await self._writer(request.project_id)
+        if expected_repo is not None and slug.lower() != expected_repo:
+            raise ActionError(f"Pull request destination differs from issue repository {expected_repo}", 409)
         with self._github_errors():
             base = request.base or (await api.get_model(f"/repos/{slug}", RepoPayload, essential=True)).default_branch
             body: dict[str, JsonValue] = {
@@ -929,6 +1110,7 @@ class GitHubService(Service[GitHubConfig, GitHubState], ProjectListener):
                 lambda value: validate_payload("/pulls", PullPayload, value),
                 approved=True,
                 project_id=request.project_id,
+                before_write=before_write,
             )
         self._wake(request.project_id)
         return GitHubPull.from_payload(created, None)

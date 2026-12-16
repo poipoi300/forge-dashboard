@@ -74,11 +74,13 @@ class Sandbox:
         cwd: Path = WORKSPACE,
         env: Mapping[str, str] | None = None,
         read_only: Mapping[Path, Path] | None = None,
+        writable_workspace: bool = True,
+        sync_fd: int | None = None,
     ) -> list[str]:
         """Bind the worktree at a fixed path, hiding its link to the user's Git directory."""
         command = [
             *self._profile(),
-            "--bind",
+            "--bind" if writable_workspace else "--ro-bind",
             str(worktree),
             str(WORKSPACE),
             "--ro-bind",
@@ -91,6 +93,8 @@ class Sandbox:
             command.extend(("--ro-bind", str(source), str(target)))
         for key, value in {**(env or {}), **_ENV}.items():
             command.extend(("--setenv", key, value))
+        if sync_fd is not None:
+            command.extend(("--sync-fd", str(sync_fd)))
         return [*command, "--remount-ro", "/", "--", *argv]
 
     async def read_worktree_file(self, worktree: Path, relative: str, *, max_bytes: int) -> str | None:

@@ -429,6 +429,7 @@ async def run(
     timeout_s: float | None = None,
     stdin: bytes | None = None,
     output_limit: int | None = None,
+    pass_fds: tuple[int, ...] = (),
 ) -> CompletedRun:
     """Run a command to completion with separate stdout and stderr.
 
@@ -439,7 +440,7 @@ async def run(
         ExecutableNotFoundError: when argv[0] does not resolve.
     """
     started = time.monotonic()
-    owned = await _start_owned(argv, cwd, env, pipe_stdin=stdin is not None, merge_stderr=False, pass_fds=())
+    owned = await _start_owned(argv, cwd, env, pipe_stdin=stdin is not None, merge_stderr=False, pass_fds=pass_fds)
 
     async def communicate_all() -> tuple[bytes, bytes]:
         _, outputs = await asyncio.gather(_send_stdin(owned.process, stdin), _read_both(owned.process, output_limit))

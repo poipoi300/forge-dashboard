@@ -336,6 +336,12 @@ describe("SettingsPage service sections", () => {
     await user.click(screen.getByRole("checkbox", { name: "Queue issue" }));
     await user.click(formField("provider_route").getByRole("combobox"));
     await user.click(screen.getByRole("option", { name: "Codex" }));
+    const weight = formField("quota_weight").getByRole("slider", {
+      name: "Quota allocation weight",
+    });
+    weight.focus();
+    await user.keyboard("{ArrowRight}{ArrowRight}");
+    expect(weight.getAttribute("aria-valuenow")).toBe("3");
     await user.clear(
       formField("codex_quota").getByRole("spinbutton", { name: "Quota ceiling (%)" }),
     );
@@ -343,6 +349,7 @@ describe("SettingsPage service sections", () => {
       formField("codex_quota").getByRole("spinbutton", { name: "Quota ceiling (%)" }),
       "75",
     );
+    await user.type(formField("trusted_vouchers").getByRole("textbox"), "grok-triage{Enter}");
     await user.click(saveButton());
     await screen.findByText("Automation settings saved");
     expect(api.callsTo("PUT", "/api/services/automation/config").map((call) => call.body)).toEqual([
@@ -354,7 +361,13 @@ describe("SettingsPage service sections", () => {
             enabled: true,
             automatic_actions: ["queue-issue"],
             provider_route: "codex",
-            quota_weight: 1,
+            quota_weight: 3,
+            issue_check_retries: 0,
+            council_high_severity_label: null,
+            council_critical_severity_label: null,
+            vouched_label: "vouched",
+            trusted_vouchers: ["grok-triage"],
+            trusted_voucher_ids: [],
           },
         ],
         claude_quota: quota,

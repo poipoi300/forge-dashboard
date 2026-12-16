@@ -1,7 +1,7 @@
 // Issues and pull requests from GitHub: filterable lists, an issue with its
 // rendered body and comments, and every write (create, comment, close,
 // reopen, label, delegate to an agent) through the schema-built dialogs.
-import { Bot, ExternalLink, MessageSquare, Plus, Tag } from "lucide-react";
+import { Bot, ExternalLink, MessageSquare, Plus, Search, Tag } from "lucide-react";
 import { useState } from "react";
 import { useAction } from "@/api/query";
 import { RelativeTime } from "@/components/data";
@@ -22,20 +22,41 @@ function IssueDetail({ projectId, number }: { projectId: string; number: number 
     { project_id: projectId, number },
     { follow: ["github"] },
   );
+  const tracking = useAction(
+    "/api/services/agents/actions/issue-lifecycle",
+    { project_id: projectId, number },
+    { follow: ["agents", "github", "jobs"] },
+  );
+  const lifecycle = tracking.data?.lifecycle;
+  const trackingError =
+    tracking.error?.message ??
+    (tracking.isSuccess && !lifecycle
+      ? "Connect GitHub to verify issue edit history before delegating."
+      : null);
+  const tracked = tracking.data?.issue;
+  const repositoryChanged =
+    tracked?.url != null && detail.data != null && tracked.url !== detail.data.issue.html_url;
+  const approvedContent = repositoryChanged ? null : tracked;
   const context = { projectId };
+  const proposal = repositoryChanged ? null : lifecycle?.proposal;
   return (
     <QueryState query={detail} rows={6}>
       {(data) => (
         <article className="flex flex-col gap-3 rounded-md border border-rule bg-surface p-4">
           <header className="flex flex-col gap-1">
             <h3 className="text-base font-semibold">
-              {data.issue.title}{" "}
+              {approvedContent?.title ?? data.issue.title}{" "}
               <span className="font-normal text-ink-3">#{data.issue.number}</span>
             </h3>
             <div className="flex flex-wrap items-center gap-2 text-xs text-ink-3">
               <StatusMark tone={data.issue.state === "open" ? "good" : "neutral"}>
                 {data.issue.state}
               </StatusMark>
+              {lifecycle && !["untrusted", "closed"].includes(lifecycle.stage) ? (
+                <StatusMark tone={lifecycle.stage === "done" ? "good" : "info"}>
+                  {lifecycle.stage.replace("-", " ")}
+                </StatusMark>
+              ) : null}
               <span>
                 {data.issue.author ?? "someone"} opened <RelativeTime at={data.issue.created_at} />
               </span>
@@ -92,11 +113,31 @@ function IssueDetail({ projectId, number }: { projectId: string; number: number 
                 label="Reopen"
               />
             )}
+            {tracking.data?.council_enabled && lifecycle?.stage === "untrusted" ? (
+              <ActionButton
+                service="agents"
+                action="investigate-issue"
+                context={context}
+                input={{ issue_generation: lifecycle.ref }}
+                disabled={repositoryChanged || data.issue.state !== "open"}
+                size="xs"
+                icon={<Search />}
+              />
+            ) : null}
             <ActionButton
               service="agents"
               action="delegate-issue"
               context={context}
-              input={{ issue_number: number }}
+              input={{ issue_number: number, issue_generation: lifecycle?.ref }}
+              disabled={
+                !lifecycle ||
+                repositoryChanged ||
+                data.issue.state !== "open" ||
+                ["closed", "done", "in-progress", "investigating", "proposed"].includes(
+                  lifecycle.stage,
+                ) ||
+                (lifecycle.stage === "queued" && Boolean(lifecycle.job_id))
+              }
               size="xs"
               variant="default"
               icon={<Bot />}
@@ -104,11 +145,64 @@ function IssueDetail({ projectId, number }: { projectId: string; number: number 
               title="Run the agent on a branch in an isolated worktree; you review the branch before anything merges"
             />
           </div>
-          {data.body ? (
-            <Markdown>{data.body}</Markdown>
+          {trackingError || lifecycle?.failure ? (
+            <p className="text-xs text-ink-3">{trackingError || lifecycle?.failure}</p>
+          ) : null}
+          {repositoryChanged ? (
+            <p className="text-xs text-ink-3">Refresh the issue after its repository changes.</p>
+          ) : null}
+          {(approvedContent?.body ?? data.body) ? (
+            <Markdown>{approvedContent?.body ?? data.body}</Markdown>
           ) : (
             <p className="text-sm text-ink-3">No description.</p>
           )}
+          {lifecycle && proposal?.comment ? (
+            <section className="flex flex-col gap-2 border-t border-rule pt-3 text-sm">
+              <div className="flex flex-wrap items-center gap-2">
+                <h4 className="font-semibold">Council proposal</h4>
+                {lifecycle.stage === "proposed" ? (
+                  <StatusMark tone="warn">Awaiting approval</StatusMark>
+                ) : null}
+                <Chip>{proposal.disposition === "close" ? "Close issue" : "Triage issue"}</Chip>
+                {proposal.severity ? <Chip>Severity {proposal.severity}</Chip> : null}
+                {proposal.effort ? <Chip>Effort {proposal.effort}</Chip> : null}
+              </div>
+              <p className="font-medium [overflow-wrap:anywhere]">{proposal.summary}</p>
+              <p className="whitespace-pre-wrap [overflow-wrap:anywhere]">{proposal.comment}</p>
+              {proposal.evidence ? (
+                <p className="whitespace-pre-wrap text-ink-2 [overflow-wrap:anywhere]">
+                  <span className="font-medium">Evidence</span> {proposal.evidence}
+                </p>
+              ) : null}
+              {proposal.duplicate_of ? (
+                <a
+                  href={`https://github.com/${lifecycle.ref.repo}/issues/${proposal.duplicate_of}`}
+                  target="_blank"
+                  rel="noreferrer"
+                  className="w-fit text-info-ink underline underline-offset-2"
+                >
+                  View duplicate #{proposal.duplicate_of}
+                </a>
+              ) : null}
+              {lifecycle.stage === "proposed" && data.issue.state === "open" ? (
+                <div>
+                  <ActionButton
+                    service="agents"
+                    action="approve-issue-proposal"
+                    context={context}
+                    input={{ issue_generation: lifecycle.ref }}
+                    size="xs"
+                    variant="default"
+                    label={
+                      proposal.disposition === "close"
+                        ? "Approve and close issue"
+                        : "Approve and post findings"
+                    }
+                  />
+                </div>
+              ) : null}
+            </section>
+          ) : null}
           {data.comments.length ? (
             <ol className="flex flex-col gap-3 border-t border-rule pt-3">
               {data.comments.map((comment) => (

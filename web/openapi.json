@@ -4002,6 +4002,48 @@
         }
       }
     },
+    "/api/services/agents/actions/approve-issue-proposal": {
+      "post": {
+        "tags": [
+          "agents"
+        ],
+        "summary": "Approve Council proposal",
+        "description": "Publish Council findings and close this issue if the proposal calls for it.",
+        "operationId": "agents_approve_issue_proposal",
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/IssueGenerationInput"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "description": "Successful Response",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/IssueLifecycle"
+                }
+              }
+            }
+          },
+          "422": {
+            "description": "Validation Error",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
     "/api/services/agents/actions/branch-diff": {
       "post": {
         "tags": [
@@ -4128,6 +4170,48 @@
         }
       }
     },
+    "/api/services/agents/actions/delegate-next-issue": {
+      "post": {
+        "tags": [
+          "agents"
+        ],
+        "summary": "Delegate next queued issue",
+        "description": "Use the sandboxed Claude subscription to start the next quota-admissible issue.",
+        "operationId": "agents_delegate_next_issue",
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/NoInput"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "description": "Successful Response",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/JobRef"
+                }
+              }
+            }
+          },
+          "422": {
+            "description": "Validation Error",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
     "/api/services/agents/actions/discard-branch": {
       "post": {
         "tags": [
@@ -4212,6 +4296,90 @@
         }
       }
     },
+    "/api/services/agents/actions/investigate-issue": {
+      "post": {
+        "tags": [
+          "agents"
+        ],
+        "summary": "Investigate with Council",
+        "description": "Investigate this issue with two read-only models and compose a proposal.",
+        "operationId": "agents_investigate_issue",
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/IssueGenerationInput"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "description": "Successful Response",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/JobRef"
+                }
+              }
+            }
+          },
+          "422": {
+            "description": "Validation Error",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/api/services/agents/actions/issue-lifecycle": {
+      "post": {
+        "tags": [
+          "agents"
+        ],
+        "summary": "Issue lifecycle",
+        "description": "The current local issue generation, approval, and work status.",
+        "operationId": "agents_issue_lifecycle",
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/IssueRef"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "description": "Successful Response",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/IssueLifecycleResult"
+                }
+              }
+            }
+          },
+          "422": {
+            "description": "Validation Error",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
     "/api/services/agents/actions/merge-branch": {
       "post": {
         "tags": [
@@ -4279,6 +4447,48 @@
               "application/json": {
                 "schema": {
                   "$ref": "#/components/schemas/BranchRun"
+                }
+              }
+            }
+          },
+          "422": {
+            "description": "Validation Error",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/api/services/agents/actions/review-branch": {
+      "post": {
+        "tags": [
+          "agents"
+        ],
+        "summary": "Review",
+        "description": "Run a fresh advisory review of the current committed base and head.",
+        "operationId": "agents_review_branch",
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/BranchRunInput"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "description": "Successful Response",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/JobRef"
                 }
               }
             }
@@ -5867,6 +6077,255 @@
               "application/json": {
                 "schema": {
                   "$ref": "#/components/schemas/NoInputSnapshot"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/api/services/vouched/config": {
+      "get": {
+        "tags": [
+          "vouched"
+        ],
+        "summary": "Endpoint",
+        "operationId": "vouched_get_config",
+        "responses": {
+          "200": {
+            "description": "Successful Response",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/NoInput"
+                }
+              }
+            }
+          }
+        }
+      },
+      "put": {
+        "tags": [
+          "vouched"
+        ],
+        "summary": "Endpoint",
+        "operationId": "vouched_put_config",
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/NoInput"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "description": "Successful Response",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/NoInput"
+                }
+              }
+            }
+          },
+          "422": {
+            "description": "Validation Error",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/api/services/vouched/state": {
+      "get": {
+        "tags": [
+          "vouched"
+        ],
+        "summary": "Endpoint",
+        "operationId": "vouched_get_state",
+        "responses": {
+          "200": {
+            "description": "Successful Response",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/VouchedStateSnapshot"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/api/services/vouched/actions/check-issue": {
+      "post": {
+        "tags": [
+          "vouched"
+        ],
+        "summary": "Check issue vouch",
+        "description": "Evaluate whether one GitHub issue passes the repository's vouch policy.",
+        "operationId": "vouched_check_issue",
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/IssueRef"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "description": "Successful Response",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/VouchCheckResult"
+                }
+              }
+            }
+          },
+          "422": {
+            "description": "Validation Error",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/api/services/vouched/actions/check-pull": {
+      "post": {
+        "tags": [
+          "vouched"
+        ],
+        "summary": "Check pull request vouch",
+        "description": "Evaluate whether one GitHub pull request passes the repository's vouch and head-SHA guards.",
+        "operationId": "vouched_check_pull",
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/IssueRef"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "description": "Successful Response",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/VouchCheckResult"
+                }
+              }
+            }
+          },
+          "422": {
+            "description": "Validation Error",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/api/services/vouched/actions/pickups": {
+      "post": {
+        "tags": [
+          "vouched"
+        ],
+        "summary": "Vouched pickup history",
+        "description": "Recent vouched pickup and skip decisions, newest first.",
+        "operationId": "vouched_pickups",
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/PickupsInput"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "description": "Successful Response",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Pickups"
+                }
+              }
+            }
+          },
+          "422": {
+            "description": "Validation Error",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/api/services/vouched/actions/scan": {
+      "post": {
+        "tags": [
+          "vouched"
+        ],
+        "summary": "Scan vouched issues",
+        "description": "Scan open issues carrying the repo's vouched label and queue verified ones on local branches.",
+        "operationId": "vouched_scan",
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/ProjectRef"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "description": "Successful Response",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/VouchScanResult"
+                }
+              }
+            }
+          },
+          "422": {
+            "description": "Validation Error",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
                 }
               }
             }
@@ -7784,6 +8243,33 @@
               "group": "Harness"
             }
           },
+          "harness_route": {
+            "anyOf": [
+              {
+                "type": "string",
+                "enum": [
+                  "claude",
+                  "codex",
+                  "grok"
+                ]
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Harness Route",
+            "x-ui": {
+              "advanced": true,
+              "enum_labels": {
+                "claude": "Claude",
+                "codex": "Codex",
+                "grok": "Grok"
+              },
+              "group": "Harness",
+              "help": "Provider served by the harness. Manual review uses this route, the executable name, or Claude.",
+              "widget": "select"
+            }
+          },
           "kinds": {
             "$ref": "#/components/schemas/RunKinds",
             "x-ui": {
@@ -8366,6 +8852,73 @@
         ],
         "title": "BranchInput"
       },
+      "BranchReview": {
+        "properties": {
+          "base_sha": {
+            "type": "string",
+            "title": "Base Sha",
+            "x-ui": {
+              "format": "code"
+            }
+          },
+          "head_sha": {
+            "type": "string",
+            "title": "Head Sha",
+            "x-ui": {
+              "format": "code"
+            }
+          },
+          "status": {
+            "type": "string",
+            "enum": [
+              "running",
+              "completed",
+              "stale",
+              "failed"
+            ],
+            "title": "Status",
+            "x-ui": {
+              "format": "badge",
+              "tones": {
+                "failed": "bad",
+                "running": "info",
+                "stale": "warn"
+              }
+            }
+          },
+          "verdict": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Verdict"
+          },
+          "error": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Error"
+          }
+        },
+        "type": "object",
+        "required": [
+          "base_sha",
+          "head_sha",
+          "status",
+          "verdict",
+          "error"
+        ],
+        "title": "BranchReview"
+      },
       "BranchRun": {
         "properties": {
           "id": {
@@ -8467,6 +9020,33 @@
               }
             ],
             "title": "Job Id",
+            "x-ui": {
+              "hidden": true
+            }
+          },
+          "issue_generation": {
+            "anyOf": [
+              {
+                "$ref": "#/components/schemas/IssueGeneration"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "x-ui": {
+              "hidden": true
+            }
+          },
+          "checked_sha": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Checked Sha",
             "x-ui": {
               "hidden": true
             }
@@ -8598,6 +9178,16 @@
               }
             ],
             "title": "Hooks Installed"
+          },
+          "review": {
+            "anyOf": [
+              {
+                "$ref": "#/components/schemas/BranchReview"
+              },
+              {
+                "type": "null"
+              }
+            ]
           }
         },
         "type": "object",
@@ -8614,6 +9204,8 @@
           "created_at",
           "updated_at",
           "job_id",
+          "issue_generation",
+          "checked_sha",
           "agent_run_ids",
           "summary",
           "checks",
@@ -8626,7 +9218,8 @@
           "compliance_after",
           "still_failing",
           "deterministic_fixes",
-          "hooks_installed"
+          "hooks_installed",
+          "review"
         ],
         "title": "BranchRun"
       },
@@ -10201,6 +10794,57 @@
         ],
         "title": "ConflictPrediction"
       },
+      "ContentEdit": {
+        "properties": {
+          "id": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Id"
+          },
+          "editor": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Editor"
+          },
+          "editor_id": {
+            "anyOf": [
+              {
+                "type": "integer"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Editor Id"
+          },
+          "edited_at": {
+            "type": "string",
+            "format": "date-time",
+            "title": "Edited At"
+          }
+        },
+        "type": "object",
+        "required": [
+          "id",
+          "editor",
+          "editor_id",
+          "edited_at"
+        ],
+        "title": "ContentEdit",
+        "description": "One recorded edit from GitHub GraphQL `userContentEdits`."
+      },
       "CoverageReport": {
         "properties": {
           "path": {
@@ -10391,6 +11035,19 @@
             "type": "integer",
             "minimum": 1.0,
             "title": "Issue Number"
+          },
+          "issue_generation": {
+            "anyOf": [
+              {
+                "$ref": "#/components/schemas/IssueGeneration"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "x-ui": {
+              "hidden": true
+            }
           },
           "instructions": {
             "anyOf": [
@@ -15609,6 +16266,41 @@
         ],
         "title": "IntervalsInput"
       },
+      "IssueBrief": {
+        "properties": {
+          "number": {
+            "type": "integer",
+            "title": "Number"
+          },
+          "title": {
+            "type": "string",
+            "title": "Title"
+          },
+          "body": {
+            "type": "string",
+            "title": "Body"
+          },
+          "url": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Url"
+          }
+        },
+        "type": "object",
+        "required": [
+          "number",
+          "title",
+          "body",
+          "url"
+        ],
+        "title": "IssueBrief"
+      },
       "IssueFacts": {
         "properties": {
           "github": {
@@ -15765,6 +16457,187 @@
           "milestone_closed"
         ]
       },
+      "IssueGeneration": {
+        "properties": {
+          "repo": {
+            "type": "string",
+            "title": "Repo"
+          },
+          "number": {
+            "type": "integer",
+            "title": "Number"
+          },
+          "generation": {
+            "type": "integer",
+            "title": "Generation"
+          }
+        },
+        "type": "object",
+        "required": [
+          "repo",
+          "number",
+          "generation"
+        ],
+        "title": "IssueGeneration"
+      },
+      "IssueGenerationInput": {
+        "properties": {
+          "project_id": {
+            "type": "string",
+            "title": "Project Id",
+            "x-ui": {
+              "bind": "project",
+              "hidden": true
+            }
+          },
+          "issue_generation": {
+            "$ref": "#/components/schemas/IssueGeneration",
+            "x-ui": {
+              "hidden": true
+            }
+          }
+        },
+        "type": "object",
+        "required": [
+          "project_id",
+          "issue_generation"
+        ],
+        "title": "IssueGenerationInput"
+      },
+      "IssueLifecycle": {
+        "properties": {
+          "ref": {
+            "$ref": "#/components/schemas/IssueGeneration"
+          },
+          "stage": {
+            "$ref": "#/components/schemas/IssueStage"
+          },
+          "proposal": {
+            "anyOf": [
+              {
+                "$ref": "#/components/schemas/IssueProposal"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
+          "approval": {
+            "anyOf": [
+              {
+                "type": "string",
+                "enum": [
+                  "maintainer",
+                  "owner",
+                  "vouch"
+                ]
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Approval"
+          },
+          "vouch_key": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Vouch Key"
+          },
+          "job_id": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Job Id"
+          },
+          "branch_run_id": {
+            "anyOf": [
+              {
+                "type": "integer"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Branch Run Id"
+          },
+          "attempts": {
+            "type": "integer",
+            "title": "Attempts",
+            "default": 0
+          },
+          "failure": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Failure"
+          }
+        },
+        "type": "object",
+        "required": [
+          "ref",
+          "stage",
+          "proposal",
+          "approval",
+          "vouch_key",
+          "job_id",
+          "branch_run_id",
+          "attempts",
+          "failure"
+        ],
+        "title": "IssueLifecycle"
+      },
+      "IssueLifecycleResult": {
+        "properties": {
+          "lifecycle": {
+            "anyOf": [
+              {
+                "$ref": "#/components/schemas/IssueLifecycle"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
+          "issue": {
+            "anyOf": [
+              {
+                "$ref": "#/components/schemas/IssueBrief"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
+          "council_enabled": {
+            "type": "boolean",
+            "title": "Council Enabled",
+            "default": false
+          }
+        },
+        "type": "object",
+        "title": "IssueLifecycleResult",
+        "required": [
+          "lifecycle",
+          "issue",
+          "council_enabled"
+        ]
+      },
       "IssueListInput": {
         "properties": {
           "project_id": {
@@ -15844,6 +16717,106 @@
         ],
         "title": "IssueListInput"
       },
+      "IssueProposal": {
+        "properties": {
+          "summary": {
+            "type": "string",
+            "minLength": 1,
+            "title": "Summary"
+          },
+          "disposition": {
+            "type": "string",
+            "enum": [
+              "triage",
+              "close"
+            ],
+            "title": "Disposition"
+          },
+          "comment": {
+            "anyOf": [
+              {
+                "type": "string",
+                "maxLength": 4000,
+                "minLength": 1
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Comment"
+          },
+          "severity": {
+            "anyOf": [
+              {
+                "type": "string",
+                "enum": [
+                  "low",
+                  "medium",
+                  "high",
+                  "critical"
+                ]
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Severity"
+          },
+          "effort": {
+            "anyOf": [
+              {
+                "type": "string",
+                "enum": [
+                  "small",
+                  "medium",
+                  "large"
+                ]
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Effort"
+          },
+          "duplicate_of": {
+            "anyOf": [
+              {
+                "type": "integer",
+                "exclusiveMinimum": 0.0
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Duplicate Of"
+          },
+          "evidence": {
+            "anyOf": [
+              {
+                "type": "string",
+                "maxLength": 4000,
+                "minLength": 1
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Evidence"
+          }
+        },
+        "type": "object",
+        "required": [
+          "summary",
+          "disposition",
+          "comment",
+          "severity",
+          "effort",
+          "duplicate_of",
+          "evidence"
+        ],
+        "title": "IssueProposal",
+        "description": "A disposition bound to the generation under investigation."
+      },
       "IssueRef": {
         "properties": {
           "project_id": {
@@ -15869,6 +16842,20 @@
           "number"
         ],
         "title": "IssueRef"
+      },
+      "IssueStage": {
+        "type": "string",
+        "enum": [
+          "untrusted",
+          "investigating",
+          "proposed",
+          "triaged",
+          "closed",
+          "queued",
+          "in-progress",
+          "done"
+        ],
+        "title": "IssueStage"
       },
       "JUnitReport": {
         "properties": {
@@ -18084,6 +19071,59 @@
         ],
         "title": "PathInput"
       },
+      "Pickups": {
+        "properties": {
+          "records": {
+            "items": {
+              "$ref": "#/components/schemas/VouchedPickupRecord"
+            },
+            "type": "array",
+            "title": "Records",
+            "x-ui": {
+              "columns": [
+                "project_id",
+                "issue_number",
+                "status",
+                "reason",
+                "vouched_by",
+                "updated_at"
+              ]
+            }
+          }
+        },
+        "type": "object",
+        "required": [
+          "records"
+        ],
+        "title": "Pickups"
+      },
+      "PickupsInput": {
+        "properties": {
+          "project_id": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Project Id",
+            "x-ui": {
+              "bind": "project"
+            }
+          },
+          "limit": {
+            "type": "integer",
+            "maximum": 200.0,
+            "minimum": 1.0,
+            "title": "Limit",
+            "default": 50
+          }
+        },
+        "type": "object",
+        "title": "PickupsInput"
+      },
       "PinnedMetric": {
         "properties": {
           "id": {
@@ -20054,19 +21094,29 @@
                 "reopen-issue",
                 "set-labels",
                 "rerun-failed-jobs",
-                "queue-issue"
+                "queue-issue",
+                "dispatch-issue",
+                "review-branch",
+                "investigate-issue",
+                "apply-issue-triage",
+                "apply-high-severity"
               ],
               "x-ui": {
                 "enum_labels": {
+                  "apply-high-severity": "Allow high-severity Council triage for maintainer-authored issues",
+                  "apply-issue-triage": "Apply Council triage for maintainer-authored issues",
                   "close-issue": "Close issue",
                   "comment": "Comment",
                   "create-issue": "Create issue",
+                  "dispatch-issue": "Start queued issue fixes",
+                  "investigate-issue": "Investigate issues with Council",
                   "merge-branch": "Merge branch",
                   "open-pull-request": "Open pull request",
                   "push": "Push",
                   "queue-issue": "Queue issue",
                   "reopen-issue": "Reopen issue",
                   "rerun-failed-jobs": "Re-run failed jobs",
+                  "review-branch": "Review agent branches",
                   "set-labels": "Set labels"
                 }
               }
@@ -20096,9 +21146,85 @@
           "quota_weight": {
             "type": "integer",
             "minimum": 0.0,
-            "title": "Quota Weight",
-            "description": "Share of this provider's automation budget relative to other enabled repos.",
-            "default": 1
+            "title": "Quota allocation weight",
+            "description": "Relative to other enabled repositories on this provider. Zero disables automated model calls. Repositories with queued work can use idle allocation.",
+            "default": 1,
+            "x-ui": {
+              "widget": "slider"
+            }
+          },
+          "issue_check_retries": {
+            "type": "integer",
+            "maximum": 10.0,
+            "minimum": 0.0,
+            "title": "Issue Check Retries",
+            "description": "Extra implementation attempts after failed issue checks.",
+            "default": 0
+          },
+          "council_high_severity_label": {
+            "anyOf": [
+              {
+                "type": "string",
+                "maxLength": 64,
+                "minLength": 1
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Council High Severity Label",
+            "description": "Maintainer-applied GitHub label that corroborates a high-severity Council proposal."
+          },
+          "council_critical_severity_label": {
+            "anyOf": [
+              {
+                "type": "string",
+                "maxLength": 64,
+                "minLength": 1
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Council Critical Severity Label",
+            "description": "Maintainer-applied GitHub label that corroborates a critical Council proposal."
+          },
+          "vouched_label": {
+            "type": "string",
+            "maxLength": 64,
+            "minLength": 1,
+            "title": "Vouched label",
+            "description": "GitHub label marking an issue or PR as approved for automated pickup.",
+            "default": "vouched",
+            "x-ui": {
+              "placeholder": "vouched"
+            }
+          },
+          "trusted_vouchers": {
+            "items": {
+              "type": "string",
+              "pattern": "^[A-Za-z0-9](?:[A-Za-z0-9-]{0,37}[A-Za-z0-9])?(?:\\[bot\\])?$"
+            },
+            "type": "array",
+            "title": "Trusted vouchers",
+            "description": "Additional GitHub logins (including app bots like name[bot]) allowed to apply the vouched label alongside the maintainer.",
+            "default": [],
+            "x-ui": {
+              "widget": "tags"
+            }
+          },
+          "trusted_voucher_ids": {
+            "items": {
+              "type": "integer",
+              "minimum": 1.0
+            },
+            "type": "array",
+            "title": "Trusted voucher IDs",
+            "description": "Optional immutable GitHub user/bot database IDs. When set, vouch checks require an ID match instead of relying on mutable logins.",
+            "default": [],
+            "x-ui": {
+              "advanced": true
+            }
           }
         },
         "additionalProperties": false,
@@ -20676,6 +21802,12 @@
             "$ref": "#/components/schemas/RunKindSettings",
             "x-ui": {
               "group": "Update dependencies"
+            }
+          },
+          "review": {
+            "$ref": "#/components/schemas/RunKindSettings",
+            "x-ui": {
+              "group": "Branch review"
             }
           }
         },
@@ -23127,6 +24259,456 @@
           "ctx"
         ],
         "title": "ValidationError"
+      },
+      "VouchCheckResult": {
+        "properties": {
+          "repo": {
+            "type": "string",
+            "title": "Repo",
+            "x-ui": {
+              "format": "code"
+            }
+          },
+          "number": {
+            "type": "integer",
+            "title": "Number"
+          },
+          "is_pull_request": {
+            "type": "boolean",
+            "title": "Is Pull Request"
+          },
+          "policy_enabled": {
+            "type": "boolean",
+            "title": "Policy Enabled"
+          },
+          "auto_pickup_allowed": {
+            "type": "boolean",
+            "title": "Auto Pickup Allowed"
+          },
+          "verdict": {
+            "$ref": "#/components/schemas/VouchVerdict"
+          }
+        },
+        "type": "object",
+        "required": [
+          "repo",
+          "number",
+          "is_pull_request",
+          "policy_enabled",
+          "auto_pickup_allowed",
+          "verdict"
+        ],
+        "title": "VouchCheckResult",
+        "description": "Inspection result for one issue or PR against the repository's vouch policy."
+      },
+      "VouchComment": {
+        "properties": {
+          "id": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "integer"
+              }
+            ],
+            "title": "Id"
+          },
+          "author": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Author"
+          },
+          "author_id": {
+            "anyOf": [
+              {
+                "type": "integer"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Author Id"
+          },
+          "body": {
+            "type": "string",
+            "title": "Body"
+          },
+          "created_at": {
+            "type": "string",
+            "format": "date-time",
+            "title": "Created At"
+          },
+          "last_edited_at": {
+            "anyOf": [
+              {
+                "type": "string",
+                "format": "date-time"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Last Edited At"
+          },
+          "edits": {
+            "anyOf": [
+              {
+                "items": {
+                  "$ref": "#/components/schemas/ContentEdit"
+                },
+                "type": "array"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Edits"
+          },
+          "edits_complete": {
+            "type": "boolean",
+            "title": "Edits Complete",
+            "default": true
+          }
+        },
+        "type": "object",
+        "required": [
+          "id",
+          "author",
+          "author_id",
+          "body",
+          "created_at",
+          "last_edited_at",
+          "edits",
+          "edits_complete"
+        ],
+        "title": "VouchComment",
+        "description": "One comment on the issue or pull request, together with its edit audit trail."
+      },
+      "VouchScanResult": {
+        "properties": {
+          "project_id": {
+            "type": "string",
+            "title": "Project Id"
+          },
+          "repo": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Repo"
+          },
+          "dispatched": {
+            "type": "integer",
+            "title": "Dispatched",
+            "default": 0
+          },
+          "skipped": {
+            "type": "integer",
+            "title": "Skipped",
+            "default": 0
+          },
+          "already_dispatched": {
+            "type": "integer",
+            "title": "Already Dispatched",
+            "default": 0
+          },
+          "records": {
+            "items": {
+              "$ref": "#/components/schemas/VouchedPickupRecord"
+            },
+            "type": "array",
+            "title": "Records"
+          }
+        },
+        "type": "object",
+        "required": [
+          "project_id",
+          "repo",
+          "dispatched",
+          "skipped",
+          "already_dispatched",
+          "records"
+        ],
+        "title": "VouchScanResult",
+        "description": "Summary of scanning one project's open vouched issues."
+      },
+      "VouchVerdict": {
+        "properties": {
+          "approved": {
+            "type": "boolean",
+            "title": "Approved"
+          },
+          "reason": {
+            "type": "string",
+            "enum": [
+              "vouched",
+              "not-open",
+              "missing-label",
+              "labels-incomplete",
+              "timeline-incomplete",
+              "comments-incomplete",
+              "untrusted-voucher",
+              "untrusted-title-rename",
+              "untrusted-edit-after-vouch",
+              "unverified-edit-history",
+              "missing-pr-sha",
+              "pr-head-changed-after-vouch",
+              "unattested-pr-sha",
+              "provider-route-mismatch",
+              "quota-route-unavailable"
+            ],
+            "title": "Reason"
+          },
+          "vouched_by": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Vouched By"
+          },
+          "vouched_at": {
+            "anyOf": [
+              {
+                "type": "string",
+                "format": "date-time"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Vouched At"
+          },
+          "vouch_key": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Vouch Key"
+          },
+          "trusted_comments": {
+            "items": {
+              "$ref": "#/components/schemas/VouchComment"
+            },
+            "type": "array",
+            "title": "Trusted Comments",
+            "default": []
+          },
+          "detail": {
+            "type": "string",
+            "title": "Detail",
+            "default": ""
+          }
+        },
+        "type": "object",
+        "required": [
+          "approved",
+          "reason",
+          "vouched_by",
+          "vouched_at",
+          "vouch_key",
+          "trusted_comments",
+          "detail"
+        ],
+        "title": "VouchVerdict",
+        "description": "Outcome of verifying one issue or pull request against a repository policy."
+      },
+      "VouchedPickupRecord": {
+        "properties": {
+          "repo": {
+            "type": "string",
+            "title": "Repo",
+            "x-ui": {
+              "format": "code"
+            }
+          },
+          "project_id": {
+            "type": "string",
+            "title": "Project Id",
+            "x-ui": {
+              "short_label": "project"
+            }
+          },
+          "issue_number": {
+            "type": "integer",
+            "title": "Issue Number",
+            "x-ui": {
+              "short_label": "#"
+            }
+          },
+          "issue_title": {
+            "type": "string",
+            "title": "Issue Title"
+          },
+          "status": {
+            "type": "string",
+            "enum": [
+              "dispatched",
+              "skipped"
+            ],
+            "title": "Status",
+            "x-ui": {
+              "format": "badge",
+              "tones": {
+                "dispatched": "info",
+                "skipped": "warn"
+              }
+            }
+          },
+          "reason": {
+            "type": "string",
+            "enum": [
+              "vouched",
+              "not-open",
+              "missing-label",
+              "labels-incomplete",
+              "timeline-incomplete",
+              "comments-incomplete",
+              "untrusted-voucher",
+              "untrusted-title-rename",
+              "untrusted-edit-after-vouch",
+              "unverified-edit-history",
+              "missing-pr-sha",
+              "pr-head-changed-after-vouch",
+              "unattested-pr-sha",
+              "provider-route-mismatch",
+              "quota-route-unavailable"
+            ],
+            "title": "Reason",
+            "x-ui": {
+              "format": "badge"
+            }
+          },
+          "vouched_by": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Vouched By"
+          },
+          "vouch_key": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Vouch Key",
+            "x-ui": {
+              "hidden": true
+            }
+          },
+          "job_id": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Job Id",
+            "x-ui": {
+              "format": "code"
+            }
+          },
+          "detail": {
+            "type": "string",
+            "title": "Detail",
+            "default": ""
+          },
+          "updated_at": {
+            "type": "number",
+            "title": "Updated At",
+            "x-ui": {
+              "format": "relative-time",
+              "short_label": "updated"
+            }
+          }
+        },
+        "type": "object",
+        "required": [
+          "repo",
+          "project_id",
+          "issue_number",
+          "issue_title",
+          "status",
+          "reason",
+          "vouched_by",
+          "vouch_key",
+          "job_id",
+          "detail",
+          "updated_at"
+        ],
+        "title": "VouchedPickupRecord",
+        "description": "Persisted UI history outcome for one vouched issue candidate."
+      },
+      "VouchedState": {
+        "properties": {
+          "records": {
+            "items": {
+              "$ref": "#/components/schemas/VouchedPickupRecord"
+            },
+            "type": "array",
+            "title": "Records",
+            "x-ui": {
+              "columns": [
+                "project_id",
+                "issue_number",
+                "status",
+                "reason",
+                "vouched_by",
+                "updated_at"
+              ]
+            }
+          }
+        },
+        "type": "object",
+        "title": "VouchedState",
+        "required": [
+          "records"
+        ]
+      },
+      "VouchedStateSnapshot": {
+        "properties": {
+          "rev": {
+            "type": "integer",
+            "title": "Rev"
+          },
+          "state": {
+            "$ref": "#/components/schemas/VouchedState"
+          }
+        },
+        "type": "object",
+        "required": [
+          "rev",
+          "state"
+        ],
+        "title": "VouchedStateSnapshot"
       },
       "WebhookTarget": {
         "properties": {

@@ -577,9 +577,9 @@ class StandardsService(Service[StandardsConfig, StandardsState], ProjectListener
                     )
                     agent_ids.append(agent.run_id)
                     if agent.outcome != "succeeded":
-                        run = await branch_work.finish(
+                        run = await self._agents.finish_branch_run(
                             run.model_copy(update={"agent_run_ids": agent_ids}),
-                            record.path,
+                            record,
                             summary="agent run failed",
                             error=agent.outcome,
                         )
@@ -614,9 +614,9 @@ class StandardsService(Service[StandardsConfig, StandardsState], ProjectListener
                         "deterministic_fixes": changed,
                     }
                 )
-                run = await branch_work.finish(
+                run = await self._agents.finish_branch_run(
                     run,
-                    record.path,
+                    record,
                     summary=summary,
                     empty_error=f"no changes; symlinks need a manual fix: {', '.join(refused)}" if refused else None,
                 )
@@ -658,7 +658,7 @@ class StandardsService(Service[StandardsConfig, StandardsState], ProjectListener
                 if symlinks:
                     reason = f"symlinks need a manual fix: {', '.join(symlinks)}"
                     context.log(f"adopt skipped, the agent could write through the symlinks: {', '.join(symlinks)}")
-                    run = await branch_work.finish(run, record.path, summary=reason, error=reason)
+                    await self._agents.finish_branch_run(run, record, summary=reason, error=reason)
                     return JobOutcome(status=JobStatus.FAILED, summary=reason)
                 listing = await gitops.output(worktree.path, "ls-files")
                 try:
@@ -682,9 +682,9 @@ class StandardsService(Service[StandardsConfig, StandardsState], ProjectListener
                     agent_ids.append(agent.run_id)
                     if agent.outcome != "succeeded":
                         # The repair loop is for a manifest the agent got wrong, not for a run that failed outright.
-                        run = await branch_work.finish(
+                        run = await self._agents.finish_branch_run(
                             run.model_copy(update={"agent_run_ids": agent_ids, "agent_attempts": len(agent_ids)}),
-                            record.path,
+                            record,
                             summary="agent run failed",
                             error=agent.outcome,
                         )
@@ -702,9 +702,9 @@ class StandardsService(Service[StandardsConfig, StandardsState], ProjectListener
                     context.log(f"attempt {attempt}: manifest invalid:\n{problems}")
                 await worktrees.commit_all(worktree.path, "Add forge.project.toml")
                 run = run.model_copy(update={"agent_run_ids": agent_ids, "agent_attempts": len(agent_ids)})
-                run = await branch_work.finish(
+                await self._agents.finish_branch_run(
                     run,
-                    record.path,
+                    record,
                     summary="manifest valid" if problems is None else "invalid",
                     error=None if problems is None else problems,
                 )

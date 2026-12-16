@@ -328,6 +328,33 @@ class JobsService(Service[JobsConfig, JobsState]):
             await job.finished.wait()
         return await self._load_summary(job_id)
 
+    def is_active(self, job_id: str) -> bool:
+        return job_id in self._jobs
+
+    def queued_model_projects(self) -> set[str]:
+        """Projects with automated model jobs still waiting on a job resource."""
+        model_kinds = {
+            "agents.delegate",
+            "agents.investigate-issue",
+            "agents.review-branch",
+            "agents.update-deps",
+            "forks.sync",
+            "standards.adopt",
+            "standards.bring-up",
+        }
+        return {
+            job.summary.project_id
+            for job in self._jobs.values()
+            if job.automated
+            and job.summary.project_id is not None
+            and job.summary.kind in model_kinds
+            and (
+                job.summary.status is JobStatus.QUEUED
+                or job.summary.waiting_for == "agent"
+                or job.summary.kind == "agents.delegate"
+            )
+        }
+
     def _semaphore(self, resource: str) -> asyncio.Semaphore:
         semaphore = self._semaphores.get(resource)
         if semaphore is None:

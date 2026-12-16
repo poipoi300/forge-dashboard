@@ -17,7 +17,7 @@ from pydantic import BaseModel, ConfigDict, Field, field_validator
 _WRITE_MARKER = re.compile(r"\n\n<!-- forge-dashboard-write:[0-9a-f]{64} -->\s*$")
 
 
-def _display_body(value: str | None) -> str | None:
+def display_issue_body(value: str | None) -> str | None:
     return None if value is None else _WRITE_MARKER.sub("", value)
 
 
@@ -72,8 +72,9 @@ class IssuePayload(Payload):
     comments: int = 0
     created_at: datetime
     updated_at: datetime
+    closed_at: datetime | None = None
     pull_request: dict[str, object] | None = None
-    _strip_marker = field_validator("body", mode="after")(_display_body)
+    _strip_marker = field_validator("body", mode="after")(display_issue_body)
 
     @property
     def is_pull_request(self) -> bool:
@@ -90,7 +91,127 @@ class CommentPayload(Payload):
     body: str | None = None
     html_url: str
     created_at: datetime
-    _strip_marker = field_validator("body", mode="after")(_display_body)
+    _strip_marker = field_validator("body", mode="after")(display_issue_body)
+
+
+class GraphQLActorPayload(Payload):
+    typename: str | None = Field(None, alias="__typename")
+    login: str
+    database_id: int | None = Field(None, alias="databaseId")
+
+    @property
+    def normalized_login(self) -> str:
+        if self.typename == "Bot" and not self.login.endswith("[bot]"):
+            return f"{self.login}[bot]"
+        return self.login
+
+
+class ForwardPageInfoPayload(Payload):
+    has_next_page: bool = Field(alias="hasNextPage")
+
+
+class BackwardPageInfoPayload(Payload):
+    has_previous_page: bool = Field(alias="hasPreviousPage")
+
+
+class ContentEditNodePayload(Payload):
+    id: str | None = None
+    edited_at: datetime = Field(alias="editedAt")
+    editor: GraphQLActorPayload | None = None
+
+
+class ContentEditConnectionPayload(Payload):
+    total_count: int | None = Field(None, alias="totalCount")
+    page_info: ForwardPageInfoPayload = Field(alias="pageInfo")
+    nodes: list[ContentEditNodePayload]
+
+
+class VouchLabelConnectionPayload(Payload):
+    page_info: ForwardPageInfoPayload = Field(alias="pageInfo")
+    nodes: list[LabelPayload]
+
+
+class TimelineCommitPayload(Payload):
+    oid: str
+    committed_date: datetime | None = Field(None, alias="committedDate")
+    pushed_date: datetime | None = Field(None, alias="pushedDate")
+
+
+class VouchTimelineNodePayload(Payload):
+    typename: str | None = Field(None, alias="__typename")
+    id: str | None = None
+    created_at: datetime | None = Field(None, alias="createdAt")
+    actor: GraphQLActorPayload | None = None
+    label: LabelPayload | None = None
+    commit: TimelineCommitPayload | None = None
+    after_commit: ReviewCommitPayload | None = Field(None, alias="afterCommit")
+
+
+class VouchTimelineConnectionPayload(Payload):
+    total_count: int | None = Field(None, alias="totalCount")
+    page_info: BackwardPageInfoPayload = Field(alias="pageInfo")
+    nodes: list[VouchTimelineNodePayload]
+
+
+class VouchCommentNodePayload(Payload):
+    id: str
+    database_id: int | None = Field(None, alias="databaseId")
+    author: GraphQLActorPayload | None = None
+    body: str = ""
+    created_at: datetime = Field(alias="createdAt")
+    last_edited_at: datetime | None = Field(None, alias="lastEditedAt")
+    user_content_edits: ContentEditConnectionPayload | None = Field(None, alias="userContentEdits")
+
+
+class VouchCommentConnectionPayload(Payload):
+    page_info: BackwardPageInfoPayload = Field(alias="pageInfo")
+    nodes: list[VouchCommentNodePayload]
+
+
+class ReviewCommitPayload(Payload):
+    oid: str
+
+
+class VouchReviewNodePayload(Payload):
+    database_id: int | None = Field(None, alias="databaseId")
+    author: GraphQLActorPayload | None = None
+    state: str
+    submitted_at: datetime | None = Field(None, alias="submittedAt")
+    commit: ReviewCommitPayload | None = None
+
+
+class VouchReviewConnectionPayload(Payload):
+    page_info: BackwardPageInfoPayload = Field(alias="pageInfo")
+    nodes: list[VouchReviewNodePayload]
+
+
+class VouchSubjectNodePayload(Payload):
+    id: str | None = None
+    last_edited_at: datetime | None = Field(None, alias="lastEditedAt")
+    number: int
+    state: str
+    title: str
+    body: str = ""
+    url: str
+    author: GraphQLActorPayload | None = None
+    created_at: datetime = Field(alias="createdAt")
+    updated_at: datetime = Field(alias="updatedAt")
+    closed_at: datetime | None = Field(None, alias="closedAt")
+    head_ref_oid: str | None = Field(None, alias="headRefOid")
+    labels: VouchLabelConnectionPayload
+    timeline_items: VouchTimelineConnectionPayload = Field(alias="timelineItems")
+    user_content_edits: ContentEditConnectionPayload | None = Field(None, alias="userContentEdits")
+    comments: VouchCommentConnectionPayload
+    reviews: VouchReviewConnectionPayload | None = None
+
+
+class VouchSubjectRepoPayload(Payload):
+    name_with_owner: str = Field(alias="nameWithOwner")
+    subject: VouchSubjectNodePayload | None = None
+
+
+class VouchSubjectQueryPayload(Payload):
+    repository: VouchSubjectRepoPayload | None = None
 
 
 class BranchRefPayload(Payload):
@@ -103,6 +224,7 @@ class PullPayload(Payload):
     title: str
     state: str
     draft: bool = False
+    merged: bool = False
     user: UserPayload | None = None
     html_url: str
     created_at: datetime

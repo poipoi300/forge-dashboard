@@ -7,8 +7,9 @@ import json
 import shutil
 import sys
 import time
-from collections.abc import Awaitable, Callable, Iterator
+from collections.abc import Awaitable, Callable, Collection, Iterator, Mapping
 from contextlib import contextmanager
+from dataclasses import dataclass
 from pathlib import Path
 
 from pydantic import ValidationError
@@ -29,6 +30,12 @@ if sys.platform != "win32":
 
 NAMESPACE = "model-admission"
 REFRESH_TIMEOUT_S = 40
+
+
+@dataclass(frozen=True)
+class QueuedCall:
+    repo: str
+    kind: str
 
 
 def provider_executable(provider: ProviderRoute) -> str:
@@ -82,6 +89,10 @@ class ModelAdmission:
         self._feed = feed
         self._clock = clock
         self._refresh_lock = asyncio.Lock()
+        self._changed = asyncio.Event()
+        self._waiting: dict[ProviderRoute, dict[str, QueuedCall]] = {}
+        self._selected: dict[ProviderRoute, str] = {}
+        self.queued_repos: Callable[[ProviderRoute], Awaitable[Collection[str]]] | None = None
         self._leases = db.path.parent / "model-calls"
 
     @contextmanager
@@ -118,21 +129,74 @@ class ModelAdmission:
         repo: str,
         kind: str,
         policy: QuotaPolicy,
-        share: float,
+        shares: Mapping[str, float],
     ) -> float:
-        async with self._refresh_lock:
-            await self._recover_provider(provider)
-            snapshot = await self._feed(provider)
+        waiting = self._waiting.setdefault(provider, {})
+        if call_id in waiting:
+            raise AdmissionDenied("model call is already queued")
+        waiting[call_id] = QueuedCall(repo, kind)
+        try:
+            while True:
+                async with self._refresh_lock:
+                    selected = self._selected.get(provider)
+                    if selected is None or selected == call_id:
+                        await self._recover_provider(provider)
+                        snapshot = await self._feed(provider)
+                        decision = await self._try_reserve(provider, call_id, job_id, policy, shares, waiting, snapshot)
+                        if isinstance(decision, float):
+                            return decision
+                        self._selected[provider] = decision
+                        self._wake()
+                    changed = self._changed
+                await changed.wait()
+        finally:
+            del waiting[call_id]
+            if self._selected.get(provider) == call_id:
+                del self._selected[provider]
+            self._wake()
+
+    def _wake(self) -> None:
+        self._changed.set()
+        self._changed = asyncio.Event()
+
+    async def _try_reserve(
+        self,
+        provider: ProviderRoute,
+        call_id: str,
+        job_id: str,
+        policy: QuotaPolicy,
+        shares: Mapping[str, float],
+        waiting: Mapping[str, QueuedCall],
+        snapshot: QuotaSnapshot,
+    ) -> float | str:
         while True:
             previous = await self._db.kv_get(NAMESPACE, provider)
             ledger = QuotaLedger.model_validate(previous) if previous is not None else QuotaLedger()
+            upstream = await self.queued_repos(provider) if self.queued_repos is not None else ()
             now = self._clock()
             ledger.reconcile(snapshot, provider, policy, now)
             denied: AdmissionDenied | None = None
             try:
                 if snapshot.ordinary_usage_allowed is False or snapshot.limit_reached:
                     raise AdmissionDenied("the provider reports a usage limit")
-                ledger.reserve(call_id, job_id=job_id, repo=repo, kind=kind, policy=policy, share=share, now=now)
+                if call_id in ledger.reservations:
+                    raise AdmissionDenied("model call already has a reservation")
+                call = waiting[call_id]
+                demand = {candidate.repo for candidate in waiting.values()} | set(upstream)
+                if self._selected.get(provider) is None:
+                    next_call = _next_call(ledger, waiting, policy, shares, demand, now)
+                    if next_call is not None and next_call != call_id:
+                        return next_call
+                ledger.reserve(
+                    call_id,
+                    job_id=job_id,
+                    repo=call.repo,
+                    kind=call.kind,
+                    policy=policy,
+                    shares=shares,
+                    waiting=demand,
+                    now=now,
+                )
             except AdmissionDenied as error:
                 denied = error
             if await self._db.kv_compare_and_set(NAMESPACE, provider, previous, ledger.model_dump(mode="json")):
@@ -153,16 +217,43 @@ class ModelAdmission:
             if reservation is None or reservation.ended_at is not None:
                 return
             if dispatched:
+                reservation.dispatched = True
                 reservation.ended_at = ended_at
             else:
                 del ledger.reservations[call_id]
             if await self._db.kv_compare_and_set(NAMESPACE, provider, previous, ledger.model_dump(mode="json")):
                 return
 
+    async def start_call(self, provider: ProviderRoute, call_id: str) -> None:
+        """Record that provider debits may now be attributable to this reservation."""
+        while (previous := await self._db.kv_get(NAMESPACE, provider)) is not None:
+            ledger = QuotaLedger.model_validate(previous)
+            reservation = ledger.reservations.get(call_id)
+            if reservation is None or reservation.ended_at is not None:
+                break
+            reservation.dispatched = True
+            if await self._db.kv_compare_and_set(NAMESPACE, provider, previous, ledger.model_dump(mode="json")):
+                return
+        raise AdmissionDenied("the model call no longer has a live reservation")
+
     async def recover(self) -> None:
         """Keep interrupted calls reserved until the next observation after restart."""
         for provider in await self._db.kv_all(NAMESPACE):
             await self._recover_provider(provider)
+
+    async def refresh_ledger(self, provider: ProviderRoute, policy: QuotaPolicy) -> QuotaLedger:
+        """Refresh and settle the account before selecting a scheduled issue."""
+        async with self._refresh_lock:
+            await self._recover_provider(provider)
+            snapshot = await self._feed(provider)
+            while True:
+                previous = await self._db.kv_get(NAMESPACE, provider)
+                ledger = QuotaLedger.model_validate(previous) if previous is not None else QuotaLedger()
+                ledger.reconcile(snapshot, provider, policy, self._clock())
+                if await self._db.kv_compare_and_set(NAMESPACE, provider, previous, ledger.model_dump(mode="json")):
+                    if snapshot.ordinary_usage_allowed is False or snapshot.limit_reached:
+                        raise AdmissionDenied("the provider reports a usage limit")
+                    return ledger
 
     async def _recover_provider(self, provider: str) -> None:
         raw = await self._db.kv_get(NAMESPACE, provider)
@@ -174,4 +265,28 @@ class ModelAdmission:
                 continue
             row = await self._db.fetch_one("SELECT ended_at FROM jobs WHERE id = ?", (reservation.job_id,))
             if row is not None and row["ended_at"] is not None:
-                await self.finish(provider, call_id)
+                await self.finish(provider, call_id, dispatched=reservation.dispatched)
+
+
+def _next_call(
+    ledger: QuotaLedger,
+    waiting: Mapping[str, QueuedCall],
+    policy: QuotaPolicy,
+    shares: Mapping[str, float],
+    demand: set[str],
+    now: float,
+) -> str | None:
+    choices: dict[str, str] = {}
+    for call_id, call in waiting.items():
+        if call.repo in choices:
+            continue
+        try:
+            ledger.quote(call.repo, call.kind, policy, shares, demand, now)
+        except AdmissionDenied:
+            continue
+        choices[call.repo] = call_id
+    return min(
+        choices.values(),
+        key=lambda key: ledger.priority(waiting[key].repo, waiting[key].kind, policy, shares[waiting[key].repo]),
+        default=None,
+    )

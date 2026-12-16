@@ -4,6 +4,7 @@ import asyncio
 import json
 from collections.abc import AsyncIterator, Callable
 from contextlib import asynccontextmanager
+from datetime import UTC, datetime, timedelta
 from pathlib import Path
 from typing import Any
 
@@ -12,10 +13,13 @@ import pytest
 import respx
 from conftest import Git, write_hook
 from pydantic import JsonValue
+from test_github_service import issue_json
 
 from forge_dashboard.core.paths import DataPaths
 from forge_dashboard.core.runtime import Runtime
 from forge_dashboard.core.service import ActionError
+from forge_dashboard.domain.agent_issue import MAX_AGENT_ISSUE_DEPTH, AgentIssueOrigin, AgentIssueReport
+from forge_dashboard.domain.vouch import VouchSubject
 from forge_dashboard.github.auth import AuthSource, GitHubAuth
 from forge_dashboard.github.client import GitHubClient, GitHubError
 from forge_dashboard.services.automation import AutomationConfig, AutomationService, RepoAutomationPolicy
@@ -61,6 +65,243 @@ def fail_on_completion(runtime: Runtime, monkeypatch: pytest.MonkeyPatch) -> Non
 async def phases(runtime: Runtime) -> list[tuple[str, str]]:
     rows = await runtime.db.fetch_all("SELECT approval, phase FROM remote_write_audit ORDER BY id")
     return [(row["approval"], row["phase"]) for row in rows]
+
+
+async def allow_agent_reports(automation: AutomationService) -> None:
+    await automation.update_config(
+        AutomationConfig(
+            repositories=(
+                RepoAutomationPolicy(
+                    repo="o/r",
+                    owner="owner",
+                    enabled=True,
+                    automatic_actions=("create-issue",),
+                    provider_route="codex",
+                ),
+            )
+        )
+    )
+
+
+async def confirm_report() -> None:
+    pass
+
+
+def source_issue(number: int, *, edited: bool = False) -> VouchSubject:
+    now = datetime.now(UTC)
+    return VouchSubject(
+        number=number,
+        title=f"Issue {number}",
+        body="Maintainer description",
+        author_id=123,
+        created_at=now,
+        updated_at=now,
+        last_edited_at=now if edited else None,
+    )
+
+
+@pytest.mark.parametrize(
+    "text",
+    [
+        None,
+        'A tool printed { "title": "A bug", "body": "Evidence" }',
+        '```forge-issue\n{"title":"A bug","body":"Evidence","repo":"else/where"}\n```',
+        '```forge-issue\n{"title":"A bug","body":""}\n```',
+        '```forge-issue\n{"title":"A bug","body":"Evidence"}\n```\nExample above.',
+    ],
+)
+def test_agent_report_requires_a_terminal_block_with_only_title_and_body(text: str | None) -> None:
+    assert AgentIssueReport.from_result(text) is None
+
+
+async def test_agent_report_reconciles_after_restart_and_after_close(
+    data_paths: DataPaths, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    path = "https://api.github.com/repos/o/r/issues"
+    report = AgentIssueReport(title="Checks omit the report", body="The fixture produced no report.")
+    sha = "1" * 40
+
+    def create_issue(request: httpx.Request) -> httpx.Response:
+        body = json.loads(request.content)
+        return httpx.Response(201, json=issue_json(8, body["title"], body=body["body"], created_ago=0))
+
+    with respx.mock(assert_all_called=False) as router:
+        create = router.post(path).mock(side_effect=create_issue)
+        router.get(path, params={"state": "open"}).respond(200, json=[])
+        router.get("https://api.github.com/user").respond(200, json={"id": 123})
+        async with opened(data_paths) as (runtime, automation), github(runtime) as api:
+            await allow_agent_reports(automation)
+            fail_on_completion(runtime, monkeypatch)
+            with pytest.raises(Restart):
+                await runtime.writes.submit_agent_issue(
+                    api, "o/r", report, run_id="run", sha=sha, parent=source_issue(7), before_write=confirm_report
+                )
+            assert await phases(runtime) == [("policy", "started")]
+
+        submitted = json.loads(create.calls.last.request.content)
+        assert f"run `run` at commit `{sha}`." in submitted["body"]
+        assert "Found while working on #7." in submitted["body"]
+        closed = issue_json(8, report.title, state="closed", body=submitted["body"], created_ago=0)
+        copied = {**closed, "number": 9, "user": {"id": 456, "login": "copier"}}
+        altered = {**closed, "number": 10, "title": "Altered title"}
+        unrelated = issue_json(11, "A later issue", created_ago=-86_400)
+        listing = router.get(path, params={"state": "all"}).respond(200, json=[copied, altered, unrelated])
+        router.get(f"{path}/8").respond(200, json={**closed, "body": "Edited after close"})
+
+        async with opened(data_paths) as (runtime, _), github(runtime) as api:
+            assert await runtime.writes.recover_agent_issues(api, "o/r") == {10}
+            future = source_issue(11, edited=True).model_copy(
+                update={"created_at": datetime.now(UTC) + timedelta(days=1)}
+            )
+            assert not await runtime.writes.may_be_pending_agent_issue("o/r", future)
+            assert await runtime.writes.agent_issue_numbers("o/r") == set()
+            with pytest.raises(ActionError, match="no confirmed GitHub receipt"):
+                await runtime.writes.submit_agent_issue(
+                    api, "o/r", report, run_id="run", sha=sha, parent=source_issue(7), before_write=confirm_report
+                )
+            with pytest.raises(ActionError, match="parent issue's agent origin"):
+                await runtime.writes.submit_agent_issue(
+                    api,
+                    "o/r",
+                    report,
+                    run_id="other",
+                    sha=sha,
+                    parent=source_issue(8, edited=True),
+                    before_write=confirm_report,
+                )
+            listing.respond(200, json=[copied, altered, closed])
+            assert not await runtime.writes.recover_agent_issues(api, "o/r")
+            for _ in range(2):
+                issue = await runtime.writes.submit_agent_issue(
+                    api, "o/r", report, run_id="run", sha=sha, parent=source_issue(7), before_write=confirm_report
+                )
+                assert issue.number == 8
+            assert await phases(runtime) == [("policy", "started"), ("policy", "done")]
+            assert await runtime.writes.agent_issue_numbers("o/r") == {8}
+            assert await runtime.writes.was_created_by_dashboard("o/r", 8, "Edited after close")
+        assert create.call_count == 1
+
+
+async def test_agent_reports_match_existing_open_issues_and_honor_policy(data_paths: DataPaths) -> None:
+    path = "https://api.github.com/repos/o/r/issues"
+    report = AgentIssueReport(title="Inconsistent exit status", body="Reproduced in the fixture.")
+
+    async with opened(data_paths) as (runtime, automation), github(runtime) as api:
+        with respx.mock(assert_all_called=False) as router:
+            create = router.post(path).respond(201, json=issue_json(9, report.title))
+            listing = router.get(path).respond(
+                200,
+                json=[
+                    issue_json(4, report.title, pull_request=True),
+                    issue_json(5, report.title, state="closed"),
+                    issue_json(7, "INCONSISTENT   exit status"),
+                ],
+            )
+            with pytest.raises(ActionError, match="create-issue needs approval"):
+                await runtime.writes.submit_agent_issue(
+                    api, "o/r", report, run_id="one", sha="1" * 40, parent=None, before_write=confirm_report
+                )
+            assert not listing.called
+            await allow_agent_reports(automation)
+            for run_id in ("one", "two"):
+                issue = await runtime.writes.submit_agent_issue(
+                    api, "o/r", report, run_id=run_id, sha="1" * 40, parent=None, before_write=confirm_report
+                )
+                assert issue.number == 7
+            listing.respond(200, json=[])
+            router.get(f"{path}/7").respond(200, json=issue_json(7, report.title, state="closed"))
+            replay = await runtime.writes.submit_agent_issue(
+                api, "o/r", report, run_id="one", sha="1" * 40, parent=None, before_write=confirm_report
+            )
+            assert replay.number == 7 and replay.state == "closed"
+            with pytest.raises(ActionError, match="already used with a different target or payload"):
+                await runtime.writes.submit_agent_issue(
+                    api,
+                    "o/r",
+                    report.model_copy(update={"title": "Different report"}),
+                    run_id="one",
+                    sha="1" * 40,
+                    parent=None,
+                    before_write=confirm_report,
+                )
+            assert not await runtime.writes.was_created_by_dashboard("o/r", 7, "")
+            assert not create.called
+
+
+async def test_agent_report_chain_stops_at_depth_limit_even_after_body_edits(data_paths: DataPaths) -> None:
+    path = "https://api.github.com/repos/o/r/issues"
+    created: list[dict[str, object]] = []
+
+    def create_issue(request: httpx.Request) -> httpx.Response:
+        body = json.loads(request.content)
+        issue = issue_json(len(created) + 2, body["title"], body=body["body"])
+        created.append(issue)
+        return httpx.Response(201, json=issue)
+
+    with respx.mock(assert_all_called=False) as router:
+        create = router.post(path).mock(side_effect=create_issue)
+        router.get(path).mock(side_effect=lambda _: httpx.Response(200, json=created))
+        router.get("https://api.github.com/user").respond(200, json={"id": 123})
+        async with opened(data_paths) as (runtime, automation), github(runtime) as api:
+            await allow_agent_reports(automation)
+            for depth in range(1, MAX_AGENT_ISSUE_DEPTH + 1):
+                issue = await runtime.writes.submit_agent_issue(
+                    api,
+                    "o/r",
+                    AgentIssueReport(title=f"Follow-up {depth}", body="Found by implementing the parent."),
+                    run_id=f"run-{depth}",
+                    sha="2" * 40,
+                    parent=source_issue(depth, edited=True),
+                    before_write=confirm_report,
+                )
+                assert issue.number == depth + 1
+            with pytest.raises(ActionError, match="depth limit"):
+                await runtime.writes.submit_agent_issue(
+                    api,
+                    "o/r",
+                    AgentIssueReport(title="One more follow-up", body="The chain would keep going."),
+                    run_id="too-deep",
+                    sha="3" * 40,
+                    parent=source_issue(issue.number, edited=True),
+                    before_write=confirm_report,
+                )
+            rows = await runtime.db.fetch_all(
+                "SELECT json_extract(evidence, '$.origin') AS origin FROM remote_write_audit "
+                "WHERE phase = 'done' ORDER BY id"
+            )
+            origins = [AgentIssueOrigin.model_validate_json(row["origin"]) for row in rows]
+            assert [(origin.parent_number, origin.depth) for origin in origins] == [(1, 1), (2, 2), (3, 3)]
+        assert create.call_count == MAX_AGENT_ISSUE_DEPTH
+
+
+async def test_agent_report_retries_a_rejected_post_or_preflight_failure(data_paths: DataPaths) -> None:
+    path = "https://api.github.com/repos/o/r/issues"
+    report = AgentIssueReport(title="Broken check", body="The fixture reproduces it.")
+
+    async def stale_source() -> None:
+        raise ActionError("the source changed before posting", 409)
+
+    with respx.mock(assert_all_called=False) as router:
+        router.get(path, params={"state": "open"}).respond(200, json=[])
+        viewer = router.get("https://api.github.com/user").respond(200, json={"id": 123})
+        create = router.post(path).respond(422, json={"message": "Validation failed"})
+        async with opened(data_paths) as (runtime, automation), github(runtime) as api:
+            await allow_agent_reports(automation)
+            with pytest.raises(ActionError, match="source changed"):
+                await runtime.writes.submit_agent_issue(
+                    api, "o/r", report, run_id="same", sha="1" * 40, parent=None, before_write=stale_source
+                )
+            assert not create.called
+            with pytest.raises(GitHubError, match="Validation failed"):
+                await runtime.writes.submit_agent_issue(
+                    api, "o/r", report, run_id="same", sha="1" * 40, parent=None, before_write=confirm_report
+                )
+            assert not await runtime.writes.recover_agent_issues(api, "o/r")
+            create.respond(201, json=issue_json(9, report.title))
+            created = await runtime.writes.submit_agent_issue(
+                api, "o/r", report, run_id="same", sha="1" * 40, parent=None, before_write=confirm_report
+            )
+            assert created.number == 9 and create.call_count == 2 and viewer.call_count == 3
 
 
 @pytest.mark.parametrize("advanced", [False, True])
