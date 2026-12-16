@@ -16,6 +16,7 @@ from pathlib import Path
 from typing import Literal, cast
 
 import httpx
+import psutil
 import pytest
 from conftest import MANIFEST, Git, write_hook
 from pydantic import JsonValue
@@ -1748,7 +1749,13 @@ async def test_builtin_opencode_adapter_runs_minimal_env_totals_cost_and_redacts
         )
     )
     assert agents.state.harness_provider == "opencode"
-    # Network-backed built-in providers cannot bypass Bubblewrap offline issue delegation.
+
+    # Network-backed built-in providers cannot bypass Bubblewrap offline issue delegation. A stand-in sandbox
+    # keeps the refusal independent of whether this machine has Bubblewrap.
+    async def stand_in_sandbox() -> sandbox.Sandbox:
+        return sandbox.Sandbox("unused")
+
+    monkeypatch.setattr(sandbox.Sandbox, "require", stand_in_sandbox)
     with pytest.raises(ActionError, match="offline custom harness"):
         await agents.delegate_issue(DelegateInput(project_id="alpha", issue_number=11))
 
@@ -1867,8 +1874,7 @@ async def test_stream_callback_failure_kills_child_and_finalizes_run_as_failed(
     [run] = (await agents.runs(RunsInput(project_id="alpha"))).runs
     assert run.outcome == "failed" and run.ended_at is not None
     child_pid = int(pid_file.read_text(encoding="utf-8"))
-    with pytest.raises(ProcessLookupError):
-        os.kill(child_pid, 0)
+    assert not psutil.pid_exists(child_pid)
 
 
 @pytest.fixture

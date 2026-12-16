@@ -574,7 +574,7 @@ def test_session_scanners_ignore_missing_stores_and_malformed_entries(tmp_path: 
     grok_dir = tmp_path / "grok-edge"
     grok_dir.mkdir()
     (grok_dir / "not-a-dir.txt").write_text("x", encoding="utf-8")
-    ws = grok_dir / str(project).replace("/", "%2F")
+    ws = grok_dir / quote(str(project), safe="")
     ws.mkdir()
     (ws / "stray-file").write_text("x", encoding="utf-8")
     (ws / "empty-session").mkdir()
