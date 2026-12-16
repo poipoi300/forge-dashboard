@@ -151,7 +151,9 @@ _SECRET_VALUE_PATTERNS: tuple[tuple[re.Pattern[str], str | Callable[[re.Match[st
     (re.compile(r"\b(?:sk-[A-Za-z0-9_-]{16,}|xai-[A-Za-z0-9_-]{16,}|AKIA[0-9A-Z]{16})\b"), "[REDACTED]"),
     (re.compile(r"\b(Bearer|Basic)\s+[A-Za-z0-9._+/=-]{8,}\b", re.IGNORECASE), r"\1 [REDACTED]"),
     (
-        re.compile(rf"""(?P<name>(?:\\?['"])?\b{_SECRET_NAME}(?:\\?['"])?\s*[:=]\s*){_SECRET_VALUE}"""),
+        # A name starts only where a run of name characters starts; matching from inside a long run (base64,
+        # UUIDs, dashed separators) would rescan the run from every boundary in it, quadratic in its length.
+        re.compile(rf"""(?P<name>(?:\\?['"])?(?<![A-Za-z0-9_-]){_SECRET_NAME}(?:\\?['"])?\s*[:=]\s*){_SECRET_VALUE}"""),
         _redact_named_value,
     ),
     (re.compile(rf"(?P<name>(?<![A-Za-z0-9_-])--?{_SECRET_NAME}\s+){_SECRET_VALUE}"), _redact_named_value),

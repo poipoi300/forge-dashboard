@@ -1,6 +1,7 @@
 """Harness adapters: argv/env/stdin rendering, tool-restriction enforcement, redaction, and normalization."""
 
 import json
+import time
 
 import pytest
 from pydantic import JsonValue, ValidationError
@@ -707,3 +708,11 @@ def test_redact_text_finds_credentials_nested_in_other_values() -> None:
         harness.redact_text("input_tokens=120 token_count: 4 author=alice")
         == "input_tokens=120 token_count: 4 author=alice"
     )
+
+
+@pytest.mark.parametrize("run", ["AbCdEf0123456789_-", "a-", "x_"])
+def test_redaction_stays_linear_on_long_identifier_like_runs(run: str) -> None:
+    text = run * (64 * 1024 // len(run))
+    started = time.perf_counter()
+    assert harness.redact_text(text) == text
+    assert time.perf_counter() - started < 2.0
