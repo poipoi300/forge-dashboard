@@ -378,15 +378,12 @@ def _claude_tool_base(rule: str) -> str:
     return rule.split("(", 1)[0].strip()
 
 
-def _render_claude_argv(settings: RunKindSettings) -> list[str]:
-    argv = list(LEGACY_CLAUDE_COMMAND)
-    if settings.model:
-        argv += ["--model", settings.model]
-    argv += ["--permission-mode", settings.permission_mode]
-    restricted = bool(settings.allowed_tools or settings.disallowed_tools)
-    if restricted:
-        # Isolate restricted runs from user/project settings and MCP servers so unlisted tools cannot slip through.
-        argv += ["--setting-sources", "", "--strict-mcp-config", "--permission-prompts", "none"]
+def _claude_isolation_args(settings: RunKindSettings) -> list[str]:
+    """Flags that confine a restricted Claude run to its listed tools; empty for an unrestricted run."""
+    if not (settings.allowed_tools or settings.disallowed_tools):
+        return []
+    # Isolate restricted runs from user/project settings and MCP servers so unlisted tools cannot slip through.
+    argv = ["--setting-sources", "", "--strict-mcp-config", "--permission-prompts", "none"]
     if settings.allowed_tools:
         whole_denies = {rule.strip() for rule in settings.disallowed_tools if "(" not in rule}
         enabled_tools: list[str] = []
@@ -405,6 +402,16 @@ def _render_claude_argv(settings: RunKindSettings) -> list[str]:
             if base not in enabled_tools:
                 enabled_tools.append(base)
         argv += ["--tools", ",".join(enabled_tools)]
+    return argv
+
+
+def _render_claude_argv(settings: RunKindSettings) -> list[str]:
+    argv = list(LEGACY_CLAUDE_COMMAND)
+    if settings.model:
+        argv += ["--model", settings.model]
+    argv += ["--permission-mode", settings.permission_mode]
+    argv += _claude_isolation_args(settings)
+    if settings.allowed_tools:
         argv += ["--allowedTools", ",".join(settings.allowed_tools)]
     if settings.disallowed_tools:
         argv += ["--disallowedTools", ",".join(settings.disallowed_tools)]
@@ -626,7 +633,11 @@ def render_argv(
     if provider == "custom":
         return _render_custom_argv(harness.command, harness, settings, {"prompt_path": prompt_path, "cwd": cwd})
     if provider == "claude" and _has_custom_arg_templates(harness):
-        return _render_custom_argv(LEGACY_CLAUDE_COMMAND, harness, settings, {"prompt_path": prompt_path, "cwd": cwd})
+        values = {"prompt_path": prompt_path, "cwd": cwd}
+        return [
+            *_render_custom_argv(LEGACY_CLAUDE_COMMAND, harness, settings, values),
+            *_claude_isolation_args(settings),
+        ]
     match provider:
         case "claude":
             return _render_claude_argv(settings)

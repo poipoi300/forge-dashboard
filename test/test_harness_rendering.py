@@ -89,6 +89,19 @@ def test_legacy_config_migration_and_provider_validation() -> None:
         HarnessConfig.model_validate({"provider": {"name": "codex"}})
 
 
+def test_claude_runs_with_customized_arg_templates_keep_tool_isolation() -> None:
+    settings = RunKinds().update_deps.model_copy(update={"max_turns": 7})
+    default = harness.render_argv(HarnessConfig(), settings, "go", "/p.md")
+    custom = harness.render_argv(HarnessConfig(max_turns_args=["--max-turns={max_turns}"]), settings, "go", "/p.md")
+    isolation = default[default.index("--setting-sources") : default.index("--tools") + 2]
+    start = custom.index("--setting-sources")
+    assert "--max-turns=7" in custom and custom[start : start + len(isolation)] == isolation
+    unrestricted = harness.render_argv(
+        HarnessConfig(max_turns_args=["--max-turns={max_turns}"]), RunKindSettings(), "go", "/p.md"
+    )
+    assert "--setting-sources" not in unrestricted and "--tools" not in unrestricted
+
+
 @pytest.mark.parametrize("stdin", [None, ""])
 def test_no_stdin_template_sends_nothing(stdin: str | None) -> None:
     assert harness.render_stdin(HarnessConfig(stdin=stdin), "prompt", "/p") is None
