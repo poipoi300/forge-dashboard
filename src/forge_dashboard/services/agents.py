@@ -576,7 +576,9 @@ class AgentsService(Service[AgentsConfig, AgentsState], ProjectListener):
 
     @override
     async def on_config_changed(self, previous: AgentsConfig) -> None:
-        self._harness_error = None
+        # The error describes the saved harness, so only an edit to the harness itself clears it.
+        if self.config.harness != previous.harness:
+            self._harness_error = None
         self._refresh_harness()
 
     @override
@@ -726,7 +728,7 @@ class AgentsService(Service[AgentsConfig, AgentsState], ProjectListener):
                 raise ActionError(str(error), status=409) from error
             stdin = harness.render_stdin(delegation.harness, prompt, str(PROMPT), cwd="/workspace")
         elif model is not None:
-            runtime_secrets = (model.api_key,)
+            runtime_secrets = (*runtime_secrets, model.api_key)
 
         async def start_manual(on_line: Callable[[str], None]) -> tree.CompletedRun:
             if delegation is None:
@@ -999,6 +1001,19 @@ class AgentsService(Service[AgentsConfig, AgentsState], ProjectListener):
         """Wrap the work on a branch run so that an error or a cancellation never leaves it `running`."""
         return self.branch_work.guarded(run, repo, on_change=self._branch_changed)
 
+    def _require_offline_harness(self, config: AgentsConfig, *, subscription_repo: str | None) -> None:
+        """Refuse a configured harness that cannot run offline inside the issue sandbox."""
+        if config.uses_builtin_issue_model() or subscription_repo is not None:
+            return
+        if self._harness_error is not None:
+            raise ActionError(self._harness_error, status=409)
+        if harness.effective_provider(config.harness) != "custom":
+            raise ActionError(
+                "Issue delegation supports the built-in isolated agent or an offline custom harness", status=409
+            )
+        if not config.harness.command:
+            raise ActionError("Issue delegation needs a custom harness command", status=409)
+
     def _delegation_for(
         self, sandbox: Sandbox, config: AgentsConfig, *, subscription_repo: str | None = None
     ) -> Delegation:
@@ -1014,14 +1029,7 @@ class AgentsService(Service[AgentsConfig, AgentsState], ProjectListener):
                 )
             if subscription_repo is None:
                 model = DelegateModel.require(model=settings.model, max_turns=settings.max_turns)
-        elif subscription_repo is None:
-            # The configured harness runs offline inside the issue sandbox, which built-in adapters cannot do.
-            if self._harness_error is not None:
-                raise ActionError(self._harness_error, status=409)
-            if harness.effective_provider(harness_cfg) != "custom":
-                raise ActionError(
-                    "Issue delegation supports the built-in isolated agent or an offline custom harness", status=409
-                )
+        self._require_offline_harness(config, subscription_repo=subscription_repo)
         return Delegation(sandbox, harness_cfg, model, subscription_repo)
 
     async def branch_flow(
@@ -1782,8 +1790,10 @@ class AgentsService(Service[AgentsConfig, AgentsState], ProjectListener):
         store.require_stage(tracked, IssueStage.TRIAGED, IssueStage.QUEUED)
         if not tracked.evidence.open:
             raise ActionError(f"Issue #{snapshot.number} is closed on GitHub", 409)
-        sandbox = await Sandbox.require()
         subscription_repo = tracked.lifecycle.ref.repo if use_subscription else None
+        # A configuration the sandbox could never run is reported before probing for Bubblewrap.
+        self._require_offline_harness(self.config, subscription_repo=subscription_repo)
+        sandbox = await Sandbox.require()
         delegation = self._delegation_for(sandbox, self.config, subscription_repo=subscription_repo)
         issue = IssueBrief(number=snapshot.number, title=snapshot.title, body=snapshot.body, url=snapshot.html_url)
         approval = (

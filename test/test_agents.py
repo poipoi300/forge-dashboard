@@ -62,6 +62,7 @@ from forge_dashboard.services.agents import (
     TranscriptInput,
     UpdateDepsInput,
     base_branch_of,
+    provider_route_of,
 )
 from forge_dashboard.services.automation import (
     AutomationConfig,
@@ -481,6 +482,7 @@ async def test_independent_branch_review_is_bound_to_both_commits(
     review_job = await agents.review_branch(request)
     assert (await jobs.wait(review_job.job_id)).status is JobStatus.SUCCEEDED
     [reviewer, writer] = (await agents.runs(RunsInput(project_id="alpha"))).runs
+    assert (reviewer.kind, reviewer.provider, writer.provider) == ("review", "claude", "custom")
     writer_output = (await agents.transcript(TranscriptInput(run_id=writer.id))).records
     assert writer_output[-1]["result"] == "first verdict marker"
     review = (await agents.transcript(TranscriptInput(run_id=reviewer.id))).prompt
@@ -568,6 +570,9 @@ async def test_ready_agent_branch_queues_an_opted_in_advisory_review(
     outcome = await jobs.wait(job["id"])
     assert outcome.status == (JobStatus.SUCCEEDED if admitted else JobStatus.FAILED), outcome.error
     assert spawned is admitted
+    if admitted:
+        [review_run] = await runtime.db.fetch_all("SELECT provider FROM agent_runs WHERE job_id = ?", (job["id"],))
+        assert review_run["provider"] == "codex"
     [run] = (await agents.branch_runs(BranchRunsInput(project_id="alpha"))).runs
     assert run.review is not None
     if admitted:
@@ -1570,6 +1575,8 @@ async def test_cancelling_a_branch_flow_discards_the_run_with_its_worktree_and_b
     await jobs.cancel(JobIdInput(job_id=ref.job_id))
 
     assert (await jobs.wait(ref.job_id)).status is JobStatus.CANCELLED
+    [agent_run] = (await agents.runs(RunsInput(project_id="alpha"))).runs
+    assert agent_run.outcome == "cancelled" and agent_run.ended_at is not None
     [run] = (await agents.branch_runs(BranchRunsInput(project_id="alpha"))).runs
     assert run.state is BranchRunState.DISCARDED
     assert not Path(run.worktree).exists() and git(alpha, "branch", "--list", "forge-deps/*") == ""
@@ -1733,9 +1740,13 @@ async def test_builtin_opencode_adapter_runs_minimal_env_totals_cost_and_redacts
         f"print({json.dumps(json.dumps(step2_end))}, flush=True)\n",
         encoding="utf-8",
     )
-    opencode_stub = bin_dir / "opencode"
-    opencode_stub.write_text(f'#!/bin/sh\nexec "{sys.executable}" "{opencode_py}" "$@"\n', encoding="utf-8")
-    opencode_stub.chmod(0o755)
+    if sys.platform == "win32":
+        opencode_stub = bin_dir / "opencode.cmd"
+        opencode_stub.write_text(f'@"{sys.executable}" "{opencode_py}" %*\r\n', encoding="utf-8", newline="")
+    else:
+        opencode_stub = bin_dir / "opencode"
+        opencode_stub.write_text(f'#!/bin/sh\nexec "{sys.executable}" "{opencode_py}" "$@"\n', encoding="utf-8")
+        opencode_stub.chmod(0o755)
     monkeypatch.setenv("PATH", f"{bin_dir}{os.pathsep}{os.environ.get('PATH', '')}")
 
     await agents.update_config(
@@ -1749,13 +1760,7 @@ async def test_builtin_opencode_adapter_runs_minimal_env_totals_cost_and_redacts
         )
     )
     assert agents.state.harness_provider == "opencode"
-
-    # Network-backed built-in providers cannot bypass Bubblewrap offline issue delegation. A stand-in sandbox
-    # keeps the refusal independent of whether this machine has Bubblewrap.
-    async def stand_in_sandbox() -> sandbox.Sandbox:
-        return sandbox.Sandbox("unused")
-
-    monkeypatch.setattr(sandbox.Sandbox, "require", stand_in_sandbox)
+    # Network-backed built-in providers cannot bypass Bubblewrap offline issue delegation.
     with pytest.raises(ActionError, match="offline custom harness"):
         await agents.delegate_issue(DelegateInput(project_id="alpha", issue_number=11))
 
@@ -1792,6 +1797,27 @@ async def test_builtin_opencode_adapter_runs_minimal_env_totals_cost_and_redacts
     job_log = (runtime.paths.jobs / f"{job_ref.job_id}.log").read_text(encoding="utf-8")
     assert "opaque-openrouter-val-778899" not in job_log and "[REDACTED]" in job_log
     assert "diag-flag-sec-55" not in job_log and "diag-camel-66" not in job_log
+
+
+@pytest.mark.parametrize(
+    ("config", "route"),
+    [
+        (AgentsConfig(), "claude"),
+        (AgentsConfig(harness=HarnessConfig(provider="codex")), "codex"),
+        (AgentsConfig(harness=HarnessConfig(provider="grok")), "grok"),
+        (AgentsConfig(harness=HarnessConfig(provider="opencode")), None),
+        (AgentsConfig(harness=HarnessConfig(provider="opencode"), harness_route="grok"), "grok"),
+        (AgentsConfig(harness=HarnessConfig(provider="claude"), harness_route="codex"), "codex"),
+        (AgentsConfig(harness=HarnessConfig(command=["/opt/bin/Codex.EXE", "exec"])), "codex"),
+        (AgentsConfig(harness=HarnessConfig(provider="custom", command=["claude", "-p"])), "claude"),
+        (AgentsConfig(harness=HarnessConfig(command=["/usr/bin/grok"])), "grok"),
+        (AgentsConfig(harness=fake_harness_config()), None),
+    ],
+)
+def test_provider_route_prefers_the_explicit_route_then_the_adapter_then_the_custom_executable(
+    config: AgentsConfig, route: str | None
+) -> None:
+    assert provider_route_of(config) == route
 
 
 async def test_codex_adapter_refuses_unenforceable_tool_restrictions_before_launch(
@@ -1835,6 +1861,19 @@ async def test_legacy_prompt_in_argv_disables_only_harness_and_preserves_other_s
         await agents.delegate_issue(DelegateInput(project_id="alpha", issue_number=5))
     final = await jobs.wait((await agents.update_dependencies(UpdateDepsInput(project_id="alpha"))).job_id)
     assert final.status is JobStatus.FAILED and final.error is not None and "incompatible" in final.error
+
+    # Saving an unrelated setting keeps the harness disabled until the harness itself is edited.
+    await agents.update_config(agents.config.model_copy(update={"grok_sessions_dir": str(tmp_path / "grok")}))
+    assert "incompatible" in ((await agents.harness_status(NoInput())).error or "")
+    with pytest.raises(ActionError, match="incompatible"):
+        await agents.delegate_issue(DelegateInput(project_id="alpha", issue_number=5))
+
+    # Clearing the error by saving the blank harness still leaves nothing the issue sandbox could run.
+    await agents.update_config(
+        agents.config.model_copy(update={"harness": HarnessConfig(provider="custom", stdin=None)})
+    )
+    with pytest.raises(ActionError, match="custom harness command"):
+        await agents.delegate_issue(DelegateInput(project_id="alpha", issue_number=5))
 
     # Updating to a valid harness clears the migration error cleanly.
     await agents.update_config(agents.config.model_copy(update={"harness": fake_harness_config()}))
