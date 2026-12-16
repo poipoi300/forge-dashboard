@@ -103,6 +103,12 @@ def test_claude_runs_with_customized_arg_templates_keep_tool_isolation() -> None
     assert "--setting-sources" not in unrestricted and "--tools" not in unrestricted
 
 
+@pytest.mark.parametrize("command", [[""], ["   ", "--flag"]])
+def test_a_custom_command_needs_an_executable(command: list[str]) -> None:
+    with pytest.raises(ValidationError, match="executable"):
+        HarnessConfig(provider="custom", command=command)
+
+
 @pytest.mark.parametrize("stdin", [None, ""])
 def test_no_stdin_template_sends_nothing(stdin: str | None) -> None:
     assert harness.render_stdin(HarnessConfig(stdin=stdin), "prompt", "/p") is None

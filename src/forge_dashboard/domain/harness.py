@@ -237,6 +237,8 @@ class HarnessConfig(BaseModel):
         if self.command:
             if self.provider not in ("claude", "custom"):
                 raise ValueError("clear `command` to use a built-in provider adapter, or set `provider='custom'`")
+            if not self.command[0].strip():
+                raise ValueError("custom harness command needs an executable as command[0]")
             if _PLACEHOLDER.search(self.command[0]) is not None:
                 raise ValueError("custom harness executable (command[0]) must be static without placeholders")
 
