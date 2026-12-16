@@ -14,7 +14,7 @@ from __future__ import annotations
 import json
 import os
 import re
-from collections.abc import Iterable, Mapping
+from collections.abc import Callable, Iterable, Mapping
 from typing import Any, Literal, Self
 from urllib.parse import urlsplit
 
@@ -128,26 +128,31 @@ _SECRET_WORD_PAIRS = frozenset(
 )
 _TOKEN_METRIC_WORDS = frozenset({"count", "counts", "limit", "limits", "usage", "budget", "window"})
 _MIN_RUNTIME_SECRET_LEN = 8
-_SECRET_VALUE_PATTERNS: tuple[tuple[re.Pattern[str], str], ...] = (
+_SECRET_NAME = (
+    r"[A-Za-z0-9_-]*(?:api[_-]?key|apikey|access[_-]?token|refresh[_-]?token|auth[_-]?token|"
+    r"client[_-]?secret|private[_-]?key|session[_-]?key|token|secret|password|passwd|authorization)"
+)
+# A secret's value is quoted (plainly, or with the escaped quotes of text nested in a JSON string) or bare. A bare
+# value stops at quotes and backslashes, so redacting text that holds JSON, such as an agent's issue report, keeps
+# that JSON valid.
+_SECRET_VALUE = r"""(?P<value>\\"(?:(?!\\").)+\\"|"(?:[^"\\]|\\.)+"|'(?:[^'\\]|\\.)+'|[^\s,;}\]"'\\]+)"""
+
+
+def _redact_named_value(match: re.Match[str]) -> str:
+    value = match["value"]
+    quote = '\\"' if value.startswith('\\"') else value[0] if value[0] in "\"'" else ""
+    return f"{match['name']}{quote}[REDACTED]{quote}"
+
+
+_SECRET_VALUE_PATTERNS: tuple[tuple[re.Pattern[str], str | Callable[[re.Match[str]], str]], ...] = (
     (re.compile(r"\b(?:gh[pousr]_[A-Za-z0-9_]{10,}|github_pat_[A-Za-z0-9_]{10,})\b"), "[REDACTED]"),
     (re.compile(r"\b(?:sk-[A-Za-z0-9_-]{16,}|xai-[A-Za-z0-9_-]{16,}|AKIA[0-9A-Z]{16})\b"), "[REDACTED]"),
     (re.compile(r"\b(Bearer|Basic)\s+[A-Za-z0-9._+/=-]{8,}\b", re.IGNORECASE), r"\1 [REDACTED]"),
     (
-        re.compile(
-            r"(?i)(['\"]?\b[A-Za-z0-9_-]*(?:api[_-]?key|apikey|access[_-]?token|refresh[_-]?token|auth[_-]?token|"
-            r"client[_-]?secret|private[_-]?key|session[_-]?key|token|secret|password|passwd|authorization)\b"
-            r"['\"]?\s*[:=]\s*)(?:\"[^\"]+\"|'[^']+'|[^\s,;}\]]+)"
-        ),
-        r"\1[REDACTED]",
+        re.compile(rf"""(?i)(?P<name>(?:\\?['"])?\b{_SECRET_NAME}\b(?:\\?['"])?\s*[:=]\s*){_SECRET_VALUE}"""),
+        _redact_named_value,
     ),
-    (
-        re.compile(
-            r"(?i)(--?[A-Za-z0-9_-]*(?:api[_-]?key|apikey|access[_-]?token|refresh[_-]?token|auth[_-]?token|"
-            r"client[_-]?secret|private[_-]?key|session[_-]?key|token|secret|password|passwd|authorization)\s+)"
-            r"(?:\"[^\"]+\"|'[^']+'|[^\s,;}\]]+)"
-        ),
-        r"\1[REDACTED]",
-    ),
+    (re.compile(rf"(?i)(?P<name>--?{_SECRET_NAME}\s+){_SECRET_VALUE}"), _redact_named_value),
     (re.compile(r"(https?://)[^/\s:@]+:[^/\s@]+@"), r"\1[REDACTED]@"),
 )
 

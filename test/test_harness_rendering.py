@@ -6,6 +6,7 @@ import pytest
 from pydantic import JsonValue, ValidationError
 
 from forge_dashboard.domain import harness
+from forge_dashboard.domain.agent_issue import AgentIssueReport
 from forge_dashboard.domain.harness import (
     LEGACY_CLAUDE_COMMAND,
     HarnessConfig,
@@ -610,6 +611,25 @@ def test_redact_text_strips_cli_flag_and_prefixed_camel_credentials() -> None:
     for leaked in (v1, v2, v3, v4):
         assert leaked not in redacted
     assert "input_tokens=120" in redacted and "author=alice" in redacted
+
+
+@pytest.mark.parametrize(
+    "body",
+    [
+        "conftest.py sets password=hunter2-fixture",
+        'the fixture passes "token": "hunter2-fixture" to the client',
+        "logs password: 'hunter2-fixture' on start",
+        'logs password: "hunter2-fixture" on start',
+    ],
+)
+def test_redaction_keeps_an_agent_issue_report_parseable(body: str) -> None:
+    report = json.dumps({"title": "Fixture leaks a credential", "body": body})
+    text = f"Done.\n```forge-issue\n{report}\n```"
+    [normalized] = TranscriptNormalizer("claude").feed({"type": "result", "is_error": False, "result": text})
+    redacted = harness.result_of(normalized).result
+    parsed = AgentIssueReport.from_result(redacted)
+    assert redacted is not None and "hunter2-fixture" not in redacted
+    assert parsed is not None and "[REDACTED]" in parsed.body
 
 
 def test_claude_branch_review_disables_tools_and_session_persistence() -> None:
