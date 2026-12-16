@@ -603,6 +603,27 @@ def test_render_env_rejects_credential_bearing_provider_base_urls() -> None:
     assert clean_env["ANTHROPIC_BASE_URL"] == "https://proxy.example.test/v1"
 
 
+@pytest.mark.parametrize(
+    "line",
+    [
+        'AWS_SECRET_ACCESS_KEY="{v}"',
+        "export GITHUB_TOKEN={v}",
+        "db_passphrase: {v}",
+        "--signing-key {v}",
+        '{{"sessionCookie": "{v}"}}',
+    ],
+)
+def test_redact_text_uses_the_same_secret_names_as_structured_records(line: str) -> None:
+    secret = "wJalrXUtnFEMI-K7MDENG-EXAMPLEKEY"
+    redacted = harness.redact_text(line.format(v=secret))
+    assert secret not in redacted and "[REDACTED]" in redacted
+
+
+def test_redact_text_replaces_the_longest_runtime_secret_first() -> None:
+    short, long = "abcdefgh-short", "abcdefgh-short-and-longer"
+    assert harness.redact_text(f"saw {long}", extra_secrets=[short, long]) == "saw [REDACTED]"
+
+
 def test_redact_text_strips_cli_flag_and_prefixed_camel_credentials() -> None:
     # R26: cover `--api-key VALUE`, `clientToken=VALUE`, etc. without corrupting benign metrics.
     v1, v2, v3, v4 = "f" * 12, "q" * 12, "c" * 12, "k" * 12
@@ -657,3 +678,14 @@ def test_codex_normalizer_reports_the_last_agent_message_as_the_result() -> None
     assert harness.result_of(failed).result == "rate limited"
     [silent] = TranscriptNormalizer("codex").feed({"type": "turn.completed"})
     assert "result" not in silent
+
+
+def test_redact_text_finds_credentials_nested_in_other_values() -> None:
+    secret = "hunter2-nested-fixture"
+    for line in (f'{{"input": "password={secret}"}}', f"note: password={secret}", f"--message 'token: {secret}'"):
+        redacted = harness.redact_text(line)
+        assert secret not in redacted and "[REDACTED]" in redacted, redacted
+    assert (
+        harness.redact_text("input_tokens=120 token_count: 4 author=alice")
+        == "input_tokens=120 token_count: 4 author=alice"
+    )

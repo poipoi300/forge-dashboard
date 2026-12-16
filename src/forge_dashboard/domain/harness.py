@@ -11,6 +11,7 @@ credential-bearing fields before persistence, logging, or event publication.
 
 from __future__ import annotations
 
+import functools
 import json
 import os
 import re
@@ -128,10 +129,8 @@ _SECRET_WORD_PAIRS = frozenset(
 )
 _TOKEN_METRIC_WORDS = frozenset({"count", "counts", "limit", "limits", "usage", "budget", "window"})
 _MIN_RUNTIME_SECRET_LEN = 8
-_SECRET_NAME = (
-    r"[A-Za-z0-9_-]*(?:api[_-]?key|apikey|access[_-]?token|refresh[_-]?token|auth[_-]?token|"
-    r"client[_-]?secret|private[_-]?key|session[_-]?key|token|secret|password|passwd|authorization)"
-)
+# Any name; `_redact_named_value` redacts the value only when `_is_secret_key` says the name holds a credential.
+_SECRET_NAME = r"(?P<key>[A-Za-z0-9_-]+)"
 # A secret's value is quoted (plainly, or with the escaped quotes of text nested in a JSON string) or bare. A bare
 # value stops at quotes and backslashes, so redacting text that holds JSON, such as an agent's issue report, keeps
 # that JSON valid.
@@ -140,6 +139,9 @@ _SECRET_VALUE = r"""(?P<value>\\"(?:(?!\\").)+\\"|"(?:[^"\\]|\\.)+"|'(?:[^'\\]|\
 
 def _redact_named_value(match: re.Match[str]) -> str:
     value = match["value"]
+    if not _is_secret_key(match["key"]):
+        # The value can hold a credential of its own, as in `"input": "password=..."`.
+        return match["name"] + match.re.sub(_redact_named_value, value)
     quote = '\\"' if value.startswith('\\"') else value[0] if value[0] in "\"'" else ""
     return f"{match['name']}{quote}[REDACTED]{quote}"
 
@@ -149,14 +151,16 @@ _SECRET_VALUE_PATTERNS: tuple[tuple[re.Pattern[str], str | Callable[[re.Match[st
     (re.compile(r"\b(?:sk-[A-Za-z0-9_-]{16,}|xai-[A-Za-z0-9_-]{16,}|AKIA[0-9A-Z]{16})\b"), "[REDACTED]"),
     (re.compile(r"\b(Bearer|Basic)\s+[A-Za-z0-9._+/=-]{8,}\b", re.IGNORECASE), r"\1 [REDACTED]"),
     (
-        re.compile(rf"""(?i)(?P<name>(?:\\?['"])?\b{_SECRET_NAME}\b(?:\\?['"])?\s*[:=]\s*){_SECRET_VALUE}"""),
+        re.compile(rf"""(?P<name>(?:\\?['"])?\b{_SECRET_NAME}(?:\\?['"])?\s*[:=]\s*){_SECRET_VALUE}"""),
         _redact_named_value,
     ),
-    (re.compile(rf"(?i)(?P<name>--?{_SECRET_NAME}\s+){_SECRET_VALUE}"), _redact_named_value),
+    (re.compile(rf"(?P<name>(?<![A-Za-z0-9_-])--?{_SECRET_NAME}\s+){_SECRET_VALUE}"), _redact_named_value),
     (re.compile(r"(https?://)[^/\s:@]+:[^/\s@]+@"), r"\1[REDACTED]@"),
 )
 
 
+# Bounded: transcripts repeat a few names many times, but a long-running dashboard sees an open-ended set.
+@functools.lru_cache(maxsize=4096)
 def _is_secret_key(key: str) -> bool:
     """Whether a structured JSON key or environment variable name carries credentials (snake, kebab, or camelCase)."""
     words = [part.lower() for part in _KEY_WORD_RE.findall(key)]
@@ -812,7 +816,8 @@ def collect_runtime_secrets(*envs: Mapping[str, str]) -> tuple[str, ...]:
 def redact_text(text: str, *, extra_secrets: Iterable[str] = ()) -> str:
     """Replace runtime secret literals and recognizable tokens, API keys, passwords, and URL credentials."""
     redacted = text
-    for secret in extra_secrets:
+    # Longest first, so a secret that contains another is never left half-replaced.
+    for secret in sorted(set(extra_secrets), key=len, reverse=True):
         if len(secret) >= _MIN_RUNTIME_SECRET_LEN and secret in redacted:
             redacted = redacted.replace(secret, "[REDACTED]")
     for pattern, replacement in _SECRET_VALUE_PATTERNS:
