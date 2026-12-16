@@ -1,10 +1,10 @@
 """Multi-provider coding-agent insight: sessions and live processes across Claude, Codex, Grok, OpenCode, and T3.
 
 Each reader leaves source files untouched: file-backed transcripts and Codex cwd
-headers cache by `(size, mtime_ns)`, SQLite WAL databases are queried via
-temporary snapshots (never creating `-wal` or `-shm` sidecar files in the source
-directory), and the process API publishes only allowlisted metadata without raw
-argv so provider CLI secrets can never leak.
+headers cache by `(size, mtime_ns)`, SQLite stores are opened read-only and an
+orphaned WAL is recovered from a temporary copy rather than in the source
+directory (`_open_sqlite_snapshot`), and the process API publishes only
+allowlisted metadata without raw argv so provider CLI secrets can never leak.
 """
 
 from __future__ import annotations
@@ -441,9 +441,12 @@ def _open_sqlite_snapshot(db_path: Path) -> Iterator[sqlite3.Connection]:
     - Without a non-empty `-wal` sidecar, opens directly with `mode=ro&immutable=1` (zero copies, zero sidecars).
     - With both non-empty `-wal` and `-shm` (an active WAL writer such as T3 Code), attaches directly with
       `mode=ro` (zero copies, sees committed WAL frames, creates no new files).
-    - Only when a non-empty `-wal` exists without `-shm` (orphan uncheckpointed WAL) and the DB is within
-      `_MAX_WAL_RECOVERY_COPY_BYTES` does it copy to a temporary directory so WAL recovery never touches
-      the source directory; larger stores fall back to `mode=ro&immutable=1`.
+    - Only when a non-empty `-wal` exists without `-shm` (orphan uncheckpointed WAL) and the DB and WAL together
+      are within `_MAX_WAL_RECOVERY_COPY_BYTES` does it copy to a temporary directory so WAL recovery never
+      touches the source directory; larger stores fall back to `mode=ro&immutable=1`.
+
+    The sidecars are checked before opening, so a writer that closes in between can still leave SQLite to
+    create them for a `mode=ro` open.
     """
     wal_path = Path(f"{db_path}-wal")
     shm_path = Path(f"{db_path}-shm")
@@ -466,7 +469,7 @@ def _open_sqlite_snapshot(db_path: Path) -> Iterator[sqlite3.Connection]:
             yield connection
         return
 
-    if db_path.stat().st_size > _MAX_WAL_RECOVERY_COPY_BYTES:
+    if db_path.stat().st_size + wal_path.stat().st_size > _MAX_WAL_RECOVERY_COPY_BYTES:
         uri = f"{db_path.resolve().as_uri()}?mode=ro&immutable=1"
         with closing(sqlite3.connect(uri, uri=True, timeout=_SQLITE_TIMEOUT_S)) as connection:
             yield connection

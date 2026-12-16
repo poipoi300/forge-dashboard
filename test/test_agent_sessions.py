@@ -612,10 +612,11 @@ def test_sqlite_insight_reads_closed_and_active_wal_without_copying_db(
 
     # When the DB exceeds `_MAX_WAL_RECOVERY_COPY_BYTES`, orphan-WAL falls back to `immutable=1` without copying,
     # which reads the main file alone.
-    monkeypatch.setattr(agent_sessions, "_MAX_WAL_RECOVERY_COPY_BYTES", 1)
     monkeypatch.setattr("shutil.copy2", forbid_copy)
-    oversized_found = t3_sessions_for_project(orphan_db, project, index=AgentSessionIndex())
-    assert [s.id for s in oversized_found] == ["t1"]
+    for cap in (1, len(db_bytes)):  # the database alone, or with its WAL, exceeds the cap
+        monkeypatch.setattr(agent_sessions, "_MAX_WAL_RECOVERY_COPY_BYTES", cap)
+        oversized_found = t3_sessions_for_project(orphan_db, project, index=AgentSessionIndex())
+        assert [s.id for s in oversized_found] == ["t1"]
 
 
 def test_session_scanners_ignore_missing_stores_and_malformed_entries(tmp_path: Path, project: Path) -> None:
