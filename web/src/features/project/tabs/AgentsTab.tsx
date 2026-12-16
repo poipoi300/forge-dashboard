@@ -43,9 +43,14 @@ function resultText(content: unknown): string {
 function TranscriptRecord({ record }: { record: Record<string, unknown> }) {
   const type = String(record.type ?? "");
   if (type === "system") {
+    const label = record.model
+      ? String(record.model)
+      : record.provider
+        ? String(record.provider)
+        : null;
     return (
       <p className="text-2xs text-ink-3">
-        session started{record.model ? ` · ${String(record.model)}` : ""}
+        session started{label ? ` · ${label}` : ""}
         {record.cwd ? ` · ${String(record.cwd)}` : ""}
       </p>
     );
@@ -210,7 +215,7 @@ export function AgentsTab({ project }: TabProps) {
                   <ul className="flex flex-col divide-y divide-rule">
                     {data.sessions.map((session) => (
                       <li
-                        key={`${session.provider}:${session.id}`}
+                        key={`${session.provider}:${session.id}:${session.transcript_path ?? session.cwd}`}
                         className="grid grid-cols-[minmax(0,1fr)_auto] gap-3 py-1.5"
                       >
                         <span className="min-w-0">

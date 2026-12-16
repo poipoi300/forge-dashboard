@@ -41,6 +41,7 @@ CODEX_PACKAGE = "@openai/codex"
 OPENCODE_PACKAGE = "opencode"
 T3_PACKAGE = "@t3tools"
 _LAUNCHERS = frozenset({"node", "bun", "electron"})
+_SCRIPT_SUFFIXES = (".js", ".mjs", ".cjs", ".ts", ".exe")
 _DIRECT_EXECUTABLES: dict[str, SessionProvider] = {
     "claude": "claude",
     "codex": "codex",
@@ -56,6 +57,7 @@ _CODEX_SKIP_PREFIXES = (
     "<collaboration_mode>",
 )
 _SQLITE_TIMEOUT_S = 1.0
+_GROK_HISTORY = "chat_history.jsonl"
 
 
 class AgentProcess(BaseModel):
@@ -145,16 +147,12 @@ def _one_line(text: str) -> str | None:
     return None
 
 
-def _extract_codex_text(content: object) -> str | None:
-    if isinstance(content, str):
-        return content.strip() or None
-    if not isinstance(content, list):
-        return None
-    for part in content:
-        if not isinstance(part, dict):
-            continue
-        text = part.get("text")
-        if isinstance(text, str) and text.strip():
+def _codex_prompt(content: object) -> str | None:
+    """The first text block of a Codex message that is not an injected wrapper such as `<environment_context>`."""
+    parts = [content] if isinstance(content, str) else content if isinstance(content, list) else []
+    for part in parts:
+        text = part.get("text") if isinstance(part, dict) else part
+        if isinstance(text, str) and text.strip() and not text.lstrip().startswith(_CODEX_SKIP_PREFIXES):
             return text
     return None
 
@@ -173,13 +171,13 @@ class _CodexCacheEntry:
 
 @dataclass
 class _GrokCacheEntry:
-    stamp: tuple[int, int]
+    stamp: tuple[tuple[int, int], tuple[int, int] | None, str]
     session: AgentSession | None
 
 
 @dataclass
 class _SqliteCacheEntry:
-    stamp: tuple[tuple[int, int] | None, tuple[int, int] | None]
+    stamp: tuple[tuple[int, int] | None, tuple[int, int] | None, bool]
     sessions: tuple[AgentSession, ...]
 
 
@@ -251,10 +249,12 @@ class AgentSessionIndex:
         return session
 
     def grok_session(self, summary_path: Path, cwd: str) -> AgentSession | None:
-        stamp = _file_stamp(summary_path)
-        if stamp is None:
+        summary_stamp = _file_stamp(summary_path)
+        if summary_stamp is None:
             self._grok.pop(summary_path, None)
             return None
+        # The session links its chat history once that file exists, and carries the workspace it was found in.
+        stamp = (summary_stamp, _file_stamp(summary_path.parent / _GROK_HISTORY), cwd)
         cached = self._grok.get(summary_path)
         if cached is not None and cached.stamp == stamp:
             return cached.session
@@ -263,34 +263,34 @@ class AgentSessionIndex:
         return session
 
     def opencode_all(self, db_path: Path) -> tuple[AgentSession, ...]:
-        stamp = (_file_stamp(db_path), _file_stamp(Path(f"{db_path}-wal")))
-        if stamp[0] is None:
-            self._opencode.pop(db_path, None)
-            return ()
-        cached = self._opencode.get(db_path)
-        if cached is not None and cached.stamp == stamp:
-            return cached.sessions
-        loaded = _read_opencode_db(db_path)
-        if loaded is None:
-            return ()
-        sessions = tuple(loaded)
-        self._opencode[db_path] = _SqliteCacheEntry(stamp, sessions)
-        return sessions
+        return _cached_sqlite_sessions(self._opencode, db_path, _read_opencode_db)
 
     def t3_all(self, db_path: Path) -> tuple[AgentSession, ...]:
-        stamp = (_file_stamp(db_path), _file_stamp(Path(f"{db_path}-wal")))
-        if stamp[0] is None:
-            self._t3.pop(db_path, None)
-            return ()
-        cached = self._t3.get(db_path)
-        if cached is not None and cached.stamp == stamp:
-            return cached.sessions
-        loaded = _read_t3_db(db_path)
-        if loaded is None:
-            return ()
-        sessions = tuple(loaded)
-        self._t3[db_path] = _SqliteCacheEntry(stamp, sessions)
-        return sessions
+        return _cached_sqlite_sessions(self._t3, db_path, _read_t3_db)
+
+
+def _cached_sqlite_sessions(
+    cache: dict[Path, _SqliteCacheEntry], db_path: Path, read: Callable[[Path], list[AgentSession] | None]
+) -> tuple[AgentSession, ...]:
+    """A store's sessions, read again only when the database or its WAL changed.
+
+    The key also holds whether a `-shm` index exists, since that decides whether the snapshot can see the WAL at all
+    (see `_open_sqlite_snapshot`); a writer attaching changes it without touching either file. A failed read keeps
+    the sessions last read, so a store busy for a moment does not empty the page.
+    """
+    stamp = (_file_stamp(db_path), _file_stamp(Path(f"{db_path}-wal")), Path(f"{db_path}-shm").exists())
+    if stamp[0] is None:
+        cache.pop(db_path, None)
+        return ()
+    cached = cache.get(db_path)
+    if cached is not None and cached.stamp == stamp:
+        return cached.sessions
+    loaded = read(db_path)
+    if loaded is None:
+        return cached.sessions if cached is not None else ()
+    sessions = tuple(loaded)
+    cache[db_path] = _SqliteCacheEntry(stamp, sessions)
+    return sessions
 
 
 DEFAULT_INDEX = AgentSessionIndex()
@@ -303,6 +303,8 @@ def _parse_codex_file(path: Path) -> AgentSession | None:
     last_ts: float | None = None
     first_prompt: str | None = None
     message_count = 0
+    # Codex writes wrapper messages before the user types anything; a rollout of wrappers alone is no session.
+    has_conversation = False
     try:
         raw_lines = path.read_bytes().splitlines()
     except OSError:
@@ -339,11 +341,11 @@ def _parse_codex_file(path: Path) -> AgentSession | None:
             role = payload.get("role")
             if role in ("user", "assistant"):
                 message_count += 1
-                if role == "user" and first_prompt is None:
-                    text = _extract_codex_text(payload.get("content"))
-                    if text is not None and not text.lstrip().startswith(_CODEX_SKIP_PREFIXES):
-                        first_prompt = _one_line(text)
-    if first_ts is None or last_ts is None or message_count == 0:
+                prompt = _codex_prompt(payload.get("content")) if role == "user" else None
+                has_conversation = has_conversation or role == "assistant" or prompt is not None
+                if first_prompt is None and prompt is not None:
+                    first_prompt = _one_line(prompt)
+    if first_ts is None or last_ts is None or not has_conversation:
         return None
     return AgentSession(
         id=session_id,
@@ -409,7 +411,7 @@ def _parse_grok_summary(summary_path: Path, cwd: str) -> AgentSession | None:
         return None
     title = data.get("generated_title") or data.get("session_summary")
     prompt = _one_line(title) if isinstance(title, str) and title.strip() else None
-    history = summary_path.with_name("chat_history.jsonl")
+    history = summary_path.with_name(_GROK_HISTORY)
     return AgentSession(
         id=summary_path.parent.name,
         provider="grok",
@@ -423,6 +425,14 @@ def _parse_grok_summary(summary_path: Path, cwd: str) -> AgentSession | None:
     )
 
 
+def _listing(directory: Path) -> list[Path]:
+    """A directory's entries in order, or none when Grok removes it or it cannot be read mid-scan."""
+    try:
+        return sorted(directory.iterdir())
+    except OSError:
+        return []
+
+
 def grok_sessions_for_project(
     grok_dir: Path, project_path: Path, *, index: AgentSessionIndex = DEFAULT_INDEX
 ) -> list[AgentSession]:
@@ -430,13 +440,13 @@ def grok_sessions_for_project(
     if not grok_dir.is_dir():
         return []
     found: list[AgentSession] = []
-    for workspace_dir in sorted(grok_dir.iterdir()):
+    for workspace_dir in _listing(grok_dir):
         if not workspace_dir.is_dir():
             continue
         decoded_cwd = unquote(workspace_dir.name)
         if not path_is_within(decoded_cwd, project_path):
             continue
-        for session_dir in sorted(workspace_dir.iterdir()):
+        for session_dir in _listing(workspace_dir):
             if not session_dir.is_dir():
                 continue
             summary = session_dir / "summary.json"
@@ -631,14 +641,19 @@ def detect_agent_provider(name: str, cmdline: Sequence[str]) -> SessionProvider 
         return "claude"
     if any(CODEX_PACKAGE in arg for arg in normalized):
         return "codex"
-    if any(f"/{OPENCODE_PACKAGE}/" in arg or arg.endswith(f"/{OPENCODE_PACKAGE}") for arg in normalized):
+    # Bare directory names are common words in paths, so only the script a launcher runs can name these two.
+    scripts = [arg.lower().removesuffix(".exe") for arg in normalized if _is_script(arg)]
+    if any(f"/{OPENCODE_PACKAGE}/" in arg or arg.endswith(f"/{OPENCODE_PACKAGE}") for arg in scripts):
         return "opencode"
-    if any(
-        T3_PACKAGE in arg or "/t3code/" in arg.lower() or "/t3-code" in arg.lower() or arg.lower().endswith("/t3")
-        for arg in normalized
-    ):
+    if any(T3_PACKAGE in arg or "/t3code/" in arg or "/t3-code/" in arg or arg.endswith("/t3") for arg in scripts):
         return "t3"
     return None
+
+
+def _is_script(argument: str) -> bool:
+    """Whether a launcher argument is a program: a script file, or an executable named like an agent."""
+    name = argument.rsplit("/", 1)[-1].lower()
+    return name.endswith(_SCRIPT_SUFFIXES) or name.removesuffix(".exe") in (OPENCODE_PACKAGE, "t3")
 
 
 def _inspect(process: psutil.Process) -> AgentProcess | None:

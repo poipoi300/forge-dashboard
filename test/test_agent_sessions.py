@@ -414,6 +414,25 @@ def test_combined_sessions_merge_every_provider_newest_first(tmp_path: Path, pro
     )
     codex_dir = tmp_path / "codex"
     _write_codex_rollout(codex_dir / "rollout.jsonl", "cx-1", project, "Codex work", include_wrapper=False)
+    grok_dir = tmp_path / "grok"
+    grok_session = grok_dir / quote(str(project), safe="") / "gk-1"
+    grok_session.mkdir(parents=True)
+    (grok_session / "summary.json").write_text(
+        json.dumps(
+            {
+                "created_at": "2026-11-26T10:00:00Z",
+                "updated_at": "2026-11-26T10:05:00Z",
+                "generated_title": "Grok work",
+                "num_chat_messages": 3,
+            }
+        ),
+        encoding="utf-8",
+    )
+    opencode_db = tmp_path / "opencode.db"
+    _write_opencode_db(
+        opencode_db,
+        [("oc-1", str(project), "OpenCode work", 1_795_600_000_000, 1_795_600_300_000, 2, None)],
+    )
     t3_db = tmp_path / "t3.sqlite"
     _write_t3_db(
         t3_db,
@@ -423,12 +442,18 @@ def test_combined_sessions_merge_every_provider_newest_first(tmp_path: Path, pro
     sources = SessionSources(
         claude_projects_dir=claude_dir,
         codex_sessions_dir=codex_dir,
-        grok_sessions_dir=tmp_path / "missing-grok",
-        opencode_db_path=tmp_path / "missing-opencode.db",
+        grok_sessions_dir=grok_dir,
+        opencode_db_path=opencode_db,
         t3_state_db_path=t3_db,
     )
     found = sessions_for_project(sources, project, index=AgentSessionIndex())
-    assert [(s.provider, s.id) for s in found] == [("t3", "thr-1"), ("codex", "cx-1"), ("claude", "cl-1")]
+    assert [(s.provider, s.id) for s in found] == [
+        ("t3", "thr-1"),
+        ("grok", "gk-1"),
+        ("opencode", "oc-1"),
+        ("codex", "cx-1"),
+        ("claude", "cl-1"),
+    ]
 
 
 def test_a_project_scan_resolves_each_session_directory_once(
@@ -491,7 +516,10 @@ def test_a_project_scan_resolves_each_session_directory_once(
         ("node", ["node", "/usr/lib/@anthropic-ai/claude-code/cli.js"], "claude"),
         ("node", ["node", "/opt/@openai/codex/bin/codex.js"], "codex"),
         ("bun", ["bun", "/home/u/.opencode/opencode/index.js"], "opencode"),
+        ("bun", ["bun", r"C:\Tools\opencode.exe"], "opencode"),
         ("node", ["node", "/opt/t3code/apps/server/dist/bin.mjs", "thread", "start"], "t3"),
+        ("node", ["node", "server.js", "--root", "/home/dev/opencode/web"], None),
+        ("bun", ["bun", "test", "/home/dev/t3-code/demo"], None),
         ("node", ["node", "vite.js"], None),
         ("python", ["python", "codex"], None),
     ],
@@ -592,28 +620,29 @@ def test_sqlite_insight_reads_closed_and_active_wal_without_copying_db(
     def forbid_copy(*_args: object, **_kwargs: object) -> None:
         raise AssertionError("shutil.copy2 must not run for idle or active WAL databases")
 
-    monkeypatch.setattr("shutil.copy2", forbid_copy)
-    before_entries = sorted(p.name for p in tmp_path.iterdir())
-    idx = AgentSessionIndex()
-    idle_found = t3_sessions_for_project(db_path, project, index=idx)
-    assert [s.id for s in idle_found] == ["t1"]
-    assert sorted(p.name for p in tmp_path.iterdir()) == before_entries
+    with monkeypatch.context() as scoped:
+        scoped.setattr("shutil.copy2", forbid_copy)
+        before_entries = sorted(p.name for p in tmp_path.iterdir())
+        idx = AgentSessionIndex()
+        idle_found = t3_sessions_for_project(db_path, project, index=idx)
+        assert [s.id for s in idle_found] == ["t1"]
+        assert sorted(p.name for p in tmp_path.iterdir()) == before_entries
 
-    # Open an active WAL writer (`-wal` + `-shm` present) and verify zero-copy read sees the live commit.
-    writer = sqlite3.connect(db_path)
-    try:
-        writer.execute("PRAGMA wal_autocheckpoint=0")
-        writer.execute(
-            "INSERT INTO orchestration_v2_projection_threads VALUES "
-            "('t2', 'p1', 'Live WAL row', '2026-11-28T11:00:00Z', '2026-11-28T11:10:00Z', NULL)"
-        )
-        writer.execute("INSERT INTO orchestration_v2_projection_thread_item_counts VALUES ('t2', 5)")
-        writer.commit()
-        assert Path(f"{db_path}-wal").stat().st_size > 0 and Path(f"{db_path}-shm").is_file()
-        live_found = t3_sessions_for_project(db_path, project, index=idx)
-        assert [s.id for s in live_found] == ["t2", "t1"]
-    finally:
-        writer.close()
+        # Open an active WAL writer (`-wal` + `-shm` present) and verify zero-copy read sees the live commit.
+        writer = sqlite3.connect(db_path)
+        try:
+            writer.execute("PRAGMA wal_autocheckpoint=0")
+            writer.execute(
+                "INSERT INTO orchestration_v2_projection_threads VALUES "
+                "('t2', 'p1', 'Live WAL row', '2026-11-28T11:00:00Z', '2026-11-28T11:10:00Z', NULL)"
+            )
+            writer.execute("INSERT INTO orchestration_v2_projection_thread_item_counts VALUES ('t2', 5)")
+            writer.commit()
+            assert Path(f"{db_path}-wal").stat().st_size > 0 and Path(f"{db_path}-shm").is_file()
+            live_found = t3_sessions_for_project(db_path, project, index=idx)
+            assert [s.id for s in live_found] == ["t2", "t1"]
+        finally:
+            writer.close()
 
     # Orphan non-empty `-wal` without `-shm`: copies into a temp dir when within limit, keeping source dir untouched.
     orphan_dir = tmp_path / "orphan-wal"
@@ -652,7 +681,6 @@ def test_sqlite_insight_reads_closed_and_active_wal_without_copying_db(
     Path(f"{orphan_db}-shm").unlink(missing_ok=True)
     orphan_db.write_bytes(db_bytes)
     Path(f"{orphan_db}-wal").write_bytes(wal_bytes)
-    monkeypatch.undo()
     orphan_before = sorted(p.name for p in orphan_dir.iterdir())
     orphan_found = t3_sessions_for_project(orphan_db, project, index=AgentSessionIndex())
     assert [s.id for s in orphan_found] == ["t3", "t1"]
@@ -722,3 +750,175 @@ def test_session_scanners_ignore_missing_stores_and_malformed_entries(tmp_path: 
     inner.write_text("\n".join([meta, *junk, *rest]) + "\n", encoding="utf-8")
     [survivor] = codex_sessions_for_project(inner_dir, project, index=AgentSessionIndex())
     assert (survivor.id, survivor.first_prompt, survivor.message_count) == ("cx-inner", "Survive bad lines", 2)
+
+
+def test_codex_prompt_skips_inline_wrapper_and_drops_boilerplate_stubs(tmp_path: Path, project: Path) -> None:
+    codex_dir = tmp_path / "codex-wrappers"
+    codex_dir.mkdir()
+    real = codex_dir / "real.jsonl"
+    real.write_text(
+        "\n".join(
+            [
+                json.dumps(
+                    {
+                        "timestamp": "2026-11-28T10:00:00Z",
+                        "type": "session_meta",
+                        "payload": {"id": "cx-real", "cwd": str(project)},
+                    }
+                ),
+                json.dumps(
+                    {
+                        "timestamp": "2026-11-28T10:00:05Z",
+                        "type": "response_item",
+                        "payload": {
+                            "type": "message",
+                            "role": "user",
+                            "content": [
+                                {"type": "input_text", "text": "<environment_context>cwd</environment_context>"},
+                                {"type": "input_text", "text": "Fix the failing parser test"},
+                            ],
+                        },
+                    }
+                ),
+            ]
+        )
+        + "\n",
+        encoding="utf-8",
+    )
+    stub = codex_dir / "stub.jsonl"
+    stub.write_text(
+        "\n".join(
+            [
+                json.dumps(
+                    {
+                        "timestamp": "2026-11-28T10:00:00Z",
+                        "type": "session_meta",
+                        "payload": {"id": "cx-stub", "cwd": str(project)},
+                    }
+                ),
+                json.dumps(
+                    {
+                        "timestamp": "2026-11-28T10:00:05Z",
+                        "type": "response_item",
+                        "payload": {
+                            "type": "message",
+                            "role": "user",
+                            "content": [
+                                {"type": "input_text", "text": "<environment_context>only</environment_context>"}
+                            ],
+                        },
+                    }
+                ),
+            ]
+        )
+        + "\n",
+        encoding="utf-8",
+    )
+    [found] = codex_sessions_for_project(codex_dir, project, index=AgentSessionIndex())
+    assert (found.id, found.first_prompt) == ("cx-real", "Fix the failing parser test")
+
+
+def test_session_caches_invalidate_on_file_wal_shm_and_history_changes(
+    tmp_path: Path, project: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    index = AgentSessionIndex()
+
+    # Codex cache invalidates when the rollout grows.
+    codex_dir = tmp_path / "codex-cache"
+    rollout = codex_dir / "rollout.jsonl"
+    _write_codex_rollout(rollout, "cx-grow", project, "Initial prompt", include_wrapper=False)
+    [first_cx] = codex_sessions_for_project(codex_dir, project, index=index)
+    assert first_cx.message_count == 2
+    with rollout.open("a", encoding="utf-8") as handle:
+        handle.write(
+            json.dumps(
+                {
+                    "timestamp": "2026-11-28T10:10:00Z",
+                    "type": "response_item",
+                    "payload": {"type": "message", "role": "assistant", "content": "Follow-up"},
+                }
+            )
+            + "\n"
+        )
+    [second_cx] = codex_sessions_for_project(codex_dir, project, index=index)
+    assert second_cx.message_count == 3
+
+    # Grok cache invalidates when summary.json updates or chat_history.jsonl appears.
+    grok_dir = tmp_path / "grok-cache"
+    session_dir = grok_dir / quote(str(project), safe="") / "gk-cache"
+    session_dir.mkdir(parents=True)
+    summary = session_dir / "summary.json"
+    summary.write_text(
+        json.dumps(
+            {
+                "created_at": "2026-11-28T10:00:00Z",
+                "updated_at": "2026-11-28T10:01:00Z",
+                "generated_title": "First title",
+                "num_chat_messages": 2,
+            }
+        ),
+        encoding="utf-8",
+    )
+    [first_gk] = grok_sessions_for_project(grok_dir, project, index=index)
+    assert first_gk.message_count == 2 and first_gk.transcript_path == str(summary)
+    summary.write_text(
+        json.dumps(
+            {
+                "created_at": "2026-11-28T10:00:00Z",
+                "updated_at": "2026-11-28T10:05:00Z",
+                "generated_title": "Updated title",
+                "num_chat_messages": 5,
+            }
+        ),
+        encoding="utf-8",
+    )
+    history = session_dir / "chat_history.jsonl"
+    history.write_text("{}\n", encoding="utf-8")
+    [second_gk] = grok_sessions_for_project(grok_dir, project, index=index)
+    assert second_gk.message_count == 5 and second_gk.transcript_path == str(history)
+
+    # OpenCode cache invalidates on live -wal writes and retains cached rows on transient read failure.
+    oc_db = tmp_path / "opencode-wal.db"
+    _write_opencode_db(oc_db, [("oc-1", str(project), "First", 1_795_000_000_000, 1_795_000_010_000, 1, None)])
+    with closing(sqlite3.connect(oc_db)) as conn:
+        conn.execute("PRAGMA journal_mode=WAL")
+        conn.execute("PRAGMA wal_checkpoint(TRUNCATE)")
+    assert [s.id for s in opencode_sessions_for_project(oc_db, project, index=index)] == ["oc-1"]
+    writer = sqlite3.connect(oc_db)
+    try:
+        writer.execute("PRAGMA wal_autocheckpoint=0")
+        writer.execute(
+            "INSERT INTO session VALUES (?,?,?,?,?,NULL)",
+            ("oc-2", str(project), "WAL row", 1_795_000_050_000, 1_795_000_060_000),
+        )
+        writer.execute("INSERT INTO message VALUES ('oc-2-m0', 'oc-2')")
+        writer.commit()
+        assert [s.id for s in opencode_sessions_for_project(oc_db, project, index=index)] == ["oc-2", "oc-1"]
+        with monkeypatch.context() as scoped:
+            scoped.setattr(agent_sessions, "_read_opencode_db", lambda _p: None)
+            # Touch WAL stamp by writing another row so the cache misses and hits the transient read failure.
+            writer.execute(
+                "INSERT INTO session VALUES (?,?,?,?,?,NULL)",
+                ("oc-3", str(project), "Transient", 1_795_000_070_000, 1_795_000_080_000),
+            )
+            writer.commit()
+            assert [s.id for s in opencode_sessions_for_project(oc_db, project, index=index)] == ["oc-2", "oc-1"]
+    finally:
+        writer.close()
+
+
+def test_grok_scanner_tolerates_unreadable_directories(
+    tmp_path: Path, project: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    grok_dir = tmp_path / "grok-err"
+    ws = grok_dir / quote(str(project), safe="")
+    ws.mkdir(parents=True)
+    real_iterdir = Path.iterdir
+
+    def denied(self: Path) -> Iterator[Path]:
+        if self == ws:
+            raise PermissionError(13, "Permission denied", str(self))
+        return real_iterdir(self)
+
+    monkeypatch.setattr(Path, "iterdir", denied)
+    assert grok_sessions_for_project(grok_dir, project, index=AgentSessionIndex()) == []

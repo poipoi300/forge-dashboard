@@ -109,6 +109,52 @@ describe("AgentsTab agent sessions", () => {
     expect(screen.getByText(timeText("3 d ago"))).toBeTruthy();
   });
 
+  test("avoids duplicate keys when sessions share provider and id across subdirectories", async () => {
+    const errors: unknown[][] = [];
+    const origError = console.error;
+    console.error = (...args: unknown[]) => {
+      errors.push(args);
+    };
+    try {
+      await openAgents({
+        sessions: makeSessionsOutput({
+          sessions: [
+            {
+              id: "default",
+              provider: "grok",
+              start: NOW_SECONDS - 100,
+              end: NOW_SECONDS - 50,
+              duration_s: 50,
+              first_prompt: "Root workspace session",
+              cwd: "/repo",
+              message_count: 2,
+              transcript_path: "/grok/repo/default/summary.json",
+            },
+            {
+              id: "default",
+              provider: "grok",
+              start: NOW_SECONDS - 200,
+              end: NOW_SECONDS - 150,
+              duration_s: 50,
+              first_prompt: "Subdir workspace session",
+              cwd: "/repo/sub",
+              message_count: 3,
+              transcript_path: "/grok/repo_sub/default/summary.json",
+            },
+          ],
+        }),
+      });
+      await screen.findByText("Root workspace session");
+      await screen.findByText("Subdir workspace session");
+      const duplicateKeyError = errors.find((args) =>
+        args.some((arg) => typeof arg === "string" && arg.includes("same key")),
+      );
+      expect(duplicateKeyError).toBeUndefined();
+    } finally {
+      console.error = origError;
+    }
+  });
+
   test("announces agent processes running in the folder right now", async () => {
     await openAgents({
       sessions: makeSessionsOutput({
@@ -264,11 +310,13 @@ describe("AgentsTab transcript", () => {
   test("announces the session with its model and working directory when known", async () => {
     await openTranscript([
       { type: "system", model: "claude-sonnet-5-5", cwd: "C:/data/worktrees/run-1" },
+      { type: "system", subtype: "init", provider: "codex" },
       { type: "system" },
     ]);
     expect(
       await screen.findByText("session started · claude-sonnet-5-5 · C:/data/worktrees/run-1"),
     ).toBeTruthy();
+    expect(screen.getByText("session started · codex")).toBeTruthy();
     expect(screen.getByText("session started")).toBeTruthy();
   });
 

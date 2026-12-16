@@ -67,15 +67,15 @@ async def test_agent_runs_recorded_before_providers_existed_upgrade_as_claude_ru
     path = tmp_path / "state.db"
     *before, provider_migration = db.MIGRATIONS
     assert "agent_runs ADD COLUMN provider" in provider_migration
-    monkeypatch.setattr(db, "MIGRATIONS", tuple(before))
-    older = await Database.open(path)
-    await older.execute(
-        "INSERT INTO agent_runs (id, job_id, kind, started_at, transcript_path) VALUES (?,?,?,?,?)",
-        ("run-1", "job-1", "update-deps", 1.0, "run-1.jsonl"),
-    )
-    await older.close()
+    with monkeypatch.context() as scoped:
+        scoped.setattr(db, "MIGRATIONS", tuple(before))
+        older = await Database.open(path)
+        await older.execute(
+            "INSERT INTO agent_runs (id, job_id, kind, started_at, transcript_path) VALUES (?,?,?,?,?)",
+            ("run-1", "job-1", "update-deps", 1.0, "run-1.jsonl"),
+        )
+        await older.close()
 
-    monkeypatch.undo()
     upgraded = await Database.open(path)
     [row] = await upgraded.fetch_all("SELECT id, provider FROM agent_runs")
     branch_columns = {column["name"] for column in await upgraded.fetch_all("PRAGMA table_info(branch_runs)")}
