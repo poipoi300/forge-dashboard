@@ -60,26 +60,25 @@ async function openAgents(scenario: AgentsScenario = {}) {
   return { ...opened };
 }
 
-describe("AgentsTab Claude Code sessions", () => {
+describe("AgentsTab agent sessions", () => {
   test("asks for the sessions of this project's folder", async () => {
     const { api } = await openAgents();
-    await screen.findByText("No Claude Code sessions recorded for this folder.");
+    await screen.findByText("No agent sessions recorded for this folder.");
     expect(api.sent(SESSIONS)).toEqual([{ project_id: "alpha" }]);
   });
 
   test("says when no session was recorded", async () => {
     await openAgents();
-    expect(
-      await screen.findByText("No Claude Code sessions recorded for this folder."),
-    ).toBeTruthy();
+    expect(await screen.findByText("No agent sessions recorded for this folder.")).toBeTruthy();
   });
 
-  test("lists sessions with their first prompt, message count, length and age", async () => {
+  test("lists sessions across providers with their prompt, message count, length and age", async () => {
     await openAgents({
       sessions: makeSessionsOutput({
         sessions: [
           {
             id: "s1",
+            provider: "claude",
             start: NOW_SECONDS - 7200,
             end: NOW_SECONDS - 6900,
             duration_s: 252,
@@ -90,40 +89,87 @@ describe("AgentsTab Claude Code sessions", () => {
           },
           {
             id: "s2",
+            provider: "codex",
             start: NOW_SECONDS - 86_400 * 3,
             end: NOW_SECONDS - 86_400 * 3 + 30,
             duration_s: 30,
             first_prompt: null,
             cwd: null,
             message_count: 2,
-            transcript_path: "C:/claude/s2.jsonl",
+            transcript_path: "C:/codex/s2.jsonl",
           },
         ],
       }),
     });
     expect(await screen.findByText("Add a retry to the uploader")).toBeTruthy();
-    expect(screen.getByText("12 messages · 4 min 12 s")).toBeTruthy();
+    expect(screen.getByText("claude · 12 messages · 4 min 12 s")).toBeTruthy();
     expect(screen.getByText("(no prompt recorded)")).toBeTruthy();
-    expect(screen.getByText("2 messages · 30 s")).toBeTruthy();
+    expect(screen.getByText("codex · 2 messages · 30 s")).toBeTruthy();
     expect(screen.getByText(timeText("2 h ago"))).toBeTruthy();
     expect(screen.getByText(timeText("3 d ago"))).toBeTruthy();
   });
 
-  test("announces claude processes running in the folder right now", async () => {
+  test("avoids duplicate keys when sessions share provider and id across subdirectories", async () => {
+    const errors: unknown[][] = [];
+    const origError = console.error;
+    console.error = (...args: unknown[]) => {
+      errors.push(args);
+    };
+    try {
+      await openAgents({
+        sessions: makeSessionsOutput({
+          sessions: [
+            {
+              id: "default",
+              provider: "grok",
+              start: NOW_SECONDS - 100,
+              end: NOW_SECONDS - 50,
+              duration_s: 50,
+              first_prompt: "Root workspace session",
+              cwd: "/repo",
+              message_count: 2,
+              transcript_path: "/grok/repo/default/summary.json",
+            },
+            {
+              id: "default",
+              provider: "grok",
+              start: NOW_SECONDS - 200,
+              end: NOW_SECONDS - 150,
+              duration_s: 50,
+              first_prompt: "Subdir workspace session",
+              cwd: "/repo/sub",
+              message_count: 3,
+              transcript_path: "/grok/repo_sub/default/summary.json",
+            },
+          ],
+        }),
+      });
+      await screen.findByText("Root workspace session");
+      await screen.findByText("Subdir workspace session");
+      const duplicateKeyError = errors.find((args) =>
+        args.some((arg) => typeof arg === "string" && arg.includes("same key")),
+      );
+      expect(duplicateKeyError).toBeUndefined();
+    } finally {
+      console.error = origError;
+    }
+  });
+
+  test("announces agent processes running in the folder right now", async () => {
     await openAgents({
       sessions: makeSessionsOutput({
         processes: [
           {
             pid: 4242,
+            provider: "claude",
             started_at: NOW_SECONDS - 600,
             cwd: "C:/code/alpha",
-            cmdline: ["claude"],
           },
           {
             pid: 77,
+            provider: "codex",
             started_at: NOW_SECONDS - 60,
             cwd: "C:/code/alpha/web",
-            cmdline: ["claude", "-p"],
           },
         ],
       }),
@@ -132,8 +178,8 @@ describe("AgentsTab Claude Code sessions", () => {
     expect(first.closest("li")?.textContent).toBe(
       "claude running (pid 4242) since 10 min ago in C:/code/alpha",
     );
-    expect(screen.getByText("claude running (pid 77)").closest("li")?.textContent).toBe(
-      "claude running (pid 77) since 1 min ago in C:/code/alpha/web",
+    expect(screen.getByText("codex running (pid 77)").closest("li")?.textContent).toBe(
+      "codex running (pid 77) since 1 min ago in C:/code/alpha/web",
     );
   });
 
@@ -141,19 +187,17 @@ describe("AgentsTab Claude Code sessions", () => {
     let failing = true;
     const api = mockApi()
       .action(SESSIONS, () => {
-        if (failing) throw new MockApiError(500, "claude projects dir missing");
+        if (failing) throw new MockApiError(500, "session store unavailable");
         return makeSessionsOutput();
       })
       .action(RUNS, { runs: [] })
       .action(BRANCH_RUNS, { runs: [] });
     const { rendered } = await openProjectTab("agents", {}, api);
     const alert = await screen.findByRole("alert");
-    expect(alert.textContent).toContain("claude projects dir missing");
+    expect(alert.textContent).toContain("session store unavailable");
     failing = false;
     await rendered.user.click(within(alert).getByRole("button", { name: "Try again" }));
-    expect(
-      await screen.findByText("No Claude Code sessions recorded for this folder."),
-    ).toBeTruthy();
+    expect(await screen.findByText("No agent sessions recorded for this folder.")).toBeTruthy();
   });
 });
 
@@ -185,11 +229,13 @@ describe("AgentsTab dashboard agent runs", () => {
       ],
     });
     const first = (await screen.findByText("bring-up")).closest("button") as HTMLElement;
-    expect(first.textContent).toContain("claude-sonnet-5-5 · 12 turns · $0.457 · 2 min 5 s");
+    expect(first.textContent).toContain(
+      "claude · claude-sonnet-5-5 · 12 turns · $0.457 · 2 min 5 s",
+    );
     expect(first.textContent).toContain("succeeded");
     expect(first.textContent).toContain("10 min ago");
     const second = screen.getByText("fork-conflict").closest("button") as HTMLElement;
-    expect(second.textContent).toContain("default model");
+    expect(second.textContent).toContain("claude · default model");
     expect(second.textContent).not.toContain("turns");
     expect(second.textContent).not.toContain("$");
   });
@@ -264,11 +310,13 @@ describe("AgentsTab transcript", () => {
   test("announces the session with its model and working directory when known", async () => {
     await openTranscript([
       { type: "system", model: "claude-sonnet-5-5", cwd: "C:/data/worktrees/run-1" },
+      { type: "system", subtype: "init", provider: "codex" },
       { type: "system" },
     ]);
     expect(
       await screen.findByText("session started · claude-sonnet-5-5 · C:/data/worktrees/run-1"),
     ).toBeTruthy();
+    expect(screen.getByText("session started · codex")).toBeTruthy();
     expect(screen.getByText("session started")).toBeTruthy();
   });
 
@@ -438,8 +486,10 @@ describe("AgentsTab transcript", () => {
       {
         projects: makeProjectsState([makeProject("alpha")]),
         agents: {
+          harness_provider: "claude",
           harness_available: true,
           harness_executable: "claude",
+          harness_error: null,
           runs: [],
           branch_runs: [],
           insight: [],

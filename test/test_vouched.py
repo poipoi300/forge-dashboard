@@ -20,7 +20,7 @@ from forge_dashboard.branchwork import BranchRunState
 from forge_dashboard.core.paths import DataPaths
 from forge_dashboard.core.runtime import Runtime
 from forge_dashboard.core.service import ActionError, ProjectRef
-from forge_dashboard.domain.harness import HarnessConfig
+from forge_dashboard.domain.harness import HarnessConfig, HarnessProvider
 from forge_dashboard.domain.vouch import (
     ContentEdit,
     PullReview,
@@ -1522,11 +1522,18 @@ async def test_policy_disabled_during_preflight_github_wait_and_symlink_agents_m
         await real_insert(record)
         await vouched_env.automation.update_config(AutomationConfig(repositories=(make_policy(enabled=False),)))
 
-    async def spy_stream(context: JobContext, record: Any, transcript_path: Path, start: Callable[..., Any]) -> Any:
+    async def spy_stream(
+        context: JobContext,
+        record: Any,
+        provider: HarnessProvider,
+        transcript_path: Path,
+        start: Callable[..., Any],
+        **kwargs: Any,
+    ) -> Any:
         async def wrapped_start(on_line: Callable[[str], None]) -> Any:
             return await start(on_line)
 
-        return await real_stream(context, record, transcript_path, wrapped_start)
+        return await real_stream(context, record, provider, transcript_path, wrapped_start, **kwargs)
 
     from forge_dashboard.process import tree as process_tree
 

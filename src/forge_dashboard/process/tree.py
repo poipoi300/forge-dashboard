@@ -37,6 +37,9 @@ IS_WINDOWS = sys.platform == "win32"
 DEFAULT_GRACE_S = 8.0
 # Win32 CREATE_SUSPENDED; the subprocess module does not export it.
 _CREATE_SUSPENDED = 0x00000004
+# Per-line ceiling for streamed stdout/stderr (handles multi-megabyte JSONL records without StreamReader's 64 KiB cap).
+MAX_STREAM_LINE_BYTES = 16 * 1024 * 1024
+_READ_CHUNK_BYTES = 64 * 1024
 
 # Exact names for command lookup, user config and caches, temporary files, and locale.
 _RUNTIME_ENV = (
@@ -142,16 +145,46 @@ class OwnedProcess:
                 processes[pid] = psutil.Process(pid)
         return processes
 
-    async def lines(self) -> AsyncIterator[str]:
-        """Yield merged output lines until the child closes its stream; ANSI colours are kept."""
+    async def lines(self, *, max_line_bytes: int = MAX_STREAM_LINE_BYTES) -> AsyncIterator[str]:
+        """Yield merged output lines until the child closes its stream; ANSI colours are kept.
+
+        Reads in chunks instead of `StreamReader.readline()` so lines larger than asyncio's
+        64 KiB limit (common for structured provider JSONL events) never raise `ValueError`.
+        Lines exceeding `max_line_bytes` are bounded and truncated safely at the next newline.
+        """
         stream = self.process.stdout
         if stream is None:
             return
+        buffer = bytearray()
+        dropping_oversize = False
         while True:
-            raw = await stream.readline()
-            if not raw:
+            chunk = await stream.read(_READ_CHUNK_BYTES)
+            if not chunk:
+                if buffer and not dropping_oversize:
+                    yield _bounded_line(buffer, max_line_bytes)
                 return
-            yield raw.decode("utf-8", errors="replace").rstrip("\r\n")
+            cursor = 0
+            while cursor < len(chunk):
+                newline = chunk.find(b"\n", cursor)
+                if dropping_oversize:
+                    if newline == -1:
+                        break
+                    dropping_oversize = False
+                    cursor = newline + 1
+                    continue
+                # The limit counts the line without its `\r\n`; one byte more is kept, since it may be the `\r`.
+                room = max(0, max_line_bytes + 1 - len(buffer))
+                end = len(chunk) if newline == -1 else newline
+                cut = end - cursor > room
+                buffer.extend(chunk[cursor : cursor + min(end - cursor, room)])
+                if newline == -1 and not cut:
+                    break
+                yield _bounded_line(buffer, max_line_bytes, cut=cut)
+                buffer.clear()
+                if newline == -1:
+                    dropping_oversize = True
+                    break
+                cursor = newline + 1
 
     async def wait(self) -> int:
         code = await self.process.wait()
@@ -350,17 +383,28 @@ async def _spawn_owned(
     return owned
 
 
+def _bounded_line(raw: bytearray, max_line_bytes: int, *, cut: bool = False) -> str:
+    """One output line without its CRLF ending, cut to `max_line_bytes` with a marker when longer.
+
+    `cut` says bytes past `raw` were already dropped, so its last byte is no line ending.
+    """
+    line = bytes(raw) if cut else bytes(raw).removesuffix(b"\r")
+    if cut or len(line) > max_line_bytes:
+        return f"{line[:max_line_bytes].decode('utf-8', errors='replace').rstrip('\r')} [line truncated]"
+    return line.decode("utf-8", errors="replace")
+
+
 async def _send_stdin(process: asyncio.subprocess.Process, stdin: bytes | None) -> None:
     if stdin is None or process.stdin is None:
         return
+    # A command can exit before it reads all its input; its exit status reports the failure, not the broken pipe.
     try:
-        process.stdin.write(stdin)
-        await process.stdin.drain()
-    except ConnectionError:
-        # A command can exit before it finishes reading its input.
-        pass
+        with contextlib.suppress(ConnectionError, OSError):
+            process.stdin.write(stdin)
+            await process.stdin.drain()
     finally:
-        process.stdin.close()
+        with contextlib.suppress(OSError):
+            process.stdin.close()
 
 
 @dataclass(frozen=True)
@@ -398,8 +442,13 @@ async def run(
         ExecutableNotFoundError: when argv[0] does not resolve.
     """
     started = time.monotonic()
-    owned = await spawn(argv, cwd, env, stdin=stdin, merge_stderr=False, pass_fds=pass_fds)
-    communicate = asyncio.ensure_future(_read_both(owned.process, output_limit))
+    owned = await _start_owned(argv, cwd, env, pipe_stdin=stdin is not None, merge_stderr=False, pass_fds=pass_fds)
+
+    async def communicate_all() -> tuple[bytes, bytes]:
+        _, outputs = await asyncio.gather(_send_stdin(owned.process, stdin), _read_both(owned.process, output_limit))
+        return outputs
+
+    communicate = asyncio.ensure_future(communicate_all())
     timed_out = False
     try:
         stdout, stderr = await asyncio.wait_for(asyncio.shield(communicate), timeout=timeout_s)
@@ -407,8 +456,11 @@ async def run(
         timed_out = True
         await owned.kill()
         stdout, stderr = await communicate
-    except asyncio.CancelledError:
+    except BaseException:
+        communicate.cancel()
         await owned.kill()
+        with contextlib.suppress(BaseException):
+            await communicate
         raise
     code = await owned.wait()
     return CompletedRun(
@@ -462,16 +514,24 @@ async def stream(
             on_line(line)
         return await owned.wait()
 
+    pump_task = asyncio.create_task(pump())
+    stdin_task = asyncio.create_task(_send_stdin(owned.process, stdin))
     timed_out = False
+    code: int | None = None
     try:
-        code, _ = await asyncio.wait_for(asyncio.gather(pump(), _send_stdin(owned.process, stdin)), timeout=timeout_s)
+        code, _ = await asyncio.wait_for(asyncio.gather(pump_task, stdin_task), timeout=timeout_s)
     except TimeoutError:
         timed_out = True
-        await owned.kill()
+        await owned.kill()  # waits a bounded grace for the child to exit; the run reports no exit code
         code = None
     except BaseException:
         await owned.kill()
         raise
+    finally:
+        for task in (pump_task, stdin_task):
+            if not task.done():
+                task.cancel()
+        await asyncio.gather(pump_task, stdin_task, return_exceptions=True)
     return CompletedRun(
         argv=tuple(argv),
         exit_code=code,

@@ -54,12 +54,15 @@ development; the product only changes it through user-triggered actions.
 - **One supervisor, two hosts.** The supervisor and process modules serve
   both the TUI runner, for the dashboard's own services, and the API, for
   project services declared in manifests.
-- **Agent harness.** Agent invocations go through a configurable harness with
-  the same shape as forge.toml's `[harness.*]`: an argv template with
-  `{prompt}` and `{prompt_path}`. The default is `claude -p` with
-  `--output-format stream-json --verbose`, which yields live transcripts plus
-  the result's cost, turns, and duration. Model, permission mode, and allowed
-  tools are configurable per agent-run kind.
+- **Agent harness.** Agent invocations go through a configurable harness: a
+  built-in provider adapter (Claude Code, Codex, Grok, or OpenCode) or a custom
+  static-executable argv template that reads the prompt from stdin or
+  `{prompt_path}`, never from `{prompt}` in argv. The default is `claude -p`
+  with `--output-format stream-json --verbose`. Every adapter's output is
+  normalized into the same transcript records, which yield live transcripts
+  plus the result's cost, turns, and duration, with known secrets redacted.
+  Model, permission mode, and allowed tools are configurable per agent-run
+  kind; an adapter that cannot enforce a tool restriction refuses to launch.
 - Ports 8000 and 8317 on this machine belong to other software. Never use
   them.
 
@@ -225,12 +228,16 @@ Both are schema-built from `ProjectSummary`. Per project:
   drift badge.
 - **Pinned custom metrics** rendered by display kind, with sparkline history.
 - **Agent activity:**
-  - whether Claude Code is active in the project right now (a running
-    `claude` process whose cwd is inside it);
-  - when the last agent session happened, and how many there were, read-only
-    from Claude Code's per-path transcript directory under
-    `~/.claude/projects/`. Verify the path-encoding scheme against the
-    directories that exist.
+  - whether an agent (Claude Code, Codex, Grok, OpenCode, or T3 Code) is
+    active in the project right now (a running agent process whose cwd is
+    inside it);
+  - when the last agent session happened, and how many there were,
+    read-only from each provider's local store: Claude Code's per-path
+    transcript directory under `~/.claude/projects/`, Codex rollouts, Grok
+    workspace directories, OpenCode's `opencode.db`, and T3 Code's state
+    database. SQLite stores are opened read-only and never gain `-wal` or
+    `-shm` files in their directory. Verify each path-encoding scheme
+    against the stores that exist.
 - **Quick actions:** Launch, Open UI, Run checks, Sync fork, Bring up to
   standards, Open in editor / terminal / file manager, GitHub.
 
@@ -289,9 +296,10 @@ long scroll with anchored navigation.
   thresholds. Use the dataviz skill for every chart.
 - **Actions:** manifest custom actions as schema-built forms, built-in
   actions, and per-project job history.
-- **Agent sessions:** recent Claude Code sessions in the project (start, end,
-  duration, first prompt line), running agent processes, and dashboard-run
-  agent jobs with full transcripts.
+- **Agent sessions:** recent agent sessions in the project from every
+  supported provider (provider, start, end, duration, first prompt line),
+  running agent processes, and dashboard-run agent jobs with their provider
+  and full transcripts.
 - **Activity:** one timeline of commits, CI runs, checks, syncs, actions,
   status changes, and issues.
 - **Notes:** free-form markdown, stored in dashboard state.
@@ -422,8 +430,10 @@ commits since.
   explicit button that pushes the branch and creates the PR. Delegation requires
   Linux with a working Bubblewrap installation. The default agent requires
   `FORGE_DELEGATE_ANTHROPIC_API_KEY` in the dashboard environment and sends the
-  task and command results to the Anthropic Messages API. A custom harness and
-  all repository commands run offline with a fresh home and no host credentials.
+  task and command results to the Anthropic Messages API. Otherwise a custom
+  harness command is required; built-in provider adapters are refused because
+  they need network access. A custom harness and all repository commands run
+  offline with a fresh home and no host credentials.
   Use system tools and dependencies available from the worktree. Delegation
   disables Git hooks and filters for its branch operations.
 - **Built-ins:**
@@ -598,8 +608,8 @@ directories next to the forge repo that follow the same layout, such as
 8. `forks`: detection, prediction, sync worktree flow, agent conflict
    resolution, scheduling, parked runs.
 9. `standards`: compliance checks, bring-up flow, adopt, template revision.
-10. `agents`: harness, transcripts, delegate issue, run history, Claude Code
-    session insight.
+10. `agents`: harness adapters, transcripts, delegate issue, run history,
+    multi-provider session insight.
 11. `web-ui`: impeccable-designed overview, project page, fork, standards,
     jobs, settings, schema renderer.
 12. `project-services`: launch and supervise manifest services, external
