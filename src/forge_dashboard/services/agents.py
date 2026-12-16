@@ -421,6 +421,8 @@ def _git_rules() -> str:
 
 
 HarnessRoute = Literal["claude", "codex", "grok"]
+# Stands in for a stored harness that no longer validates, so the rest of the saved config still loads.
+_STAND_IN_HARNESS = HarnessConfig(provider="custom", command=[])
 
 
 def provider_route_of(config: AgentsConfig) -> HarnessRoute | None:
@@ -476,6 +478,8 @@ class AgentsService(Service[AgentsConfig, AgentsState], ProjectListener):
         self._branch_work: BranchWork | None = None
         self._branch_actions: WeakValueDictionary[int, asyncio.Lock] = WeakValueDictionary()
         self._harness_error: str | None = None
+        # The stored harness that failed to load while `_STAND_IN_HARNESS` takes its place in `config`.
+        self._unloadable_harness: JsonValue | None = None
         projects.listen(self)
 
     def connect_github(
@@ -522,6 +526,7 @@ class AgentsService(Service[AgentsConfig, AgentsState], ProjectListener):
     async def load_config(self) -> None:
         """Preserve surrounding `kinds` and insight paths if a saved custom harness needs migration."""
         self._harness_error = None
+        self._unloadable_harness = None
         stored = await self.runtime.db.kv_get("config", self.id)
         if stored is None:
             return
@@ -530,12 +535,13 @@ class AgentsService(Service[AgentsConfig, AgentsState], ProjectListener):
             return
         except ValidationError as error:
             if isinstance(stored, dict) and "harness" in stored:
-                recovered: dict[str, object] = {**stored, "harness": {"provider": "custom", "command": []}}
+                recovered: dict[str, object] = {**stored, "harness": _STAND_IN_HARNESS.model_dump(mode="json")}
                 try:
                     self.config = self.Config.model_validate(recovered)
                 except ValidationError:
                     pass
                 else:
+                    self._unloadable_harness = stored["harness"]
                     detail = "; ".join(item["msg"] for item in error.errors())
                     self._harness_error = (
                         f"Saved harness configuration is incompatible and disabled until updated: {detail}"
@@ -575,6 +581,17 @@ class AgentsService(Service[AgentsConfig, AgentsState], ProjectListener):
                     await task
 
     @override
+    @override
+    async def _persist_config(self, config: AgentsConfig) -> None:
+        # Until the harness itself is edited, store the one that failed to load rather than its blank stand-in,
+        # so a restart still reports why the harness is disabled.
+        if self._unloadable_harness is not None and config.harness == _STAND_IN_HARNESS:
+            stored = {**config.model_dump(mode="json"), "harness": self._unloadable_harness}
+            await self.runtime.db.kv_put("config", self.id, stored)
+            return
+        self._unloadable_harness = None
+        await super()._persist_config(config)
+
     async def on_config_changed(self, previous: AgentsConfig) -> None:
         # The error describes the saved harness, so only an edit to the harness itself clears it.
         if self.config.harness != previous.harness:

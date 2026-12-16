@@ -1867,6 +1867,13 @@ async def test_legacy_prompt_in_argv_disables_only_harness_and_preserves_other_s
     assert "incompatible" in ((await agents.harness_status(NoInput())).error or "")
     with pytest.raises(ActionError, match="incompatible"):
         await agents.delegate_issue(DelegateInput(project_id="alpha", issue_number=5))
+    # That save keeps the saved template, so a restart still explains why the harness is off.
+    stored = await runtime.db.kv_get("config", "agents")
+    assert isinstance(stored, dict) and stored["grok_sessions_dir"] == str(tmp_path / "grok")
+    assert stored["harness"] == {"provider": "custom", "command": ["my-agent", "{prompt}"], "stdin": None}
+    await agents.load_config()
+    agents._refresh_harness()
+    assert "incompatible" in ((await agents.harness_status(NoInput())).error or "")
 
     # Clearing the error by saving the blank harness still leaves nothing the issue sandbox could run.
     await agents.update_config(
