@@ -1022,6 +1022,7 @@ class TranscriptNormalizer:
         self._opencode_steps: int = 0
         self._opencode_session_id: str | None = None
         self._codex_message: str | None = None
+        self._grok_result: str | None = None
         self._emitted_result: bool = False
 
     def feed(self, record: Mapping[str, JsonValue]) -> list[dict[str, JsonValue]]:
@@ -1135,7 +1136,15 @@ class TranscriptNormalizer:
         if self.provider == "opencode":
             return self._normalize_opencode(record)
         if self.provider == "grok":
-            return _normalize_grok_record(record)
+            # Grok's closing `end` record carries totals but no text; keep the verdict an earlier result reported.
+            translated = _normalize_grok_record(record)
+            for item in translated:
+                text = item.get("result")
+                if item.get("type") == "result" and isinstance(text, str) and text:
+                    self._grok_result = text
+                elif record.get("type") == "end" and item.get("is_error") is False and self._grok_result is not None:
+                    item["result"] = self._grok_result
+            return translated
         return [dict(record)]
 
 

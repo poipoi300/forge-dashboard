@@ -535,6 +535,35 @@ def test_grok_json_records_normalize_cleanly() -> None:
     )
 
 
+def test_a_trailing_grok_end_record_keeps_the_verdict_its_result_carried() -> None:
+    normalizer = TranscriptNormalizer("grok")
+    [verdict] = normalizer.feed({"type": "result", "subtype": "success", "is_error": False, "result": "Ship it."})
+    [end] = normalizer.feed({"type": "end", "is_error": False, "num_turns": 2, "total_cost_usd": 0.05})
+    parsed = harness.result_of(end)
+    assert (harness.result_of(verdict).result, parsed.result, parsed.turns, parsed.cost_usd) == (
+        "Ship it.",
+        "Ship it.",
+        2,
+        0.05,
+    )
+    # A failed `end` reports the failure, not the earlier verdict.
+    [failed] = normalizer.feed({"type": "end", "is_error": True})
+    assert (harness.result_of(failed).is_error, harness.result_of(failed).result) == (True, None)
+
+
+def test_opencode_turns_without_a_stop_step_get_one_result_when_the_stream_ends() -> None:
+    assert TranscriptNormalizer("opencode").finish() == []
+    normalizer = TranscriptNormalizer("opencode")
+    normalizer.feed({"type": "step_start", "sessionID": "ses_cut"})
+    normalizer.feed({"type": "step_finish", "sessionID": "ses_cut", "part": {"reason": "tool-calls", "cost": 0.02}})
+    normalizer.feed({"type": "step_finish", "sessionID": "ses_cut", "part": {"reason": "length", "cost": 0.01}})
+    [result] = normalizer.finish()
+    parsed = harness.result_of(result)
+    assert (parsed.is_error, parsed.session_id, parsed.turns) == (False, "ses_cut", 2)
+    assert parsed.cost_usd == pytest.approx(0.03)
+    assert normalizer.finish() == []
+
+
 def test_opencode_exact_bash_rule_does_not_widen_to_prefix_wildcard() -> None:
     # R22: `Bash(git status)` stays exact (`git status` only); `Bash(uv run:*)` expands to prefix + wildcard.
     settings = RunKindSettings(
