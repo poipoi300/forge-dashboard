@@ -274,30 +274,30 @@ to their section.
   with quota admission. Explicit **Scan vouched issues** can use the
   separately billed built-in API model.
 - **Harness adapters normalize to one transcript shape and fail closed on
-  tool restrictions.** `domain/harness.py` supports built-in execution adapters
-  (`claude`, `codex`, `grok`, `opencode`) plus `custom` static-executable argv
-  templates (prompt delivered via stdin or `{prompt_path}`, never `{prompt}` in
-  argv; incompatible legacy `{prompt}` configs disable only the harness with a
-  migration error while preserving surrounding settings). Each adapter runs
-  under `tree.minimal_env()` plus non-secret provider config paths/URLs only
-  (raw API keys and credential-bearing base URLs stay out of tool subprocess
-  environments; CLIs authenticate via their own credential stores), enforces
-  strict tool isolation or refuses unenforceable `allowed_tools` /
-  `disallowed_tools` / `permission_mode` rules before launch (Claude uses
-  `--tools`, `--setting-sources ""`, `--strict-mcp-config`,
-  `--permission-prompts none`; OpenCode uses `--pure`,
-  `OPENCODE_DISABLE_PROJECT_CONFIG=1`, exact vs prefix Bash rules, and a
-  per-run isolated agent with all built-in tools explicitly denied by default
-  and denies emitted after allows; Codex and Grok refuse exclusive
-  `allowed_tools`), translates native JSONL events (including Grok
-  `streaming-messages-json` and native `streaming-json` records plus multi-step
-  OpenCode cost totals on both success and error) over chunked stream reads
-  handling >64 KiB records with guaranteed cleanup/finalization, and redacts
-  structured credential keys (snake/kebab/camelCase) before translation plus
-  runtime secret values and plain-text credential forms before transcript
-  storage, job logs, or live events. T3 Code execution is omitted until its CLI
-  supports existing-worktree binding, tool policies, and run cancellation; T3
-  read-only session and live-process insight is supported.
+  tool restrictions.** `domain/harness.py` has built-in adapters for `claude`,
+  `codex`, `grok` and `opencode`, plus `custom` static-executable argv
+  templates. A custom template receives the prompt over stdin or
+  `{prompt_path}`, never as `{prompt}` in argv; a saved legacy `{prompt}`
+  template disables only the harness and keeps the other settings.
+  - Each adapter runs under `tree.minimal_env()` plus non-secret provider
+    config paths and URLs. API keys and URLs with credentials stay out of the
+    child's environment, and CLIs authenticate through their own stores.
+  - An adapter enforces a run kind's `allowed_tools`, `disallowed_tools` and
+    `permission_mode`, or refuses the run before launch. Claude gets
+    `--tools`, `--setting-sources ""`, `--strict-mcp-config` and
+    `--permission-prompts none`. OpenCode gets `--pure`,
+    `OPENCODE_DISABLE_PROJECT_CONFIG=1` and a per-run agent that denies every
+    built-in tool it doesn't allow. Codex and Grok refuse exclusive
+    `allowed_tools` lists.
+  - `TranscriptNormalizer` turns each provider's JSONL into Claude-style
+    stream-json records, reading output in chunks so lines over 64 KiB never
+    fail. It redacts credential keys, runtime secret values and
+    `name=value` credentials before anything reaches transcripts, job logs or
+    live events. Redaction keeps JSON text valid, so agent issue reports still
+    parse.
+  - T3 Code execution waits on a CLI that can bind an existing worktree,
+    enforce tool policies and cancel runs (#42). T3 session and process
+    insight is read-only.
 - **Session insight reads every installed provider without touching source
   files.** `domain/agent_sessions.py` scans Claude, Codex, Grok, OpenCode
   (`opencode.db`), and T3 Code (`statev2.sqlite`) stores alongside live agent

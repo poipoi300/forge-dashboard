@@ -177,7 +177,7 @@ class OwnedProcess:
                     if len(buffer) + len(segment) > max_line_bytes:
                         keep = max(0, max_line_bytes - len(buffer))
                         buffer.extend(segment[:keep])
-                        yield f"{buffer.decode('utf-8', errors='replace').rstrip(chr(13))} [line truncated]"
+                        yield f"{buffer.decode('utf-8', errors='replace').rstrip('\r')} [line truncated]"
                         buffer.clear()
                     else:
                         buffer.extend(segment)
@@ -189,7 +189,7 @@ class OwnedProcess:
                     if len(buffer) + len(remainder) > max_line_bytes:
                         keep = max(0, max_line_bytes - len(buffer))
                         buffer.extend(remainder[:keep])
-                        yield f"{buffer.decode('utf-8', errors='replace').rstrip(chr(13))} [line truncated]"
+                        yield f"{buffer.decode('utf-8', errors='replace').rstrip('\r')} [line truncated]"
                         buffer.clear()
                         dropping_oversize = True
                     else:
@@ -396,6 +396,7 @@ async def _spawn_owned(
 async def _send_stdin(process: asyncio.subprocess.Process, stdin: bytes | None) -> None:
     if stdin is None or process.stdin is None:
         return
+    # A command can exit before it reads all its input; its exit status reports the failure, not the broken pipe.
     try:
         process.stdin.write(stdin)
         with contextlib.suppress(ConnectionError, OSError):
