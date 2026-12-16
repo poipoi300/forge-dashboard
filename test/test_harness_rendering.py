@@ -724,6 +724,21 @@ def test_redaction_stays_linear_on_long_identifier_like_runs(run: str) -> None:
     assert time.perf_counter() - started < 2.0
 
 
+def test_redaction_handles_long_delimited_tokens_without_recursion_or_slowdown() -> None:
+    hex_dump = "aa:" * 2000 + "bb"
+    started = time.perf_counter()
+    assert harness.redact_text(hex_dump) == hex_dump
+    assert time.perf_counter() - started < 1.0
+
+    tail_secret = "p" * 16
+    query = "&".join(f"k{i}=v{i}" for i in range(1500)) + f"&password={tail_secret}"
+    started = time.perf_counter()
+    redacted = harness.redact_text(query)
+    assert time.perf_counter() - started < 1.0
+    assert tail_secret not in redacted and redacted.endswith("&password=[REDACTED]")
+    assert harness.redact_text("password=   ") == "password=   "
+
+
 def test_redact_text_masks_prefixed_provider_tokens_in_free_text() -> None:
     tokens = [
         "ghp_" + "a" * 16,

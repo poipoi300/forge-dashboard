@@ -15,7 +15,7 @@ import functools
 import json
 import os
 import re
-from collections.abc import Callable, Iterable, Mapping
+from collections.abc import Iterable, Mapping
 from typing import Any, Literal, Self
 from urllib.parse import urlsplit
 
@@ -129,36 +129,51 @@ _SECRET_WORD_PAIRS = frozenset(
 )
 _TOKEN_METRIC_WORDS = frozenset({"count", "counts", "limit", "limits", "usage", "budget", "window"})
 _MIN_RUNTIME_SECRET_LEN = 8
-# Any name; `_redact_named_value` redacts the value only when `_is_secret_key` says the name holds a credential.
+# Any name; `_redact_named_values` redacts the value only when `_is_secret_key` says the name holds a credential.
 _SECRET_NAME = r"(?P<key>[A-Za-z0-9_-]+)"
 # A secret's value is quoted (plainly, or with the escaped quotes of text nested in a JSON string) or bare. A bare
 # value stops at quotes and backslashes, so redacting text that holds JSON, such as an agent's issue report, keeps
 # that JSON valid.
-_SECRET_VALUE = r"""(?P<value>\\"(?:(?!\\").)+\\"|"(?:[^"\\]|\\.)+"|'(?:[^'\\]|\\.)+'|[^\s,;}\]"'\\]+)"""
+_SECRET_VALUE_RE = re.compile(r"""\\"(?:(?!\\").)+\\"|"(?:[^"\\]|\\.)+"|'(?:[^'\\]|\\.)+'|[^\s,;}\]"'\\]+""")
 
-
-def _redact_named_value(match: re.Match[str]) -> str:
-    value = match["value"]
-    if not _is_secret_key(match["key"]):
-        # The value can hold a credential of its own, as in `"input": "password=..."`.
-        return match["name"] + match.re.sub(_redact_named_value, value)
-    quote = '\\"' if value.startswith('\\"') else value[0] if value[0] in "\"'" else ""
-    return f"{match['name']}{quote}[REDACTED]{quote}"
-
-
-_SECRET_VALUE_PATTERNS: tuple[tuple[re.Pattern[str], str | Callable[[re.Match[str]], str]], ...] = (
+_SECRET_VALUE_PATTERNS: tuple[tuple[re.Pattern[str], str], ...] = (
     (re.compile(r"\b(?:gh[pousr]_[A-Za-z0-9_]{10,}|github_pat_[A-Za-z0-9_]{10,})\b"), "[REDACTED]"),
     (re.compile(r"\b(?:sk-[A-Za-z0-9_-]{16,}|xai-[A-Za-z0-9_-]{16,}|AKIA[0-9A-Z]{16})\b"), "[REDACTED]"),
     (re.compile(r"\b(Bearer|Basic)\s+[A-Za-z0-9._+/=-]{8,}\b", re.IGNORECASE), r"\1 [REDACTED]"),
-    (
-        # A name starts only where a run of name characters starts; matching from inside a long run (base64,
-        # UUIDs, dashed separators) would rescan the run from every boundary in it, quadratic in its length.
-        re.compile(rf"""(?P<name>(?:\\?['"])?(?<![A-Za-z0-9_-]){_SECRET_NAME}(?:\\?['"])?\s*[:=]\s*){_SECRET_VALUE}"""),
-        _redact_named_value,
-    ),
-    (re.compile(rf"(?P<name>(?<![A-Za-z0-9_-])--?{_SECRET_NAME}\s+){_SECRET_VALUE}"), _redact_named_value),
     (re.compile(r"(https?://)[^/\s:@]+:[^/\s@]+@"), r"\1[REDACTED]@"),
 )
+
+# Name prefixes matched before `_SECRET_VALUE_RE` so non-secret keys never scan or recurse over their values.
+# A name starts only where a run of name characters starts; matching from inside a long run (base64,
+# UUIDs, dashed separators) would rescan the run from every boundary in it, quadratic in its length.
+_NAMED_SECRET_PREFIXES: tuple[re.Pattern[str], ...] = (
+    re.compile(rf"""(?P<name>(?:\\?['"])?(?<![A-Za-z0-9_-]){_SECRET_NAME}(?:\\?['"])?\s*[:=]\s*)"""),
+    re.compile(rf"(?P<name>(?<![A-Za-z0-9_-])--?{_SECRET_NAME}\s+)"),
+)
+
+
+def _redact_named_values(pattern: re.Pattern[str], text: str) -> str:
+    """Redact values whose preceding name is a secret key, advancing past non-secret names in O(n) without recursion."""
+    parts: list[str] = []
+    out_pos = 0
+    scan_pos = 0
+    while (key_match := pattern.search(text, scan_pos)) is not None:
+        if not _is_secret_key(key_match["key"]):
+            scan_pos = key_match.end()
+            continue
+        value_match = _SECRET_VALUE_RE.match(text, key_match.end())
+        if value_match is None:
+            scan_pos = key_match.end()
+            continue
+        value = value_match.group(0)
+        quote = '\\"' if value.startswith('\\"') else value[0] if value[0] in "\"'" else ""
+        parts.append(text[out_pos : key_match.start()])
+        parts.append(f"{key_match['name']}{quote}[REDACTED]{quote}")
+        out_pos = scan_pos = value_match.end()
+    if not parts:
+        return text
+    parts.append(text[out_pos:])
+    return "".join(parts)
 
 
 # Bounded: transcripts repeat a few names many times, but a long-running dashboard sees an open-ended set.
@@ -843,6 +858,8 @@ def redact_text(text: str, *, extra_secrets: Iterable[str] = ()) -> str:
             redacted = redacted.replace(secret, "[REDACTED]")
     for pattern, replacement in _SECRET_VALUE_PATTERNS:
         redacted = pattern.sub(replacement, redacted)
+    for key_pattern in _NAMED_SECRET_PREFIXES:
+        redacted = _redact_named_values(key_pattern, redacted)
     return redacted
 
 

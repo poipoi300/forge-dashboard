@@ -581,7 +581,6 @@ class AgentsService(Service[AgentsConfig, AgentsState], ProjectListener):
                     await task
 
     @override
-    @override
     async def _persist_config(self, config: AgentsConfig) -> None:
         # Until the harness itself is edited, store the one that failed to load rather than its blank stand-in,
         # so a restart still reports why the harness is disabled.
@@ -592,6 +591,7 @@ class AgentsService(Service[AgentsConfig, AgentsState], ProjectListener):
         self._unloadable_harness = None
         await super()._persist_config(config)
 
+    @override
     async def on_config_changed(self, previous: AgentsConfig) -> None:
         # The error describes the saved harness, so only an edit to the harness itself clears it.
         if self.config.harness != previous.harness:
