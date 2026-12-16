@@ -11,6 +11,7 @@ from typing import Any
 import httpx
 import pytest
 import respx
+import test_github_service
 from conftest import Git, write_hook
 from pydantic import JsonValue
 from test_github_service import issue_json
@@ -100,6 +101,12 @@ def source_issue(number: int, *, edited: bool = False) -> VouchSubject:
     )
 
 
+def stamped(issue: dict[str, object], at: datetime) -> dict[str, object]:
+    """Date a fixture issue the way GitHub does: when its create request arrived."""
+    stamp = at.astimezone(UTC).strftime("%Y-%m-%dT%H:%M:%SZ")
+    return {**issue, "created_at": stamp, "updated_at": stamp}
+
+
 @pytest.mark.parametrize(
     "text",
     [
@@ -114,16 +121,21 @@ def test_agent_report_requires_a_terminal_block_with_only_title_and_body(text: s
     assert AgentIssueReport.from_result(text) is None
 
 
+# A slow lane imports the shared fixtures minutes before this test runs; recovery must not depend on that.
+@pytest.mark.parametrize("import_lag", [timedelta(0), timedelta(minutes=6)], ids=["fresh", "slow-lane"])
 async def test_agent_report_reconciles_after_restart_and_after_close(
-    data_paths: DataPaths, monkeypatch: pytest.MonkeyPatch
+    data_paths: DataPaths, monkeypatch: pytest.MonkeyPatch, import_lag: timedelta
 ) -> None:
+    monkeypatch.setattr(test_github_service, "NOW", test_github_service.NOW - import_lag)
     path = "https://api.github.com/repos/o/r/issues"
     report = AgentIssueReport(title="Checks omit the report", body="The fixture produced no report.")
     sha = "1" * 40
+    posted: list[datetime] = []
 
     def create_issue(request: httpx.Request) -> httpx.Response:
         body = json.loads(request.content)
-        return httpx.Response(201, json=issue_json(8, body["title"], body=body["body"], created_ago=0))
+        posted.append(datetime.now(UTC))
+        return httpx.Response(201, json=stamped(issue_json(8, body["title"], body=body["body"]), posted[-1]))
 
     with respx.mock(assert_all_called=False) as router:
         create = router.post(path).mock(side_effect=create_issue)
@@ -141,10 +153,10 @@ async def test_agent_report_reconciles_after_restart_and_after_close(
         submitted = json.loads(create.calls.last.request.content)
         assert f"run `run` at commit `{sha}`." in submitted["body"]
         assert "Found while working on #7." in submitted["body"]
-        closed = issue_json(8, report.title, state="closed", body=submitted["body"], created_ago=0)
+        closed = stamped(issue_json(8, report.title, state="closed", body=submitted["body"]), posted[-1])
         copied = {**closed, "number": 9, "user": {"id": 456, "login": "copier"}}
         altered = {**closed, "number": 10, "title": "Altered title"}
-        unrelated = issue_json(11, "A later issue", created_ago=-86_400)
+        unrelated = stamped(issue_json(11, "A later issue"), posted[-1] + timedelta(days=1))
         listing = router.get(path, params={"state": "all"}).respond(200, json=[copied, altered, unrelated])
         router.get(f"{path}/8").respond(200, json={**closed, "body": "Edited after close"})
 
