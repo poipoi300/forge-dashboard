@@ -353,6 +353,28 @@ async def test_owned_lines_truncates_oversized_lines_without_raising(tmp_path: P
     assert len(collected) == 2 and collected[0].endswith(" [line truncated]") and collected[1] == "ok"
 
 
+@pytest.mark.parametrize(
+    ("output", "expected"),
+    [
+        (
+            "'x' * 300_000 + '\\n' + 'y' * 90_000 + '\\r\\n' + 'tail'",
+            ["x" * 100_000 + " [line truncated]", "y" * 90_000, "tail"],
+        ),
+        ("'ok\\n' + 'z' * 300_000", ["ok", "z" * 100_000 + " [line truncated]"]),
+    ],
+    ids=["spans-reads-then-unterminated-tail", "oversized-unterminated-tail"],
+)
+async def test_owned_lines_bound_lines_that_span_many_reads(tmp_path: Path, output: str, expected: list[str]) -> None:
+    script = f"import sys; sys.stdout.write({output}); sys.stdout.flush()"
+    owned = await tree.spawn([PY, "-c", script], tmp_path, tree.minimal_env())
+    try:
+        collected = [line async for line in owned.lines(max_line_bytes=100_000)]
+        await owned.wait()
+    finally:
+        await owned.kill()
+    assert collected == expected
+
+
 async def test_stream_times_out_when_child_ignores_large_stdin(tmp_path: Path) -> None:
     # R24: stdin writing runs concurrently under the run deadline rather than blocking before timeout starts.
     script = "import time; time.sleep(5)"

@@ -59,3 +59,28 @@ async def test_migrations_already_applied_are_not_run_again(tmp_path: Path, monk
     await database.close()
 
     assert schema_of(path) == (2, {"one", "two"})
+
+
+async def test_agent_runs_recorded_before_providers_existed_upgrade_as_claude_runs(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    path = tmp_path / "state.db"
+    *before, provider_migration = db.MIGRATIONS
+    assert "agent_runs ADD COLUMN provider" in provider_migration
+    monkeypatch.setattr(db, "MIGRATIONS", tuple(before))
+    older = await Database.open(path)
+    await older.execute(
+        "INSERT INTO agent_runs (id, job_id, kind, started_at, transcript_path) VALUES (?,?,?,?,?)",
+        ("run-1", "job-1", "update-deps", 1.0, "run-1.jsonl"),
+    )
+    await older.close()
+
+    monkeypatch.undo()
+    upgraded = await Database.open(path)
+    [row] = await upgraded.fetch_all("SELECT id, provider FROM agent_runs")
+    branch_columns = {column["name"] for column in await upgraded.fetch_all("PRAGMA table_info(branch_runs)")}
+    await upgraded.close()
+
+    assert (row["id"], row["provider"]) == ("run-1", "claude")
+    assert "review" in branch_columns
+    assert schema_of(path)[0] == len(db.MIGRATIONS)

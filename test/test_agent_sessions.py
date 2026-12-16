@@ -347,6 +347,54 @@ def test_transient_sqlite_snapshot_failure_is_not_cached_as_empty(
     assert [s.id for s in t3_sessions_for_project(t3_db, project, index=index)] == ["thr-retry"]
 
 
+def test_unchanged_sqlite_stores_are_read_once_and_reread_after_they_change(
+    tmp_path: Path, project: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    oc_db = tmp_path / "opencode.db"
+    _write_opencode_db(oc_db, [("ses-1", str(project), "First", 1_795_000_000_000, 1_795_000_010_000, 1, None)])
+    t3_db = tmp_path / "statev2.sqlite"
+    _write_t3_db(t3_db, [("thr-1", str(project), "First", "2026-11-28T10:00:00Z", "2026-11-28T10:05:00Z", 1, None)])
+    reads: list[str] = []
+    read_opencode, read_t3 = agent_sessions._read_opencode_db, agent_sessions._read_t3_db
+
+    def spy_opencode(path: Path) -> list[agent_sessions.AgentSession] | None:
+        reads.append("opencode")
+        return read_opencode(path)
+
+    def spy_t3(path: Path) -> list[agent_sessions.AgentSession] | None:
+        reads.append("t3")
+        return read_t3(path)
+
+    monkeypatch.setattr(agent_sessions, "_read_opencode_db", spy_opencode)
+    monkeypatch.setattr(agent_sessions, "_read_t3_db", spy_t3)
+    index = AgentSessionIndex()
+    for _ in range(3):
+        assert [s.id for s in opencode_sessions_for_project(oc_db, project, index=index)] == ["ses-1"]
+        assert [s.id for s in t3_sessions_for_project(t3_db, project, index=index)] == ["thr-1"]
+    assert reads == ["opencode", "t3"]
+
+    # A later write grows each file, so the next scan reads it again and sees the new row.
+    long_title = "Second " + "x" * 8192
+    with closing(sqlite3.connect(oc_db)) as conn:
+        conn.execute(
+            "INSERT INTO session VALUES (?,?,?,?,?,NULL)",
+            ("ses-2", str(project), long_title, 1_795_000_100_000, 1_795_000_110_000),
+        )
+        conn.execute("INSERT INTO message VALUES ('ses-2-m0', 'ses-2')")
+        conn.commit()
+    with closing(sqlite3.connect(t3_db)) as conn:
+        [(project_id,)] = conn.execute("SELECT project_id FROM projection_projects").fetchall()
+        conn.execute(
+            "INSERT INTO orchestration_v2_projection_threads VALUES (?,?,?,?,?,NULL)",
+            ("thr-2", project_id, long_title, "2026-11-28T11:00:00Z", "2026-11-28T11:05:00Z"),
+        )
+        conn.execute("INSERT INTO orchestration_v2_projection_thread_item_counts VALUES ('thr-2', 1)")
+        conn.commit()
+    assert [s.id for s in opencode_sessions_for_project(oc_db, project, index=index)] == ["ses-2", "ses-1"]
+    assert [s.id for s in t3_sessions_for_project(t3_db, project, index=index)] == ["thr-2", "thr-1"]
+    assert reads == ["opencode", "t3", "opencode", "t3"]
+
+
 def test_combined_sessions_merge_every_provider_newest_first(tmp_path: Path, project: Path) -> None:
     claude_dir = tmp_path / "claude"
     exact = claude_dir / encode_project_path(project)
@@ -546,23 +594,28 @@ def test_sqlite_insight_reads_closed_and_active_wal_without_copying_db(
             "('t3', 'p1', 'Orphan WAL row', '2026-11-28T12:00:00Z', '2026-11-28T12:05:00Z', NULL)"
         )
         writer2.commit()
+        # Snapshot before closing: the last connection to close checkpoints `t3` into the main file.
+        db_bytes = orphan_db.read_bytes()
         wal_bytes = Path(f"{orphan_db}-wal").read_bytes()
     finally:
         writer2.close()
-    # Recreate an uncheckpointed orphan `-wal` (no `-shm` present).
+    # Recreate an uncheckpointed orphan `-wal` (no `-shm` present) whose only copy of `t3` is the WAL.
     Path(f"{orphan_db}-shm").unlink(missing_ok=True)
+    orphan_db.write_bytes(db_bytes)
     Path(f"{orphan_db}-wal").write_bytes(wal_bytes)
     monkeypatch.undo()
     orphan_before = sorted(p.name for p in orphan_dir.iterdir())
     orphan_found = t3_sessions_for_project(orphan_db, project, index=AgentSessionIndex())
-    assert {s.id for s in orphan_found} >= {"t1"}
+    assert [s.id for s in orphan_found] == ["t3", "t1"]
     assert sorted(p.name for p in orphan_dir.iterdir()) == orphan_before
+    assert orphan_db.read_bytes() == db_bytes and Path(f"{orphan_db}-wal").read_bytes() == wal_bytes
 
-    # When the DB exceeds `_MAX_WAL_RECOVERY_COPY_BYTES`, orphan-WAL falls back to `immutable=1` without copying.
+    # When the DB exceeds `_MAX_WAL_RECOVERY_COPY_BYTES`, orphan-WAL falls back to `immutable=1` without copying,
+    # which reads the main file alone.
     monkeypatch.setattr(agent_sessions, "_MAX_WAL_RECOVERY_COPY_BYTES", 1)
     monkeypatch.setattr("shutil.copy2", forbid_copy)
     oversized_found = t3_sessions_for_project(orphan_db, project, index=AgentSessionIndex())
-    assert [s.id for s in oversized_found] == ["t3", "t1"]
+    assert [s.id for s in oversized_found] == ["t1"]
 
 
 def test_session_scanners_ignore_missing_stores_and_malformed_entries(tmp_path: Path, project: Path) -> None:
@@ -589,6 +642,11 @@ def test_session_scanners_ignore_missing_stores_and_malformed_entries(tmp_path: 
     (zero_msgs / "summary.json").write_text(
         json.dumps({"created_at": "2026-11-28T10:00:00Z", "num_chat_messages": 0}), encoding="utf-8"
     )
+    elsewhere = grok_dir / quote(str(tmp_path / "work" / "Elsewhere"), safe="") / "valid-elsewhere"
+    elsewhere.mkdir(parents=True)
+    (elsewhere / "summary.json").write_text(
+        json.dumps({"created_at": "2026-11-28T10:00:00Z", "num_chat_messages": 3}), encoding="utf-8"
+    )
     assert grok_sessions_for_project(grok_dir, project, index=AgentSessionIndex()) == []
 
     # Codex scanner skips malformed lines and sessions with no valid timestamps or cwd.
@@ -604,3 +662,13 @@ def test_session_scanners_ignore_missing_stores_and_malformed_entries(tmp_path: 
         encoding="utf-8",
     )
     assert codex_sessions_for_project(codex_dir, project, index=AgentSessionIndex()) == []
+
+    # Once a rollout opens with a valid `session_meta`, malformed lines after it are skipped, not fatal.
+    inner_dir = tmp_path / "codex-inner"
+    inner = inner_dir / "rollout-inner.jsonl"
+    _write_codex_rollout(inner, "cx-inner", project, "Survive bad lines", include_wrapper=False)
+    meta, *rest = inner.read_text(encoding="utf-8").splitlines()
+    junk = ["not-json", "[]", json.dumps({"type": "response_item", "payload": "not-an-object"}), "\xff"]
+    inner.write_text("\n".join([meta, *junk, *rest]) + "\n", encoding="utf-8")
+    [survivor] = codex_sessions_for_project(inner_dir, project, index=AgentSessionIndex())
+    assert (survivor.id, survivor.first_prompt, survivor.message_count) == ("cx-inner", "Survive bad lines", 2)
