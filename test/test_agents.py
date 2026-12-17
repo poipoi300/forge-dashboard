@@ -1445,7 +1445,7 @@ async def test_delegated_model_tools_and_checks_are_offline_and_git_hooks_are_di
 ) -> None:
     if sys.platform != "linux":
         pytest.skip("the Bubblewrap isolation probe uses Linux sockets")
-    agents, _projects, discovery, jobs, _github, _runtime = agents_env
+    agents, projects, discovery, jobs, _github, runtime = agents_env
     host_secret = tmp_path / "host-secret"
     host_secret.write_text("private fixture data")
     host_write = tmp_path / "outside.txt"
@@ -1504,13 +1504,15 @@ report = "junit"
             write_hook(
                 alpha / ".git" / "hooks" / hook, f"#!/bin/sh\necho {hook} >> {shlex.quote(str(hook_log))}\nexit 1\n"
             )
+        # Each driver records what ran it and where, so the dashboard's trusted reads of the user's own checkout
+        # can be told apart from anything run for the agent's branch.
+        log = shlex.quote(str(hook_log))
         for stage in ("clean", "smudge"):
-            git(alpha, "config", f"filter.fixture.{stage}", f"touch {shlex.quote(str(hook_log))}; cat")
+            git(alpha, "config", f"filter.fixture.{stage}", f'echo {stage} %f "$(pwd -P)" >> {log}; cat')
         git(alpha, "config", "filter.fixture.required", "true")
-        git(alpha, "config", "diff.fixture.command", f"touch {shlex.quote(str(hook_log))}; true")
+        git(alpha, "config", "diff.fixture.command", f'echo diff "$1" "$(pwd -P)" >> {log}; true')
         git(alpha, "config", "diff.fixture.trustExitCode", "true")
         await discovery.add_project(PathInput(path=str(alpha)))
-        hook_log.unlink(missing_ok=True)  # Discovery scans the already trusted user checkout.
         await agents.update_config(AgentsConfig())
 
         route = respx_mock.post("https://api.anthropic.com/v1/messages").mock(
@@ -1553,7 +1555,17 @@ report = "junit"
             opened = await agents.open_pr(OpenPrInput(run_id=run.id))
         assert opened.state is BranchRunState.PR_OPENED
         assert git(remote, "show", f"{run.branch}:change.txt") == "safe worktree edit"
-        assert not host_write.exists() and not hook_log.exists()
+        # The dashboard's git status of the user's checkout runs the user's own clean filter, at any time, from
+        # refreshes the watcher and poller schedule. Forcing one such read proves the drivers record at all, so an
+        # empty log cannot pass for isolation.
+        os.utime(alpha / "filtered.txt", (time.time() + 3600,) * 2)
+        git_service = runtime.services["git"]
+        assert isinstance(git_service, GitService)
+        await git_service.refresh(projects.record("alpha"))
+        assert not host_write.exists()
+        # Nothing else may run: no hook, no smudge (a checkout write), no diff driver, no filter outside that checkout.
+        recorded = set(hook_log.read_text(encoding="utf-8").splitlines())
+        assert recorded == {f"clean filtered.txt {alpha.resolve()}"}, recorded
 
 
 async def test_an_error_after_the_worktree_exists_fails_the_run_and_leaves_it_discardable(
