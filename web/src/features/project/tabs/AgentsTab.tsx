@@ -1,6 +1,6 @@
-// Agent sessions: Claude Code sessions recorded for this folder, claude
-// processes running in it now, and the dashboard's own agent runs with their
-// full transcripts.
+// Agent sessions: multi-provider coding-agent sessions recorded for this
+// folder, live agent processes running in it now, and the dashboard's own
+// agent runs with their normalized transcripts.
 import { useState } from "react";
 import type { Schemas } from "@/api/client";
 import { useAction } from "@/api/query";
@@ -43,9 +43,14 @@ function resultText(content: unknown): string {
 function TranscriptRecord({ record }: { record: Record<string, unknown> }) {
   const type = String(record.type ?? "");
   if (type === "system") {
+    const label = record.model
+      ? String(record.model)
+      : record.provider
+        ? String(record.provider)
+        : null;
     return (
       <p className="text-2xs text-ink-3">
-        session started{record.model ? ` · ${String(record.model)}` : ""}
+        session started{label ? ` · ${label}` : ""}
         {record.cwd ? ` · ${String(record.cwd)}` : ""}
       </p>
     );
@@ -186,8 +191,8 @@ export function AgentsTab({ project }: TabProps) {
     <div className="flex flex-col gap-8">
       <div className="grid grid-cols-[minmax(0,1fr)] gap-8 xl:grid-cols-2">
         <Section
-          title="Claude Code sessions"
-          description="Read from ~/.claude/projects for this folder."
+          title="Agent sessions"
+          description="Recent Claude, Codex, Grok, OpenCode, and T3 sessions for this folder."
         >
           <QueryState query={sessions}>
             {(data) => (
@@ -197,7 +202,7 @@ export function AgentsTab({ project }: TabProps) {
                     {data.processes.map((process) => (
                       <li key={process.pid} className="text-xs">
                         <StatusMark tone="info" strong>
-                          claude running (pid {process.pid})
+                          {process.provider} running (pid {process.pid})
                         </StatusMark>{" "}
                         <span className="text-ink-3">
                           since <RelativeTime at={process.started_at} /> in {process.cwd}
@@ -210,7 +215,7 @@ export function AgentsTab({ project }: TabProps) {
                   <ul className="flex flex-col divide-y divide-rule">
                     {data.sessions.map((session) => (
                       <li
-                        key={session.id}
+                        key={`${session.provider}:${session.id}:${session.transcript_path ?? session.cwd}`}
                         className="grid grid-cols-[minmax(0,1fr)_auto] gap-3 py-1.5"
                       >
                         <span className="min-w-0">
@@ -218,7 +223,8 @@ export function AgentsTab({ project }: TabProps) {
                             {session.first_prompt ?? "(no prompt recorded)"}
                           </span>
                           <span className="block text-2xs text-ink-3">
-                            {session.message_count} messages · {duration(session.duration_s)}
+                            {session.provider} · {session.message_count} messages ·{" "}
+                            {duration(session.duration_s)}
                           </span>
                         </span>
                         <span className="text-right text-2xs text-ink-3">
@@ -228,9 +234,7 @@ export function AgentsTab({ project }: TabProps) {
                     ))}
                   </ul>
                 ) : (
-                  <p className="text-sm text-ink-3">
-                    No Claude Code sessions recorded for this folder.
-                  </p>
+                  <p className="text-sm text-ink-3">No agent sessions recorded for this folder.</p>
                 )}
               </div>
             )}
@@ -254,7 +258,7 @@ export function AgentsTab({ project }: TabProps) {
                         <span className="min-w-0">
                           <span className="block truncate text-sm">{run.kind}</span>
                           <span className="block text-2xs text-ink-3">
-                            {run.model ?? "default model"}
+                            {run.provider} · {run.model ?? "default model"}
                             {run.turns !== null ? ` · ${run.turns} turns` : ""}
                             {run.cost_usd !== null ? ` · $${run.cost_usd.toFixed(3)}` : ""}
                             {run.duration_ms !== null

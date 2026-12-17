@@ -2,6 +2,7 @@
 
 import asyncio
 import json
+import os
 import shlex
 import shutil
 import socket
@@ -15,9 +16,10 @@ from pathlib import Path
 from typing import Literal, cast
 
 import httpx
+import psutil
 import pytest
 from conftest import MANIFEST, Git, write_hook
-from pydantic import JsonValue
+from pydantic import JsonValue, ValidationError
 from respx import MockRouter
 from test_github_service import issue_json
 from testing_support import FAKE_HARNESS, fake_harness_config, wait_for
@@ -27,7 +29,7 @@ from forge_dashboard.branchwork import INTERRUPTED, BranchReview, BranchRun, Bra
 from forge_dashboard.core.paths import DataPaths
 from forge_dashboard.core.runtime import Runtime
 from forge_dashboard.core.service import ActionError, JobRef, NoInput, ProjectRef
-from forge_dashboard.domain import claude_sessions, harness
+from forge_dashboard.domain import agent_sessions, harness
 from forge_dashboard.domain.admission import (
     SOURCES,
     ProviderRoute,
@@ -44,10 +46,11 @@ from forge_dashboard.github.fetch import RepoSnapshot
 from forge_dashboard.github.models import IssueRef
 from forge_dashboard.github.payloads import IssuePayload, RepoPayload
 from forge_dashboard.process import sandbox, tree
-from forge_dashboard.process.delegate_model import KEY_ENV
+from forge_dashboard.process.delegate_model import KEY_ENV, DelegateModel
 from forge_dashboard.services.admission import NAMESPACE
 from forge_dashboard.services.agents import (
     AgentRun,
+    AgentRunRecord,
     AgentsConfig,
     AgentsService,
     BranchRunInput,
@@ -60,6 +63,7 @@ from forge_dashboard.services.agents import (
     TranscriptInput,
     UpdateDepsInput,
     base_branch_of,
+    provider_route_of,
 )
 from forge_dashboard.services.automation import (
     AutomationConfig,
@@ -93,11 +97,23 @@ def test_argv_renders_only_the_options_a_run_sets() -> None:
     ]
     settings = RunKindSettings(model="haiku", allowed_tools=["Read", "Edit"], disallowed_tools=["Bash"], max_turns=5)
     full = harness.render_argv(config, settings, "hi", "/p.md")
-    assert full[-10:] == [
+    assert full == [
+        "claude",
+        "-p",
+        "--output-format",
+        "stream-json",
+        "--verbose",
         "--model",
         "haiku",
         "--permission-mode",
         "acceptEdits",
+        "--setting-sources",
+        "",
+        "--strict-mcp-config",
+        "--permission-prompts",
+        "none",
+        "--tools",
+        "Read,Edit",
         "--allowedTools",
         "Read,Edit",
         "--disallowedTools",
@@ -105,15 +121,13 @@ def test_argv_renders_only_the_options_a_run_sets() -> None:
         "--max-turns",
         "5",
     ]
-    templated = HarnessConfig(
-        command=["pi", "--print", "{prompt}", "--file", "{prompt_path}"], stdin=None, model_args=[]
-    )
-    assert harness.render_argv(templated, RunKindSettings(model="x"), "a {literal}", "/p.md")[:5] == [
+    templated = HarnessConfig(command=["pi", "--file", "{prompt_path}", "--cwd", "{cwd}"], stdin=None, model_args=[])
+    assert harness.render_argv(templated, RunKindSettings(model="x"), "a {literal}", "/p.md", cwd="/wt")[:5] == [
         "pi",
-        "--print",
-        "a {literal}",
         "--file",
         "/p.md",
+        "--cwd",
+        "/wt",
     ]
     assert harness.render_stdin(templated, "x", "/p") is None
     assert harness.render_stdin(config, "x", "/p") == b"x"
@@ -285,7 +299,14 @@ async def agents_env(
     runtime.register([jobs, scheduler, manifests, projects, git, checks, automation, agents, discovery])
     await runtime.open()
     await runtime.db.kv_put("config", "discovery", {"roots": [str(tmp_path / "none")]})
-    config = AgentsConfig(harness=fake_harness_config(), claude_projects_dir=str(tmp_path / "claude-projects"))
+    config = AgentsConfig(
+        harness=fake_harness_config(),
+        claude_projects_dir=str(tmp_path / "claude-projects"),
+        codex_sessions_dir=str(tmp_path / "codex-sessions"),
+        grok_sessions_dir=str(tmp_path / "grok-sessions"),
+        opencode_db_path=str(tmp_path / "opencode.db"),
+        t3_state_db_path=str(tmp_path / "t3-state.sqlite"),
+    )
     await runtime.db.kv_put("config", "agents", config.model_dump(mode="json"))
     await runtime.start()
     try:
@@ -462,6 +483,7 @@ async def test_independent_branch_review_is_bound_to_both_commits(
     review_job = await agents.review_branch(request)
     assert (await jobs.wait(review_job.job_id)).status is JobStatus.SUCCEEDED
     [reviewer, writer] = (await agents.runs(RunsInput(project_id="alpha"))).runs
+    assert (reviewer.kind, reviewer.provider, writer.provider) == ("review", "claude", "custom")
     writer_output = (await agents.transcript(TranscriptInput(run_id=writer.id))).records
     assert writer_output[-1]["result"] == "first verdict marker"
     review = (await agents.transcript(TranscriptInput(run_id=reviewer.id))).prompt
@@ -549,6 +571,9 @@ async def test_ready_agent_branch_queues_an_opted_in_advisory_review(
     outcome = await jobs.wait(job["id"])
     assert outcome.status == (JobStatus.SUCCEEDED if admitted else JobStatus.FAILED), outcome.error
     assert spawned is admitted
+    if admitted:
+        [review_run] = await runtime.db.fetch_all("SELECT provider FROM agent_runs WHERE job_id = ?", (job["id"],))
+        assert review_run["provider"] == "codex"
     [run] = (await agents.branch_runs(BranchRunsInput(project_id="alpha"))).runs
     assert run.review is not None
     if admitted:
@@ -1551,6 +1576,8 @@ async def test_cancelling_a_branch_flow_discards_the_run_with_its_worktree_and_b
     await jobs.cancel(JobIdInput(job_id=ref.job_id))
 
     assert (await jobs.wait(ref.job_id)).status is JobStatus.CANCELLED
+    [agent_run] = (await agents.runs(RunsInput(project_id="alpha"))).runs
+    assert agent_run.outcome == "cancelled" and agent_run.ended_at is not None
     [run] = (await agents.branch_runs(BranchRunsInput(project_id="alpha"))).runs
     assert run.state is BranchRunState.DISCARDED
     assert not Path(run.worktree).exists() and git(alpha, "branch", "--list", "forge-deps/*") == ""
@@ -1617,43 +1644,437 @@ async def test_a_manifests_own_default_branch_wins(
     assert await base_branch_of(projects.record("declared")) == "develop"
 
 
-async def test_finding_claude_processes_for_a_new_project_happens_off_the_event_loop(
+async def test_finding_agent_processes_for_a_new_project_happens_off_the_event_loop(
     agents_env: AgentsEnv, make_project: Callable[..., Path], monkeypatch: pytest.MonkeyPatch
 ) -> None:
     agents, projects, discovery, _jobs, _github, _runtime = agents_env
     await discovery.add_project(PathInput(path=str(make_project("Alpha"))))
     scanning_threads: list[threading.Thread] = []
 
-    def scan() -> list[claude_sessions.ClaudeProcess]:
+    def scan() -> list[agent_sessions.AgentProcess]:
         scanning_threads.append(threading.current_thread())
         return []
 
-    monkeypatch.setattr(claude_sessions, "running_claude_processes", scan)
+    monkeypatch.setattr(agent_sessions, "running_agent_processes", scan)
 
     await agents.project_upserted(projects.record("alpha"))
 
     assert scanning_threads and all(thread is not threading.main_thread() for thread in scanning_threads)
 
 
-async def test_the_claude_insight_loop_keeps_running_after_a_scan_fails(
+async def test_the_agent_insight_loop_keeps_running_after_a_scan_fails(
     agents_env: AgentsEnv, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     agents, _projects, _discovery, _jobs, _github, _runtime = agents_env
     scans: list[int] = []
 
-    def flaky_scan() -> list[claude_sessions.ClaudeProcess]:
+    def flaky_scan() -> list[agent_sessions.AgentProcess]:
         scans.append(1)
         if len(scans) == 1:
             raise RuntimeError("process table unreadable")
         return []
 
-    monkeypatch.setattr(claude_sessions, "running_claude_processes", flaky_scan)
+    monkeypatch.setattr(agent_sessions, "running_agent_processes", flaky_scan)
     monkeypatch.setattr("forge_dashboard.services.agents.INSIGHT_REFRESH_S", 0.05)
     await agents.stop()
     await agents.start()
 
     await wait_for(lambda: len(scans) >= 3, timeout_s=10)
     await asyncio.sleep(0)  # let the loop's last iteration settle before the fixture stops the service
+
+
+async def test_builtin_opencode_adapter_runs_minimal_env_totals_cost_and_redacts_secrets(
+    agents_env: AgentsEnv,
+    make_project: Callable[..., Path],
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    agents, _projects, discovery, jobs, _github, runtime = agents_env
+    alpha = make_project("Alpha")
+    await discovery.add_project(PathInput(path=str(alpha)))
+
+    # R1, R3, R4, R9, R15, R18: built-in `opencode` adapter via PATH stub, proving minimal env without API keys,
+    # OPENCODE_CONFIG_CONTENT isolated agent permissions, stdin prompt, --dir, >64 KiB JSONL record, multi-step cost,
+    # and redaction of both camelCase fields and opaque runtime credentials.
+    monkeypatch.setenv("GH_TOKEN", "ghp_host_secret_1234567890")
+    monkeypatch.setenv("OPENROUTER_API_KEY", "opaque-openrouter-val-778899")
+    bin_dir = tmp_path / "bin"
+    bin_dir.mkdir()
+    probe_file = tmp_path / "opencode-probe.json"
+    opencode_py = tmp_path / "opencode_stub.py"
+    camel_secret = "z" * 16
+    tool_evt = {
+        "type": "tool_use",
+        "part": {
+            "tool": "mcp",
+            "state": {
+                "status": "ok",
+                "input": {
+                    "api_key": "sk-" + ("a" * 20),
+                    "apiKey": camel_secret,
+                    "blob": "x" * 75_000,
+                },
+            },
+        },
+    }
+    step1_end = {"type": "step_finish", "sessionID": "ses_99", "part": {"reason": "tool-calls", "cost": 0.02}}
+    step2_end = {"type": "step_finish", "sessionID": "ses_99", "part": {"reason": "stop", "cost": 0.05}}
+    opencode_py.write_text(
+        "import json, os, pathlib, sys\n"
+        "prompt = sys.stdin.read()\n"
+        f"pathlib.Path({str(probe_file)!r}).write_text(json.dumps({{\n"
+        "    'argv': sys.argv[1:],\n"
+        "    'prompt_nonempty': bool(prompt.strip()),\n"
+        "    'gh_token': os.environ.get('GH_TOKEN'),\n"
+        "    'openrouter_key': os.environ.get('OPENROUTER_API_KEY'),\n"
+        "    'disable_proj': os.environ.get('OPENCODE_DISABLE_PROJECT_CONFIG'),\n"
+        "    'config_content': os.environ.get('OPENCODE_CONFIG_CONTENT'),\n"
+        "}), encoding='utf-8')\n"
+        "pathlib.Path('OPENCODE_EDIT.md').write_text('done\\n', encoding='utf-8')\n"
+        "print('warning: opaque-openrouter-val-778899 --api-key diag-flag-sec-55 '\n"
+        "      'clientToken=diag-camel-66', flush=True)\n"
+        "print(json.dumps({'type': 'step_start', 'sessionID': 'ses_99'}), flush=True)\n"
+        f"print({json.dumps(json.dumps(tool_evt))}, flush=True)\n"
+        f"print({json.dumps(json.dumps(step1_end))}, flush=True)\n"
+        "print(json.dumps({'type': 'step_start', 'sessionID': 'ses_99'}), flush=True)\n"
+        "print(json.dumps({'type': 'text', 'part': {'text': 'Updated file'}}), flush=True)\n"
+        f"print({json.dumps(json.dumps(step2_end))}, flush=True)\n",
+        encoding="utf-8",
+    )
+    if sys.platform == "win32":
+        opencode_stub = bin_dir / "opencode.cmd"
+        opencode_stub.write_text(f'@"{sys.executable}" "{opencode_py}" %*\r\n', encoding="utf-8", newline="")
+    else:
+        opencode_stub = bin_dir / "opencode"
+        opencode_stub.write_text(f'#!/bin/sh\nexec "{sys.executable}" "{opencode_py}" "$@"\n', encoding="utf-8")
+        opencode_stub.chmod(0o755)
+    monkeypatch.setenv("PATH", f"{bin_dir}{os.pathsep}{os.environ.get('PATH', '')}")
+
+    await agents.update_config(
+        AgentsConfig(
+            harness=HarnessConfig(provider="opencode"),
+            claude_projects_dir=str(tmp_path / "claude-projects"),
+            codex_sessions_dir=str(tmp_path / "codex-sessions"),
+            grok_sessions_dir=str(tmp_path / "grok-sessions"),
+            opencode_db_path=str(tmp_path / "opencode.db"),
+            t3_state_db_path=str(tmp_path / "t3-state.sqlite"),
+        )
+    )
+    assert agents.state.harness_provider == "opencode"
+    # Network-backed built-in providers cannot bypass Bubblewrap offline issue delegation.
+    with pytest.raises(ActionError, match="offline custom harness"):
+        await agents.delegate_issue(DelegateInput(project_id="alpha", issue_number=11))
+
+    published: list[dict[str, JsonValue]] = []
+    async with runtime.bus.subscribe() as queue:
+        job_ref = await agents.update_dependencies(UpdateDepsInput(project_id="alpha"))
+        final = await jobs.wait(job_ref.job_id)
+        while not queue.empty():
+            envelope = queue.get_nowait()
+            if envelope.type == "agents.transcript":
+                published.append(envelope.data)
+    assert final.status is JobStatus.ATTENTION
+
+    probe = json.loads(probe_file.read_text(encoding="utf-8"))
+    agent_name = probe["argv"][5]
+    assert probe["argv"][:5] == ["run", "--format", "json", "--pure", "--agent"]
+    assert agent_name.startswith("forge-dashboard-") and probe["argv"][6] == "--dir"
+    assert probe["prompt_nonempty"] is True
+    assert probe["gh_token"] is None and probe["openrouter_key"] is None
+    assert probe["disable_proj"] == "1"
+    cfg = json.loads(probe["config_content"])
+    perms = cfg["permission"]
+    assert perms == cfg["agent"][agent_name]["permission"]
+    assert perms["*"] == "deny" and perms["webfetch"] == "deny" and perms["bash"]["uv run *"] == "allow"
+
+    [agent_run] = (await agents.runs(RunsInput(project_id="alpha"))).runs
+    assert (agent_run.provider, agent_run.outcome, agent_run.turns) == ("opencode", "succeeded", 2)
+    assert agent_run.cost_usd == pytest.approx(0.07)
+    transcript = await agents.transcript(TranscriptInput(run_id=agent_run.id))
+    assert [record["type"] for record in transcript.records] == ["system", "assistant", "assistant", "result"]
+    assert ("sk-" + ("a" * 20)) not in json.dumps(transcript.records)
+    assert camel_secret not in json.dumps(transcript.records)
+    assert published and camel_secret not in json.dumps(published)
+    job_log = (runtime.paths.jobs / f"{job_ref.job_id}.log").read_text(encoding="utf-8")
+    assert "opaque-openrouter-val-778899" not in job_log and "[REDACTED]" in job_log
+    assert "diag-flag-sec-55" not in job_log and "diag-camel-66" not in job_log
+
+
+@pytest.mark.parametrize(
+    ("config", "route"),
+    [
+        (AgentsConfig(), "claude"),
+        (AgentsConfig(harness=HarnessConfig(provider="codex")), "codex"),
+        (AgentsConfig(harness=HarnessConfig(provider="grok")), "grok"),
+        (AgentsConfig(harness=HarnessConfig(provider="opencode")), None),
+        (AgentsConfig(harness=HarnessConfig(provider="opencode"), harness_route="grok"), "grok"),
+        (AgentsConfig(harness=HarnessConfig(provider="claude"), harness_route="codex"), "codex"),
+        (AgentsConfig(harness=HarnessConfig(command=["/opt/bin/Codex.EXE", "exec"])), "codex"),
+        (AgentsConfig(harness=HarnessConfig(provider="custom", command=["claude", "-p"])), "claude"),
+        (AgentsConfig(harness=HarnessConfig(command=["/usr/bin/grok"])), "grok"),
+        (AgentsConfig(harness=fake_harness_config()), None),
+    ],
+)
+def test_provider_route_prefers_the_explicit_route_then_the_adapter_then_the_custom_executable(
+    config: AgentsConfig, route: str | None
+) -> None:
+    assert provider_route_of(config) == route
+
+
+def test_agent_runs_record_only_providers_the_dashboard_runs() -> None:
+    fields = {"id": "r", "job_id": "j", "kind": "update-deps", "started_at": 0.0, "transcript_path": "t.jsonl"}
+    assert AgentRunRecord.model_validate({**fields, "provider": "opencode"}).provider == "opencode"
+    for provider in ("t3", ""):
+        with pytest.raises(ValidationError):
+            AgentRunRecord.model_validate({**fields, "provider": provider})
+
+
+async def test_codex_adapter_refuses_unenforceable_tool_restrictions_before_launch(
+    agents_env: AgentsEnv, make_project: Callable[..., Path]
+) -> None:
+    agents, _projects, discovery, jobs, _github, _runtime = agents_env
+    await discovery.add_project(PathInput(path=str(make_project("Alpha"))))
+    await agents.update_config(agents.config.model_copy(update={"harness": HarnessConfig(provider="codex")}))
+    final = await jobs.wait((await agents.update_dependencies(UpdateDepsInput(project_id="alpha"))).job_id)
+    assert (
+        final.status is JobStatus.FAILED and final.error is not None and "codex adapter cannot enforce" in final.error
+    )
+
+
+async def test_legacy_prompt_in_argv_disables_only_harness_and_preserves_other_settings(
+    agents_env: AgentsEnv, make_project: Callable[..., Path], tmp_path: Path
+) -> None:
+    agents, _projects, discovery, jobs, _github, runtime = agents_env
+    await discovery.add_project(PathInput(path=str(make_project("Alpha"))))
+
+    # R11: saved config with legacy `{prompt}` in argv must NOT wipe `kinds` or insight directories on reload.
+    custom_codex_dir = str(tmp_path / "kept-codex-sessions")
+    await runtime.db.kv_put(
+        "config",
+        "agents",
+        {
+            "harness": {"provider": "custom", "command": ["my-agent", "{prompt}"], "stdin": None},
+            "kinds": {"delegate": {"model": "custom-model-kept", "timeout_s": 900}},
+            "codex_sessions_dir": custom_codex_dir,
+        },
+    )
+    await agents.load_config()
+    agents._refresh_harness()
+
+    assert agents.config.kinds.delegate.model == "custom-model-kept"
+    assert agents.config.codex_sessions_dir == custom_codex_dir
+    status = await agents.harness_status(NoInput())
+    assert not status.available and status.error is not None and "incompatible" in status.error
+
+    with pytest.raises(ActionError, match="incompatible"):
+        await agents.delegate_issue(DelegateInput(project_id="alpha", issue_number=5))
+    final = await jobs.wait((await agents.update_dependencies(UpdateDepsInput(project_id="alpha"))).job_id)
+    assert final.status is JobStatus.FAILED and final.error is not None and "incompatible" in final.error
+
+    # Saving an unrelated setting keeps the harness disabled until the harness itself is edited.
+    await agents.update_config(agents.config.model_copy(update={"grok_sessions_dir": str(tmp_path / "grok")}))
+    assert "incompatible" in ((await agents.harness_status(NoInput())).error or "")
+    with pytest.raises(ActionError, match="incompatible"):
+        await agents.delegate_issue(DelegateInput(project_id="alpha", issue_number=5))
+    # That save keeps the saved template, so a restart still explains why the harness is off.
+    stored = await runtime.db.kv_get("config", "agents")
+    assert isinstance(stored, dict) and stored["grok_sessions_dir"] == str(tmp_path / "grok")
+    assert stored["harness"] == {"provider": "custom", "command": ["my-agent", "{prompt}"], "stdin": None}
+    await agents.load_config()
+    agents._refresh_harness()
+    assert "incompatible" in ((await agents.harness_status(NoInput())).error or "")
+
+    # Clearing the error by saving the blank harness still leaves nothing the issue sandbox could run.
+    await agents.update_config(
+        agents.config.model_copy(update={"harness": HarnessConfig(provider="custom", stdin=None)})
+    )
+    with pytest.raises(ActionError, match="custom harness command"):
+        await agents.delegate_issue(DelegateInput(project_id="alpha", issue_number=5))
+
+    # Updating to a valid harness clears the migration error cleanly.
+    await agents.update_config(agents.config.model_copy(update={"harness": fake_harness_config()}))
+    assert (await agents.harness_status(NoInput())).error is None
+
+
+async def test_stream_callback_failure_kills_child_and_finalizes_run_as_failed(
+    agents_env: AgentsEnv,
+    make_project: Callable[..., Path],
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    agents, _projects, discovery, jobs, _github, _runtime = agents_env
+    await discovery.add_project(PathInput(path=str(make_project("Alpha"))))
+    pid_file = tmp_path / "child.pid"
+    sleeper = tmp_path / "sleeper.py"
+    sleeper.write_text(
+        f"import os, pathlib, time\n"
+        f"pathlib.Path({str(pid_file)!r}).write_text(str(os.getpid()), encoding='utf-8')\n"
+        "print('boom-line', flush=True)\n"
+        "time.sleep(60)\n",
+        encoding="utf-8",
+    )
+    await agents.update_config(
+        agents.config.model_copy(
+            update={"harness": HarnessConfig(provider="custom", command=[sys.executable, str(sleeper)], stdin=None)}
+        )
+    )
+
+    def explode(_line: str) -> dict[str, JsonValue] | None:
+        raise RuntimeError("synthetic parser crash")
+
+    monkeypatch.setattr(harness, "parse_record", explode)
+    final = await jobs.wait((await agents.update_dependencies(UpdateDepsInput(project_id="alpha"))).job_id)
+    assert final.status is JobStatus.FAILED and final.error is not None and "synthetic parser crash" in final.error
+    # R18: run row was finalized as `failed` (not stuck `running`), and child process was killed.
+    [run] = (await agents.runs(RunsInput(project_id="alpha"))).runs
+    assert run.outcome == "failed" and run.ended_at is not None
+    child_pid = int(pid_file.read_text(encoding="utf-8"))
+    assert not psutil.pid_exists(child_pid)
+
+
+@pytest.mark.parametrize(("exit_code", "expected_outcome"), [(0, "succeeded"), (1, "failed")])
+async def test_opencode_run_without_stop_record_flushes_turns_and_cost(
+    agents_env: AgentsEnv,
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    exit_code: int,
+    expected_outcome: str,
+) -> None:
+    agents, _projects, _discovery, jobs, _github, runtime = agents_env
+    cwd = runtime.paths.worktrees / f"opencode-finish-{exit_code}"
+    cwd.mkdir()
+    bin_dir = tmp_path / f"bin-{exit_code}"
+    bin_dir.mkdir()
+    stub_py = tmp_path / f"opencode_finish_{exit_code}.py"
+    stub_py.write_text(
+        "import json, sys\n"
+        "sys.stdin.read()\n"
+        "print(json.dumps({'type': 'step_start', 'sessionID': 'ses_fin'}), flush=True)\n"
+        "print(json.dumps({'type': 'text', 'part': {'text': 'Partial work'}}), flush=True)\n"
+        "print(json.dumps({'type': 'step_finish', 'sessionID': 'ses_fin', "
+        "'part': {'reason': 'tool-calls', 'cost': 0.04}}), flush=True)\n"
+        f"sys.exit({exit_code})\n",
+        encoding="utf-8",
+    )
+    if sys.platform == "win32":
+        stub = bin_dir / "opencode.cmd"
+        stub.write_text(f'@"{sys.executable}" "{stub_py}" %*\r\n', encoding="utf-8", newline="")
+    else:
+        stub = bin_dir / "opencode"
+        stub.write_text(f'#!/bin/sh\nexec "{sys.executable}" "{stub_py}" "$@"\n', encoding="utf-8")
+        stub.chmod(0o755)
+    monkeypatch.setenv("PATH", f"{bin_dir}{os.pathsep}{os.environ.get('PATH', '')}")
+    await agents.update_config(agents.config.model_copy(update={"harness": HarnessConfig(provider="opencode")}))
+
+    recorded: list[AgentRun] = []
+
+    async def work(context: JobContext) -> JobOutcome:
+        recorded.append(await agents.run_agent(context, kind="update_deps", project_id="alpha", prompt="go", cwd=cwd))
+        return JobOutcome()
+
+    await jobs.wait((await jobs.submit(kind="update_deps", title="opencode finish", work=work)).job_id)
+    [agent_run] = recorded
+    assert agent_run.outcome == expected_outcome
+    assert agent_run.result is not None
+    assert (agent_run.result.turns, agent_run.result.session_id) == (1, "ses_fin")
+    assert agent_run.result.cost_usd == pytest.approx(0.04)
+    assert agent_run.result.is_error is (exit_code != 0)
+
+
+async def test_builtin_model_run_records_claude_provider_and_redacts_host_env_secrets(
+    agents_env: AgentsEnv, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    agents, _projects, _discovery, jobs, _github, runtime = agents_env
+    cwd = runtime.paths.worktrees / "builtin-model-redaction"
+    cwd.mkdir()
+    host_secret = "host-openai-secret-987654321"
+    model_key = "sk-ant-model-key-1234567890"
+    monkeypatch.setenv("OPENAI_API_KEY", host_secret)
+    await agents.update_config(agents.config.model_copy(update={"harness": HarnessConfig(provider="codex")}))
+
+    async def fake_model_run(
+        _self: DelegateModel,
+        _sandbox: object,
+        _cwd: Path,
+        _prompt: str,
+        on_line: Callable[[str], None],
+        *,
+        timeout_s: float,
+    ) -> tree.CompletedRun:
+        _ = timeout_s
+        on_line(json.dumps({"type": "system", "subtype": "init", "model": "claude-sonnet"}))
+        on_line(
+            json.dumps(
+                {
+                    "type": "result",
+                    "subtype": "success",
+                    "is_error": False,
+                    "num_turns": 1,
+                    "result": f"saw {host_secret} and {model_key}",
+                }
+            )
+        )
+        return tree.CompletedRun(argv=("model",), exit_code=0, stdout="", stderr="", timed_out=False, duration_s=0.1)
+
+    monkeypatch.setattr(DelegateModel, "run", fake_model_run)
+    model = DelegateModel(model="claude-sonnet", max_turns=5, api_key=model_key)
+    delegation = Delegation(sandbox.Sandbox("unused"), HarnessConfig(provider="codex"), model)
+
+    async def work(context: JobContext) -> JobOutcome:
+        await agents.run_agent(
+            context, kind="delegate", project_id="alpha", prompt="fix", cwd=cwd, delegation=delegation
+        )
+        return JobOutcome()
+
+    await jobs.wait((await jobs.submit(kind="delegate", title="model redaction", work=work)).job_id)
+    [run] = (await agents.runs(RunsInput(project_id="alpha"))).runs
+    assert run.provider == "claude"
+    transcript = await agents.transcript(TranscriptInput(run_id=run.id))
+    dumped = json.dumps(transcript.records)
+    assert host_secret not in dumped and model_key not in dumped and "[REDACTED]" in dumped
+
+
+async def test_automated_run_skips_configured_adapter_refusal_and_uses_model_dispatch(
+    agents_env: AgentsEnv, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    agents, _projects, _discovery, jobs, _github, runtime = agents_env
+    cwd = runtime.paths.worktrees / "automated-codex-bypass"
+    cwd.mkdir()
+    await agents.update_config(agents.config.model_copy(update={"harness": HarnessConfig(provider="codex")}))
+
+    dispatched: list[str] = []
+
+    @asynccontextmanager
+    async def model_call(*_args: object) -> AsyncIterator[ModelDispatch]:
+        async def confirm() -> None:
+            dispatched.append("confirmed")
+            raise ActionError("stopped at dispatch")
+
+        yield ModelDispatch("claude", "unused", (), confirm, time.time() + 60)
+
+    monkeypatch.setattr(agents, "_model_call", model_call)
+
+    async def work(context: JobContext) -> JobOutcome:
+        await agents.run_agent(context, kind="fork_sync", project_id="alpha", prompt="sync", cwd=cwd)
+        return JobOutcome()
+
+    final = await jobs.wait((await jobs.submit(kind="fork_sync", title="auto sync", work=work, automated=True)).job_id)
+    assert final.error == "stopped at dispatch" and dispatched == ["confirmed"]
+
+
+async def test_offline_delegation_refuses_unusable_harness_before_probing_sandbox(
+    agents_env: AgentsEnv, make_project: Callable[..., Path], monkeypatch: pytest.MonkeyPatch
+) -> None:
+    agents, _projects, discovery, _jobs, _github, _runtime = agents_env
+    await discovery.add_project(PathInput(path=str(make_project("Alpha"))))
+    await agents.update_config(agents.config.model_copy(update={"harness": HarnessConfig(provider="opencode")}))
+
+    async def forbid_sandbox() -> sandbox.Sandbox:
+        raise AssertionError("Sandbox.require must not run when the configured harness cannot execute offline")
+
+    monkeypatch.setattr(sandbox.Sandbox, "require", staticmethod(forbid_sandbox))
+    with pytest.raises(ActionError, match="offline custom harness"):
+        await agents.delegate_issue(DelegateInput(project_id="alpha", issue_number=11))
 
 
 @pytest.fixture

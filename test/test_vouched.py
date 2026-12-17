@@ -1,7 +1,9 @@
 """Vouched issue/PR verification (domain rules) and opt-in local-branch auto-pickup."""
 
 import asyncio
+import contextlib
 import json
+import shlex
 from collections.abc import AsyncIterator, Callable
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
@@ -18,7 +20,7 @@ from forge_dashboard.branchwork import BranchRunState
 from forge_dashboard.core.paths import DataPaths
 from forge_dashboard.core.runtime import Runtime
 from forge_dashboard.core.service import ActionError, ProjectRef
-from forge_dashboard.domain.harness import HarnessConfig
+from forge_dashboard.domain.harness import HarnessConfig, HarnessProvider
 from forge_dashboard.domain.vouch import (
     ContentEdit,
     PullReview,
@@ -1520,11 +1522,18 @@ async def test_policy_disabled_during_preflight_github_wait_and_symlink_agents_m
         await real_insert(record)
         await vouched_env.automation.update_config(AutomationConfig(repositories=(make_policy(enabled=False),)))
 
-    async def spy_stream(context: JobContext, record: Any, transcript_path: Path, start: Callable[..., Any]) -> Any:
+    async def spy_stream(
+        context: JobContext,
+        record: Any,
+        provider: HarnessProvider,
+        transcript_path: Path,
+        start: Callable[..., Any],
+        **kwargs: Any,
+    ) -> Any:
         async def wrapped_start(on_line: Callable[[str], None]) -> Any:
             return await start(on_line)
 
-        return await real_stream(context, record, transcript_path, wrapped_start)
+        return await real_stream(context, record, provider, transcript_path, wrapped_start, **kwargs)
 
     from forge_dashboard.process import tree as process_tree
 
@@ -1619,21 +1628,38 @@ async def test_worktree_create_cleans_up_partial_worktree_and_branch_on_failure_
         await worktrees.create(repo, fail_path, base=base_sha, branch="forge-issue/fail-hook")
     assert not fail_path.exists()
     assert not await gitops.ref_exists(repo, "refs/heads/forge-issue/fail-hook")
+    assert [Path(wt.path).resolve() for wt in await gitops.worktrees(repo)] == [repo.resolve()]
 
     # Case 2: cancellation mid-checkout cleans up partial worktree + branch.
-    marker = tmp_path / "hook-started"
+    # Git runs hooks under sh, which strips unquoted backslashes from a Windows path: hand it a quoted POSIX
+    # form. On POSIX the space and backslash stay in one directory name, so an unquoted hook fails here just
+    # as it does on Windows. The hook's sleep outlasts the readiness wait so checkout stays open until cancelled.
+    marker = tmp_path / "checkout hook\\marker" / "started"
+    marker.parent.mkdir(parents=True)
     write_hook(
         repo / ".git" / "hooks" / "post-checkout",
-        f"#!/bin/sh\ntouch {marker}\nsleep 30\n",
+        f"#!/bin/sh\nset -e\ntouch {shlex.quote(marker.as_posix())}\nsleep 60\n",
     )
     cancel_path = wt_root / "cancel-case"
     task = asyncio.create_task(worktrees.create(repo, cancel_path, base=base_sha, branch="forge-issue/cancel-hook"))
-    await wait_for(marker.exists, timeout_s=5)
+    try:
+        await wait_for(lambda: marker.exists() or task.done(), timeout_s=30)
+        if task.done():
+            await task
+            raise AssertionError("worktrees.create finished before cancellation")
+        assert cancel_path.exists()
+    except BaseException:
+        if not task.done():
+            task.cancel()
+        with contextlib.suppress(BaseException):
+            await task
+        raise
     task.cancel()
     with pytest.raises(asyncio.CancelledError):
         await task
     assert not cancel_path.exists()
     assert not await gitops.ref_exists(repo, "refs/heads/forge-issue/cancel-hook")
+    assert [Path(wt.path).resolve() for wt in await gitops.worktrees(repo)] == [repo.resolve()]
 
     # Pre-existing branch is NEVER deleted when create fails because branch already exists.
     (repo / ".git" / "hooks" / "post-checkout").unlink()

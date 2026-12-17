@@ -273,6 +273,39 @@ to their section.
   run a custom offline harness or use the sandboxed Claude subscription
   with quota admission. Explicit **Scan vouched issues** can use the
   separately billed built-in API model.
+- **Harness adapters normalize to one transcript shape and fail closed on
+  tool restrictions.** `domain/harness.py` has built-in adapters for `claude`,
+  `codex`, `grok` and `opencode`, plus `custom` static-executable argv
+  templates. A custom template receives the prompt over stdin or
+  `{prompt_path}`, never as `{prompt}` in argv; a saved legacy `{prompt}`
+  template disables only the harness and keeps the other settings.
+  - Each adapter runs under `tree.minimal_env()` plus non-secret provider
+    config paths and URLs. API keys and URLs with credentials stay out of the
+    child's environment, and CLIs authenticate through their own stores.
+  - An adapter enforces a run kind's `allowed_tools`, `disallowed_tools` and
+    `permission_mode`, or refuses the run before launch. Claude gets
+    `--tools`, `--setting-sources ""`, `--strict-mcp-config` and
+    `--permission-prompts none`. OpenCode gets `--pure`,
+    `OPENCODE_DISABLE_PROJECT_CONFIG=1` and a per-run agent that denies every
+    built-in tool it doesn't allow. Codex and Grok refuse exclusive
+    `allowed_tools` lists.
+  - `TranscriptNormalizer` turns each provider's JSONL into Claude-style
+    stream-json records, reading output in chunks so lines over 64 KiB never
+    fail. It redacts credential keys, runtime secret values and
+    `name=value` credentials before anything reaches transcripts, job logs or
+    live events. Redaction keeps JSON text valid, so agent issue reports still
+    parse.
+  - T3 Code execution waits on a CLI that can bind an existing worktree,
+    enforce tool policies and cancel runs (#42). T3 session and process
+    insight is read-only.
+- **Session insight reads every installed provider without touching source
+  files.** `domain/agent_sessions.py` scans Claude, Codex, Grok, OpenCode
+  (`opencode.db`), and T3 Code (`statev2.sqlite`) stores alongside live agent
+  processes (publishing allowlisted metadata without raw argv). File-backed
+  transcripts and cwd headers cache by `(size, mtime_ns)`, and SQLite WAL
+  databases open zero-copy read-only (`immutable=1` when idle, `mode=ro` when
+  `-wal`+`-shm` already exist, bounding orphan-WAL snapshot copies to 64 MiB and
+  caching only successful reads) so source directories stay untouched.
 
 ## Projects, launch, and logs
 
