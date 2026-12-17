@@ -31,9 +31,10 @@ def checkout(tmp_path: Path, git: Git) -> Path:
     (repo / "tracks.ts").write_text(
         f"const count = 0; /* {FIX}: first line\nsecond line */ const limit = 2;\n",
         encoding="utf-8",
+        newline="\n",
     )
-    (repo / f"{MARKER}.md").write_text("- First task\n- Second task\n", encoding="utf-8")
-    (repo / "data.py").write_text(f'record = """\n# {FIX}: this is data\n"""\n', encoding="utf-8")
+    (repo / f"{MARKER}.md").write_text("- First task\n- Second task\n", encoding="utf-8", newline="\n")
+    (repo / "data.py").write_text(f'record = """\n# {FIX}: this is data\n"""\n', encoding="utf-8", newline="\n")
     git.commit_all(repo, "Seed deferred work")
     return repo
 
