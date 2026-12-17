@@ -1,4 +1,4 @@
-"""Claude Code transcripts and processes: path encoding, session extraction, caching, process matching."""
+"""Claude Code transcripts: path encoding, session extraction, and incremental caching."""
 
 import json
 from collections.abc import Callable, Iterator, Sequence
@@ -7,24 +7,14 @@ from datetime import UTC, datetime
 from pathlib import Path
 from typing import Any
 
-import psutil
 import pytest
 
 from forge_dashboard.domain import claude_sessions
+from forge_dashboard.domain.agent_sessions import MAX_PROMPT_CHARS, AgentSession
 from forge_dashboard.domain.claude_sessions import (
-    MAX_ARGUMENT_CHARS,
-    MAX_PROMPT_CHARS,
-    ClaudeProcess,
-    ClaudeSession,
     TranscriptIndex,
-    active_claude_processes,
-    agent_facts,
     default_projects_dir,
     encode_project_path,
-    is_claude_process,
-    processes_inside,
-    redact_cmdline,
-    running_claude_processes,
     sessions_for_project,
 )
 
@@ -149,8 +139,9 @@ def test_a_session_reports_its_span_prompt_and_message_count(
         ],
     )
     [session] = sessions_for_project(claude_dir, project, index=index)
-    assert session == ClaudeSession(
+    assert session == AgentSession(
         id="aaaa-1111",
+        provider="claude",
         start=epoch(0),
         end=epoch(31),
         duration_s=31 * 60,
@@ -436,147 +427,3 @@ def test_a_transcript_without_a_complete_cwd_line_has_no_starting_cwd(exact_dir:
     with path.open("ab") as handle:
         handle.write(b'{"type": "user", "cwd": "half')
     assert index.starting_cwd(path) is None
-
-
-# --- processes ---
-
-
-@pytest.mark.parametrize(
-    ("name", "cmdline", "expected"),
-    [
-        ("claude.exe", [], True),
-        ("Claude.EXE", ["claude.exe", "-p", "hi"], True),
-        ("claude", [], True),
-        ("node.exe", ["node", r"C:\npm\node_modules\@anthropic-ai\claude-code\cli.js"], True),
-        ("node", ["node", "/usr/lib/node_modules/@anthropic-ai/claude-code/cli.js", "--resume"], True),
-        ("bun", ["bun", "/x/@anthropic-ai/claude-code/cli.js"], True),
-        ("node.exe", ["node", "server.js"], False),
-        ("node.exe", ["node", "npx-cli.js", "@agentclientprotocol/claude-agent-acp@latest"], False),
-        ("python.exe", ["python", "claude"], False),
-        ("claude-helper.exe", [], False),
-    ],
-)
-def test_claude_code_is_recognised_by_executable_or_package(name: str, cmdline: list[str], expected: bool) -> None:
-    assert is_claude_process(name, cmdline) is expected
-
-
-def test_secrets_never_survive_in_a_command_line() -> None:
-    long_prompt = "x" * 500
-    redacted = redact_cmdline(
-        [
-            "claude",
-            "--api-key",
-            "sk-secret",
-            "--auth-token=abc",
-            "--max-thinking-tokens",
-            "100",
-            "-p",
-            long_prompt,
-            "--client-secret",
-            "s3",
-            "--model",
-            "opus",
-        ]
-    )
-    assert redacted == [
-        "claude",
-        "--api-key",
-        "--auth-token",
-        "--max-thinking-tokens",
-        "100",
-        "-p",
-        "x" * (MAX_ARGUMENT_CHARS - 1) + "…",
-        "--client-secret",
-        "--model",
-        "opus",
-    ]
-
-
-class FakeProcess:
-    """The slice of `psutil.Process` that process scanning touches."""
-
-    def __init__(
-        self, pid: int, name: str, cmdline: list[str], cwd: str | Exception, create_time: float | Exception = 1000.0
-    ) -> None:
-        self.pid = pid
-        self.info = {"pid": pid, "name": name}
-        self._cmdline = cmdline
-        self._cwd = cwd
-        self._create_time = create_time
-        self._name = name
-
-    @contextmanager
-    def oneshot(self) -> Iterator[None]:
-        yield
-
-    def name(self) -> str:
-        return self._name
-
-    def cmdline(self) -> list[str]:
-        return self._cmdline
-
-    def create_time(self) -> float:
-        if isinstance(self._create_time, Exception):
-            raise self._create_time
-        return self._create_time
-
-    def cwd(self) -> str:
-        if isinstance(self._cwd, Exception):
-            raise self._cwd
-        return self._cwd
-
-
-@pytest.fixture
-def process_table(monkeypatch: pytest.MonkeyPatch, project: Path) -> list[FakeProcess]:
-    table = [
-        FakeProcess(30, "claude.exe", ["claude.exe", "--api-key", "sk-1", "-p", "go"], str(project / "src"), 2000.0),
-        FakeProcess(10, "claude.exe", ["claude.exe"], str(project.parent / "Other")),
-        FakeProcess(20, "node.exe", ["node", "x/@anthropic-ai/claude-code/cli.js"], str(project)),
-        FakeProcess(40, "node.exe", ["node", "dev-server.js"], str(project)),
-        FakeProcess(50, "claude.exe", ["claude.exe"], psutil.AccessDenied(pid=50)),
-        FakeProcess(60, "claude.exe", ["claude.exe"], str(project), psutil.NoSuchProcess(pid=60)),
-        FakeProcess(70, "claude.exe", ["claude.exe"], OSError("only part of a ReadProcessMemory")),
-        FakeProcess(80, "python.exe", ["python"], str(project)),
-    ]
-    monkeypatch.setattr(psutil, "process_iter", lambda _attrs=None: iter(table))
-    return table
-
-
-def test_running_processes_are_listed_by_pid_without_secrets_or_unreadable_ones(
-    process_table: list[FakeProcess], project: Path
-) -> None:
-    processes = running_claude_processes()
-    assert [process.pid for process in processes] == [10, 20, 30]
-    thirty = processes[2]
-    assert (thirty.started_at, thirty.cwd, thirty.cmdline) == (
-        2000.0,
-        str(project / "src"),
-        ["claude.exe", "--api-key", "-p", "go"],
-    )
-
-
-def test_active_processes_are_those_whose_cwd_is_inside_the_project(
-    process_table: list[FakeProcess], project: Path
-) -> None:
-    assert [process.pid for process in active_claude_processes(project)] == [20, 30]
-    assert [process.pid for process in processes_inside(running_claude_processes(), project / "src")] == [30]
-    assert active_claude_processes(project.parent / "nothing-here") == []
-
-
-def test_scanning_the_live_process_table_returns_well_formed_processes() -> None:
-    assert all(isinstance(process, ClaudeProcess) and process.pid > 0 for process in running_claude_processes())
-
-
-# --- the overview's facts ---
-
-
-def test_agent_facts_summarise_sessions_and_processes(project: Path) -> None:
-    session = ClaudeSession(
-        id="s", start=1.0, end=50.0, duration_s=49.0, first_prompt=None, cwd=None, message_count=2, transcript_path="t"
-    )
-    later = session.model_copy(update={"id": "later", "end": 90.0})
-    running = ClaudeProcess(pid=1, started_at=1.0, cwd=str(project))
-    facts = agent_facts([session, later], [running])
-    assert (facts.active, facts.last_session_at, facts.session_count) == (True, 90.0, 2)
-    quiet = agent_facts([], [])
-    assert (quiet.active, quiet.last_session_at, quiet.session_count) == (False, None, 0)

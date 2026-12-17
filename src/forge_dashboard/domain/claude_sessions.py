@@ -1,4 +1,4 @@
-"""Claude Code activity in a project: transcript sessions and running processes.
+"""Claude Code transcript parsing and incremental indexing.
 
 Claude Code writes one transcript per session to
 `<projects dir>/<encoded cwd>/<session id>.jsonl`, where the directory name is
@@ -17,32 +17,21 @@ from __future__ import annotations
 import json
 import os
 import re
-from collections.abc import Iterable, Mapping, Sequence
+from collections.abc import Mapping
 from dataclasses import dataclass
 from datetime import UTC, datetime
 from pathlib import Path
 from typing import Any, Literal
 
-import psutil
-from pydantic import BaseModel, Field
-
-from forge_dashboard.core.ui import ui
-from forge_dashboard.domain.summary import AgentFacts
+from forge_dashboard.domain.session_models import AgentSession, one_line_prompt
 from forge_dashboard.process.ports import path_is_within
 
-MAX_PROMPT_CHARS = 200
-MAX_ARGUMENT_CHARS = 200
 # Enough of the file's start to tell an append from a rewrite.
 HEAD_BYTES = 1024
-CLAUDE_CODE_PACKAGE = "@anthropic-ai/claude-code"
 
 _NOT_ASCII_ALNUM = re.compile(r"[^A-Za-z0-9]")
 # Slash-command echoes and interruption notices are user records but never a prompt.
 _NOT_A_PROMPT = re.compile(r"^\s*(?:<(?:local-)?command-|\[Request interrupted)")
-_SECRET_FLAG = re.compile(
-    r"^--?(?:[\w-]*[-_])?(?:api[-_]?key|secret|password|passwd|credentials?|token)$", re.IGNORECASE
-)
-_LAUNCHERS = frozenset({"node", "bun"})
 
 
 def encode_project_path(path: str | Path) -> str:
@@ -59,35 +48,6 @@ def default_projects_dir() -> Path:
     """Claude Code's transcript root: `$CLAUDE_CONFIG_DIR/projects`, else `~/.claude/projects`."""
     configured = os.environ.get("CLAUDE_CONFIG_DIR")
     return (Path(configured) if configured else Path.home() / ".claude") / "projects"
-
-
-SessionProvider = Literal["claude", "codex", "grok", "opencode", "t3"]
-
-
-class ClaudeSession(BaseModel):
-    """One agent session recorded in a transcript or session store."""
-
-    id: str = Field(json_schema_extra=ui(format="code"))
-    provider: SessionProvider = Field("claude", json_schema_extra=ui(format="badge"))
-    start: float = Field(json_schema_extra=ui(format="relative-time"))
-    end: float = Field(json_schema_extra=ui(format="relative-time", help="The last recorded activity."))
-    duration_s: float = Field(json_schema_extra=ui(format="duration", short_label="duration"))
-    first_prompt: str | None = Field(None, json_schema_extra=ui(help="First line of the first prompt typed."))
-    cwd: str | None = Field(None, json_schema_extra=ui(format="path", help="Where the session started."))
-    message_count: int = Field(json_schema_extra=ui(short_label="messages", help="User and assistant records."))
-    transcript_path: str = Field(json_schema_extra=ui(format="path"))
-
-
-class ClaudeProcess(BaseModel):
-    """A running coding-agent process."""
-
-    pid: int
-    provider: SessionProvider = Field("claude", json_schema_extra=ui(format="badge"))
-    started_at: float = Field(json_schema_extra=ui(format="relative-time", short_label="started"))
-    cwd: str = Field(json_schema_extra=ui(format="path"))
-    cmdline: list[str] = Field(
-        default_factory=list, json_schema_extra=ui(help="Secret-bearing arguments dropped, long ones truncated.")
-    )
 
 
 # --- transcript parsing ---
@@ -129,12 +89,6 @@ def _first_text(content: object) -> str | None:
     return None
 
 
-def _one_line(text: str) -> str:
-    first_line = next(line for line in text.splitlines() if line.strip())
-    collapsed = " ".join(first_line.split())
-    return collapsed if len(collapsed) <= MAX_PROMPT_CHARS else collapsed[: MAX_PROMPT_CHARS - 1] + "…"
-
-
 def _prompt_line(record: Mapping[str, Any]) -> str | None:
     """The first line of a prompt the user typed (or an SDK caller sent), else None."""
     if record.get("isMeta") or record.get("isCompactSummary") or "toolUseResult" in record:
@@ -146,7 +100,7 @@ def _prompt_line(record: Mapping[str, Any]) -> str | None:
     text = _first_text(message.get("content") if isinstance(message, dict) else None)
     if text is None or _NOT_A_PROMPT.match(text):
         return None
-    return _one_line(text)
+    return one_line_prompt(text)
 
 
 @dataclass
@@ -175,12 +129,13 @@ class _Transcript:
         if self.first_prompt is None and kind == "user":
             self.first_prompt = _prompt_line(record)
 
-    def session(self, path: Path) -> ClaudeSession | None:
+    def session(self, path: Path) -> AgentSession | None:
         """None until the transcript holds a timestamped message (a stub left by opening and closing Claude)."""
         if self.first_timestamp is None or self.last_timestamp is None or self.message_count == 0:
             return None
-        return ClaudeSession(
+        return AgentSession(
             id=path.stem,
+            provider="claude",
             start=self.first_timestamp,
             end=self.last_timestamp,
             duration_s=self.last_timestamp - self.first_timestamp,
@@ -195,7 +150,7 @@ class _Transcript:
 class _Entry:
     stamp: tuple[int, int]
     transcript: _Transcript
-    session: ClaudeSession | None
+    session: AgentSession | None
 
 
 class TranscriptIndex:
@@ -210,7 +165,7 @@ class TranscriptIndex:
         self._entries: dict[Path, _Entry] = {}
         self._starting_cwds: dict[Path, str] = {}
 
-    def session(self, path: Path) -> ClaudeSession | None:
+    def session(self, path: Path) -> AgentSession | None:
         """The session in `path`, or None when it holds no conversation yet or was deleted meanwhile."""
         try:
             status = path.stat()
@@ -281,7 +236,7 @@ def _directory_relation(directory_name: str, encoded: str) -> Literal["exact", "
 
 def sessions_for_project(
     projects_dir: Path, project_path: Path, *, index: TranscriptIndex = DEFAULT_INDEX
-) -> list[ClaudeSession]:
+) -> list[AgentSession]:
     """Every Claude Code session started in the project or below it, latest activity first.
 
     The exact-match directory is the project's. A directory whose name only
@@ -292,7 +247,7 @@ def sessions_for_project(
         return []
     encoded = encode_project_path(project_path)
     inside: dict[str, bool] = {}
-    sessions: list[ClaudeSession] = []
+    sessions: list[AgentSession] = []
     for directory in sorted(projects_dir.iterdir()):
         relation = _directory_relation(directory.name, encoded)
         if relation is None or not directory.is_dir():
@@ -310,87 +265,3 @@ def sessions_for_project(
             if session is not None:
                 sessions.append(session)
     return sorted(sessions, key=lambda session: (-session.end, session.id))
-
-
-# --- running processes ---
-
-
-def _executable_stem(name: str) -> str:
-    return name.lower().removesuffix(".exe")
-
-
-def is_claude_process(name: str, cmdline: Sequence[str]) -> bool:
-    """A `claude` executable, or node/bun running the Claude Code package (not wrappers that merely mention it)."""
-    stem = _executable_stem(name)
-    if stem == "claude":
-        return True
-    return stem in _LAUNCHERS and any(CLAUDE_CODE_PACKAGE in argument.replace("\\", "/") for argument in cmdline)
-
-
-def redact_cmdline(cmdline: Iterable[str]) -> list[str]:
-    """Drop the value of every `--api-key`-like flag and truncate long arguments (prompts)."""
-    redacted: list[str] = []
-    drop_next = False
-    for argument in cmdline:
-        if drop_next:
-            drop_next = False
-            continue
-        flag, equals, _value = argument.partition("=")
-        if _SECRET_FLAG.match(flag):
-            redacted.append(flag)
-            drop_next = not equals
-            continue
-        redacted.append(argument if len(argument) <= MAX_ARGUMENT_CHARS else argument[: MAX_ARGUMENT_CHARS - 1] + "…")
-    return redacted
-
-
-def _inspect(process: psutil.Process) -> ClaudeProcess | None:
-    """The process as a `ClaudeProcess`, or None when it is not Claude Code or cannot be read."""
-    try:
-        with process.oneshot():
-            cmdline = process.cmdline()
-            if not is_claude_process(process.name(), cmdline):
-                return None
-            return ClaudeProcess(
-                pid=process.pid, started_at=process.create_time(), cwd=process.cwd(), cmdline=redact_cmdline(cmdline)
-            )
-    except (psutil.AccessDenied, psutil.NoSuchProcess, OSError):
-        return None
-
-
-def running_claude_processes() -> list[ClaudeProcess]:
-    """Every running Claude Code process whose working directory is readable, by pid.
-
-    Command lines are read only for processes that could be Claude Code,
-    which keeps the scan to a fraction of a second on Windows.
-    """
-    candidates = {"claude", *_LAUNCHERS}
-    found = (
-        _inspect(process)
-        for process in psutil.process_iter(["name"])
-        if _executable_stem(process.info["name"] or "") in candidates
-    )
-    return sorted((process for process in found if process is not None), key=lambda process: process.pid)
-
-
-def processes_inside(processes: Iterable[ClaudeProcess], project_path: Path) -> list[ClaudeProcess]:
-    """The processes whose working directory is inside `project_path`."""
-    return [process for process in processes if path_is_within(process.cwd, project_path)]
-
-
-def active_claude_processes(project_path: Path) -> list[ClaudeProcess]:
-    """Running Claude Code processes whose working directory is inside `project_path`.
-
-    Scans the whole process table; to ask about many projects, call
-    `running_claude_processes` once and filter with `processes_inside`.
-    """
-    return processes_inside(running_claude_processes(), project_path)
-
-
-def agent_facts(sessions: Sequence[ClaudeSession], processes: Sequence[ClaudeProcess]) -> AgentFacts:
-    """The overview's agent facts for one project."""
-    return AgentFacts(
-        active=bool(processes),
-        last_session_at=max((session.end for session in sessions), default=None),
-        session_count=len(sessions),
-    )

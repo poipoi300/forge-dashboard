@@ -26,17 +26,15 @@ from pydantic import BaseModel, Field
 
 from forge_dashboard.core.ui import ui
 from forge_dashboard.domain import claude_sessions
-from forge_dashboard.domain.claude_sessions import (
-    CLAUDE_CODE_PACKAGE,
-    ClaudeSession,
-    SessionProvider,
-    TranscriptIndex,
-)
+from forge_dashboard.domain.claude_sessions import TranscriptIndex
+from forge_dashboard.domain.providers import SessionProvider as SessionProvider
+from forge_dashboard.domain.session_models import MAX_PROMPT_CHARS as MAX_PROMPT_CHARS
+from forge_dashboard.domain.session_models import AgentSession as AgentSession
+from forge_dashboard.domain.session_models import one_line_prompt
 from forge_dashboard.domain.summary import AgentFacts
 from forge_dashboard.process.ports import path_is_within
 
-AgentSession = ClaudeSession
-
+CLAUDE_CODE_PACKAGE = "@anthropic-ai/claude-code"
 CODEX_PACKAGE = "@openai/codex"
 OPENCODE_PACKAGE = "opencode"
 T3_PACKAGE = "@t3tools"
@@ -136,15 +134,6 @@ def _iso_epoch(raw: object) -> float | None:
     except ValueError:
         return None
     return (moment if moment.tzinfo is not None else moment.replace(tzinfo=UTC)).timestamp()
-
-
-def _one_line(text: str) -> str | None:
-    for line in text.splitlines():
-        if line.strip():
-            collapsed = " ".join(line.split())
-            limit = claude_sessions.MAX_PROMPT_CHARS
-            return collapsed if len(collapsed) <= limit else collapsed[: limit - 1] + "…"
-    return None
 
 
 def _codex_prompt(content: object) -> str | None:
@@ -344,7 +333,7 @@ def _parse_codex_file(path: Path) -> AgentSession | None:
                 prompt = _codex_prompt(payload.get("content")) if role == "user" else None
                 has_conversation = has_conversation or role == "assistant" or prompt is not None
                 if first_prompt is None and prompt is not None:
-                    first_prompt = _one_line(prompt)
+                    first_prompt = one_line_prompt(prompt)
     if first_ts is None or last_ts is None or not has_conversation:
         return None
     return AgentSession(
@@ -410,7 +399,7 @@ def _parse_grok_summary(summary_path: Path, cwd: str) -> AgentSession | None:
     if start is None or end is None or messages <= 0:
         return None
     title = data.get("generated_title") or data.get("session_summary")
-    prompt = _one_line(title) if isinstance(title, str) and title.strip() else None
+    prompt = one_line_prompt(title) if isinstance(title, str) and title.strip() else None
     history = summary_path.with_name(_GROK_HISTORY)
     return AgentSession(
         id=summary_path.parent.name,
@@ -532,7 +521,7 @@ def _read_opencode_db(db_path: Path) -> list[AgentSession] | None:
         if not isinstance(created_ms, int | float) or not isinstance(updated_ms, int | float):
             continue
         start, end = float(created_ms) / 1000.0, float(updated_ms) / 1000.0
-        prompt = _one_line(title) if isinstance(title, str) and title.strip() else None
+        prompt = one_line_prompt(title) if isinstance(title, str) and title.strip() else None
         found.append(
             AgentSession(
                 id=str(session_id),
@@ -581,7 +570,7 @@ def _read_t3_db(db_path: Path) -> list[AgentSession] | None:
         end = _iso_epoch(updated_at) or start
         if start is None or end is None:
             continue
-        prompt = _one_line(title) if isinstance(title, str) and title.strip() else None
+        prompt = one_line_prompt(title) if isinstance(title, str) and title.strip() else None
         found.append(
             AgentSession(
                 id=str(thread_id),
@@ -704,6 +693,8 @@ def agent_facts(sessions: Sequence[AgentSession], active_processes: Sequence[Age
 
 
 __all__ = [
+    "CLAUDE_CODE_PACKAGE",
+    "MAX_PROMPT_CHARS",
     "AgentProcess",
     "AgentSession",
     "AgentSessionIndex",

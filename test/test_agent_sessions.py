@@ -1,5 +1,6 @@
 """Multi-provider session and process insight across Claude, Codex, Grok, OpenCode, and T3."""
 
+import ast
 import json
 import sqlite3
 from collections.abc import Iterator
@@ -10,22 +11,26 @@ from urllib.parse import quote
 import psutil
 import pytest
 
-from forge_dashboard.domain import agent_sessions
+from forge_dashboard.domain import agent_sessions, claude_sessions
 from forge_dashboard.domain.agent_sessions import (
     AgentProcess,
+    AgentSession,
     AgentSessionIndex,
     SessionSources,
     active_agent_processes,
+    agent_facts,
     codex_sessions_for_project,
     detect_agent_provider,
     grok_sessions_for_project,
     opencode_sessions_for_project,
+    processes_inside,
     resolve_sources,
     running_agent_processes,
     sessions_for_project,
     t3_sessions_for_project,
 )
 from forge_dashboard.domain.claude_sessions import encode_project_path
+from forge_dashboard.domain.session_models import one_line_prompt
 from forge_dashboard.process.ports import path_is_within
 
 
@@ -508,20 +513,29 @@ def test_a_project_scan_resolves_each_session_directory_once(
     ("name", "cmdline", "expected"),
     [
         ("claude", ["claude", "-p"], "claude"),
+        ("claude.exe", [], "claude"),
+        ("Claude.EXE", ["claude.exe", "-p", "hi"], "claude"),
         ("codex.exe", ["codex.exe", "exec"], "codex"),
         ("grok", ["grok"], "grok"),
         ("opencode", ["opencode", "run"], "opencode"),
         ("t3", ["t3", "thread", "start", ".", "-"], "t3"),
         ("t3code", ["t3code"], "t3"),
         ("node", ["node", "/usr/lib/@anthropic-ai/claude-code/cli.js"], "claude"),
+        ("node.exe", ["node", r"C:\npm\node_modules\@anthropic-ai\claude-code\cli.js"], "claude"),
+        ("bun", ["bun", "/x/@anthropic-ai/claude-code/cli.js"], "claude"),
         ("node", ["node", "/opt/@openai/codex/bin/codex.js"], "codex"),
         ("bun", ["bun", "/home/u/.opencode/opencode/index.js"], "opencode"),
         ("bun", ["bun", r"C:\Tools\opencode.exe"], "opencode"),
         ("node", ["node", "/opt/t3code/apps/server/dist/bin.mjs", "thread", "start"], "t3"),
+        ("electron", ["electron", "/opt/@t3tools/app/main.js"], "t3"),
+        ("electron", ["electron", "/opt/other-app/main.js"], None),
+        ("node.exe", ["node", "npx-cli.js", "@agentclientprotocol/claude-agent-acp@latest"], None),
         ("node", ["node", "server.js", "--root", "/home/dev/opencode/web"], None),
         ("bun", ["bun", "test", "/home/dev/t3-code/demo"], None),
         ("node", ["node", "vite.js"], None),
         ("python", ["python", "codex"], None),
+        ("python.exe", ["python", "claude"], None),
+        ("claude-helper.exe", [], None),
     ],
 )
 def test_detect_agent_provider_recognises_all_supported_agents_including_t3(
@@ -532,7 +546,12 @@ def test_detect_agent_provider_recognises_all_supported_agents_including_t3(
 
 class _FakeProcess:
     def __init__(
-        self, pid: int, name: str, cmdline: list[str], cwd: str | Exception, create_time: float = 100.0
+        self,
+        pid: int,
+        name: str,
+        cmdline: list[str],
+        cwd: str | Exception,
+        create_time: float | Exception = 100.0,
     ) -> None:
         self.pid = pid
         self.info = {"pid": pid, "name": name}
@@ -552,6 +571,8 @@ class _FakeProcess:
         return self._cmdline
 
     def create_time(self) -> float:
+        if isinstance(self._create_time, Exception):
+            raise self._create_time
         return self._create_time
 
     def cwd(self) -> str:
@@ -569,8 +590,11 @@ def test_running_and_active_agent_processes_tag_t3_and_omit_raw_argv(
         _FakeProcess(5, "grok", ["grok", "-p"], str(project / "src")),
         _FakeProcess(8, "t3", ["t3", "thread", "start", ".", "-"], str(project)),
         _FakeProcess(15, "opencode", ["opencode", "run", "-p", "basic-auth-pw"], str(project)),
+        _FakeProcess(18, "node.exe", ["node", r"C:\npm\@anthropic-ai\claude-code\cli.js"], str(project / "src"), 250.0),
         _FakeProcess(20, "claude", ["claude"], str(project.parent / "Other")),
         _FakeProcess(30, "opencode", ["opencode"], psutil.AccessDenied(pid=30)),
+        _FakeProcess(31, "claude.exe", ["claude.exe"], str(project), psutil.NoSuchProcess(pid=31)),
+        _FakeProcess(32, "claude.exe", ["claude.exe"], OSError("only part of a ReadProcessMemory")),
         _FakeProcess(40, "node", ["node", "server.js"], str(project)),
     ]
     monkeypatch.setattr(psutil, "process_iter", lambda _attrs=None: iter(table))
@@ -581,6 +605,7 @@ def test_running_and_active_agent_processes_tag_t3_and_omit_raw_argv(
         (8, "t3"),
         (12, "codex"),
         (15, "opencode"),
+        (18, "claude"),
         (20, "claude"),
     ]
     assert "cmdline" not in AgentProcess.model_fields
@@ -588,8 +613,80 @@ def test_running_and_active_agent_processes_tag_t3_and_omit_raw_argv(
     assert "supersecret" not in dumped and "basic-auth-pw" not in dumped
 
     inside = active_agent_processes(project)
-    assert [(p.pid, p.provider) for p in inside] == [(5, "grok"), (8, "t3"), (12, "codex"), (15, "opencode")]
-    assert agent_sessions.agent_facts([], inside).active is True
+    assert [(p.pid, p.provider) for p in inside] == [
+        (5, "grok"),
+        (8, "t3"),
+        (12, "codex"),
+        (15, "opencode"),
+        (18, "claude"),
+    ]
+    assert [(p.pid, p.provider) for p in processes_inside(all_running, project / "src")] == [
+        (5, "grok"),
+        (18, "claude"),
+    ]
+    assert active_agent_processes(project.parent / "nothing-here") == []
+    assert agent_facts([], inside).active is True
+
+
+def test_agent_facts_summarise_sessions_and_processes(project: Path) -> None:
+    session = AgentSession(
+        id="s",
+        provider="claude",
+        start=1.0,
+        end=50.0,
+        duration_s=49.0,
+        first_prompt=None,
+        cwd=None,
+        message_count=2,
+        transcript_path="t",
+    )
+    later = session.model_copy(update={"id": "later", "provider": "codex", "end": 90.0})
+    running = AgentProcess(pid=1, provider="claude", started_at=1.0, cwd=str(project))
+    facts = agent_facts([session, later], [running])
+    assert (facts.active, facts.last_session_at, facts.session_count) == (True, 90.0, 2)
+    quiet = agent_facts([], [])
+    assert (quiet.active, quiet.last_session_at, quiet.session_count) == (False, None, 0)
+
+
+def test_only_agent_sessions_scans_agent_processes_and_providers_declares_provider_literals() -> None:
+    src_root = Path(__file__).resolve().parents[1] / "src" / "forge_dashboard"
+    provider_names = {"claude", "codex", "grok", "opencode", "t3"}
+    all_provider_literals = {*provider_names, "custom"}
+    process_iter_files: set[str] = set()
+    provider_literal_files: set[str] = set()
+    providers_literal_counts: dict[str, int] = {}
+
+    for path in sorted(src_root.rglob("*.py")):
+        rel = path.relative_to(src_root).as_posix()
+        tree = ast.parse(path.read_text(encoding="utf-8"), filename=rel)
+        for node in ast.walk(tree):
+            if isinstance(node, ast.Call) and (
+                (isinstance(node.func, ast.Attribute) and node.func.attr == "process_iter")
+                or (isinstance(node.func, ast.Name) and node.func.id == "process_iter")
+            ):
+                process_iter_files.add(rel)
+            if isinstance(node, ast.Subscript) and (
+                (isinstance(node.value, ast.Name) and node.value.id == "Literal")
+                or (isinstance(node.value, ast.Attribute) and node.value.attr == "Literal")
+            ):
+                slice_nodes = node.slice.elts if isinstance(node.slice, ast.Tuple) else [node.slice]
+                values = [
+                    elt.value for elt in slice_nodes if isinstance(elt, ast.Constant) and isinstance(elt.value, str)
+                ]
+                if set(values) & provider_names:
+                    provider_literal_files.add(rel)
+                if rel == "domain/providers.py":
+                    for value in values:
+                        if value in all_provider_literals:
+                            providers_literal_counts[value] = providers_literal_counts.get(value, 0) + 1
+
+    assert process_iter_files == {"domain/agent_sessions.py", "process/ports.py"}
+    assert provider_literal_files == {"domain/providers.py"}
+    assert providers_literal_counts == dict.fromkeys(all_provider_literals, 1)
+    for removed in ("running_claude_processes", "active_claude_processes", "is_claude_process", "redact_cmdline"):
+        assert not hasattr(claude_sessions, removed)
+    assert AgentSession.__name__ == "AgentSession"
+    assert one_line_prompt("   \n\t  ") is None
 
 
 def test_sqlite_insight_reads_closed_and_active_wal_without_copying_db(

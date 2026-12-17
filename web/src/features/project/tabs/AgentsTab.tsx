@@ -259,7 +259,7 @@ export function AgentsTab({ project }: TabProps) {
                         <span className="min-w-0">
                           <span className="block truncate text-sm">
                             {session.first_prompt ? (
-                              <Private field="ClaudeSession.first_prompt">
+                              <Private field="AgentSession.first_prompt">
                                 {session.first_prompt}
                               </Private>
                             ) : (

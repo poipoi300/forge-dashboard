@@ -2,12 +2,14 @@
 
 import json
 import time
+from typing import get_args
 
 import pytest
 from pydantic import JsonValue, ValidationError
 
 from forge_dashboard.domain import harness
 from forge_dashboard.domain.agent_issue import AgentIssueReport
+from forge_dashboard.domain.agent_sessions import AgentProcess, AgentSession
 from forge_dashboard.domain.harness import (
     LEGACY_CLAUDE_COMMAND,
     HarnessConfig,
@@ -15,6 +17,15 @@ from forge_dashboard.domain.harness import (
     RunKindSettings,
     TranscriptNormalizer,
 )
+from forge_dashboard.domain.providers import (
+    PROVIDER_ROUTES,
+    BuiltinProvider,
+    HarnessProvider,
+    ProviderRoute,
+    SessionProvider,
+    is_provider_route,
+)
+from forge_dashboard.services.agents import AgentRunRecord, AgentsConfig
 
 LOOKS_LIKE_PLACEHOLDERS = "Rename {model} to {prompt_path}, keep {unknown} and {{braces}} as they are."
 
@@ -683,6 +694,105 @@ def test_claude_branch_review_disables_tools_and_session_persistence() -> None:
     assert argv[argv.index("--tools") + 1] == ""
     assert "--safe-mode" in argv and "--no-session-persistence" in argv and "--strict-mcp-config" in argv
     assert stdin == b"diff"
+
+
+def _flag_counts(argv: list[str]) -> dict[str, int]:
+    counts: dict[str, int] = {}
+    for token in argv:
+        if token.startswith("-"):
+            counts[token] = counts.get(token, 0) + 1
+    return counts
+
+
+def test_claude_subscription_command_agrees_with_claude_adapter_on_shared_flags() -> None:
+    populated = RunKindSettings(
+        model="sonnet",
+        permission_mode="acceptEdits",
+        allowed_tools=["Read", "Edit", "Bash(uv run:*)"],
+        disallowed_tools=["WebSearch", "Agent"],
+        max_turns=7,
+    )
+    # review=True agrees with the Claude adapter on base stream-json, model, permission-mode, and max-turns,
+    # while dropping configured allowed/disallowed tools and locking tools to "".
+    review_settings = RunKindSettings(model=populated.model, permission_mode="plan", max_turns=populated.max_turns)
+    adapter_review = harness.render_argv(HarnessConfig(provider="claude"), review_settings, "diff", "/p")
+    sub_review, review_stdin = harness.subscription_command("claude", "claude", populated, "diff", "/p", review=True)
+
+    assert review_stdin == b"diff"
+    assert sub_review[: len(LEGACY_CLAUDE_COMMAND)] == adapter_review[: len(LEGACY_CLAUDE_COMMAND)]
+    for flag in ("--model", "--permission-mode", "--max-turns"):
+        assert sub_review[sub_review.index(flag) + 1] == adapter_review[adapter_review.index(flag) + 1]
+    assert sub_review[sub_review.index("--setting-sources") + 1] == ""
+    assert sub_review[sub_review.index("--permission-prompts") + 1] == "none"
+    assert sub_review[sub_review.index("--tools") + 1] == ""
+    assert sub_review[sub_review.index("--mcp-config") + 1] == '{"mcpServers":{}}'
+    assert {"--strict-mcp-config", "--safe-mode", "--no-session-persistence"} <= set(sub_review)
+    assert "--allowedTools" not in sub_review and "--disallowedTools" not in sub_review
+    assert all(count == 1 for count in _flag_counts(sub_review).values())
+
+    # review=False agrees with the Claude adapter on shared flags and tool isolation, uses user settings,
+    # and deduplicates Agent/Task in --disallowedTools without duplicating isolation flags.
+    expected_sub_settings = populated.model_copy(update={"disallowed_tools": ["WebSearch", "Agent", "Task"]})
+    adapter_sub = harness.render_argv(HarnessConfig(provider="claude"), expected_sub_settings, "go", "/p")
+    sub_run, run_stdin = harness.subscription_command("claude", "/opt/claude", populated, "go", "/p", review=False)
+
+    assert run_stdin == b"go" and sub_run[0] == "/opt/claude"
+    assert sub_run[1 : len(LEGACY_CLAUDE_COMMAND)] == adapter_sub[1 : len(LEGACY_CLAUDE_COMMAND)]
+    for flag in (
+        "--model",
+        "--permission-mode",
+        "--permission-prompts",
+        "--tools",
+        "--allowedTools",
+        "--disallowedTools",
+        "--max-turns",
+    ):
+        assert sub_run[sub_run.index(flag) + 1] == adapter_sub[adapter_sub.index(flag) + 1]
+    assert sub_run[sub_run.index("--setting-sources") + 1] == "user"
+    assert sub_run[sub_run.index("--mcp-config") + 1] == '{"mcpServers":{}}'
+    assert "--strict-mcp-config" in sub_run
+    assert all(count == 1 for count in _flag_counts(sub_run).values())
+
+    # Default RunKindSettings with review=False omits --tools while still isolating and disallowing Agent,Task.
+    default_sub, _ = harness.subscription_command("claude", "claude", RunKindSettings(), "go", "/p", review=False)
+    assert "--tools" not in default_sub and "--allowedTools" not in default_sub
+    assert default_sub[default_sub.index("--setting-sources") + 1] == "user"
+    assert default_sub[default_sub.index("--disallowedTools") + 1] == "Agent,Task"
+    assert all(count == 1 for count in _flag_counts(default_sub).values())
+
+    # Scoped allowed_tools under bypassPermissions fails closed on subscription runs just like the adapter.
+    with pytest.raises(ValueError, match="bypassPermissions"):
+        harness.subscription_command(
+            "claude",
+            "claude",
+            RunKindSettings(permission_mode="bypassPermissions", allowed_tools=["Read", "Bash(uv run:*)"]),
+            "go",
+            "/p",
+            review=False,
+        )
+
+
+def test_typed_provider_vocabulary_derives_every_set_and_emits_flat_enums() -> None:
+    routes = get_args(ProviderRoute)
+    builtins = get_args(BuiltinProvider)
+    harnesses = get_args(HarnessProvider)
+    sessions = get_args(SessionProvider)
+
+    assert routes == PROVIDER_ROUTES == ("claude", "codex", "grok")
+    assert builtins == ("claude", "codex", "grok", "opencode")
+    assert harnesses == ("claude", "codex", "grok", "opencode", "custom")
+    assert sessions == ("claude", "codex", "grok", "opencode", "t3")
+    assert set(routes) < set(builtins) < set(harnesses)
+    assert set(builtins) < set(sessions)
+    assert all(is_provider_route(r) for r in routes)
+    assert not is_provider_route("opencode") and not is_provider_route("custom") and not is_provider_route("t3")
+
+    assert HarnessConfig.model_json_schema()["properties"]["provider"]["enum"] == list(harnesses)
+    assert AgentRunRecord.model_json_schema()["properties"]["provider"]["enum"] == list(harnesses)
+    assert AgentSession.model_json_schema()["properties"]["provider"]["enum"] == list(sessions)
+    assert AgentProcess.model_json_schema()["properties"]["provider"]["enum"] == list(sessions)
+    route_variants = AgentsConfig.model_json_schema()["properties"]["harness_route"]["anyOf"]
+    assert {"enum": list(routes), "type": "string"} in route_variants
 
 
 def test_grok_branch_review_disables_builtin_and_mcp_tools() -> None:

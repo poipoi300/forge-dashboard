@@ -26300,7 +26300,7 @@
               "title": "AgentProcess",
               "type": "object"
             },
-            "ClaudeSession": {
+            "AgentSession": {
               "description": "One agent session recorded in a transcript or session store.",
               "properties": {
                 "id": {
@@ -26403,14 +26403,14 @@
                 "message_count",
                 "transcript_path"
               ],
-              "title": "ClaudeSession",
+              "title": "AgentSession",
               "type": "object"
             }
           },
           "properties": {
             "sessions": {
               "items": {
-                "$ref": "#/$defs/ClaudeSession"
+                "$ref": "#/$defs/AgentSession"
               },
               "title": "Sessions",
               "type": "array",

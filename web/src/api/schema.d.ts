@@ -3715,6 +3715,34 @@ export interface components {
             /** Transcript Path */
             transcript_path: string;
         };
+        /**
+         * AgentSession
+         * @description One agent session recorded in a transcript or session store.
+         */
+        AgentSession: {
+            /** Id */
+            id: string;
+            /**
+             * Provider
+             * @default claude
+             * @enum {string}
+             */
+            provider: "claude" | "codex" | "grok" | "opencode" | "t3";
+            /** Start */
+            start: number;
+            /** End */
+            end: number;
+            /** Duration S */
+            duration_s: number;
+            /** First Prompt */
+            first_prompt: string | null;
+            /** Cwd */
+            cwd: string | null;
+            /** Message Count */
+            message_count: number;
+            /** Transcript Path */
+            transcript_path: string;
+        };
         /** AgentsConfig */
         AgentsConfig: {
             harness?: components["schemas"]["HarnessConfig"];
@@ -4234,34 +4262,6 @@ export interface components {
              * @enum {string}
              */
             open_pr_checks: "passing" | "failing" | "pending" | "none";
-        };
-        /**
-         * ClaudeSession
-         * @description One agent session recorded in a transcript or session store.
-         */
-        ClaudeSession: {
-            /** Id */
-            id: string;
-            /**
-             * Provider
-             * @default claude
-             * @enum {string}
-             */
-            provider: "claude" | "codex" | "grok" | "opencode" | "t3";
-            /** Start */
-            start: number;
-            /** End */
-            end: number;
-            /** Duration S */
-            duration_s: number;
-            /** First Prompt */
-            first_prompt: string | null;
-            /** Cwd */
-            cwd: string | null;
-            /** Message Count */
-            message_count: number;
-            /** Transcript Path */
-            transcript_path: string;
         };
         /** CleanInput */
         CleanInput: {
@@ -7844,7 +7844,7 @@ export interface components {
         /** Sessions */
         Sessions: {
             /** Sessions */
-            sessions: components["schemas"]["ClaudeSession"][];
+            sessions: components["schemas"]["AgentSession"][];
             /** Processes */
             processes: components["schemas"]["AgentProcess"][];
         };

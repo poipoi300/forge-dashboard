@@ -4,11 +4,12 @@ from __future__ import annotations
 
 import re
 from collections.abc import Collection, Mapping
-from typing import Annotated, Literal, Self
+from typing import Annotated, Self
 
 from pydantic import BaseModel, Field, model_validator
 
-ProviderRoute = Literal["claude", "codex", "grok"]
+from forge_dashboard.domain.providers import ProviderRoute as ProviderRoute
+
 Percent = Annotated[float, Field(strict=True, ge=0, le=100)]
 Timestamp = Annotated[float, Field(strict=True, gt=0, allow_inf_nan=False)]
 WindowLabel = Annotated[str, Field(pattern=r"^[A-Za-z0-9._:/@() -]{1,80}$")]
