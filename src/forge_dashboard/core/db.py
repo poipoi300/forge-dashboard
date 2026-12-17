@@ -181,6 +181,11 @@ MIGRATIONS: tuple[str, ...] = (
     CREATE UNIQUE INDEX jobs_dedupe_key ON jobs (kind, dedupe_key)
         WHERE dedupe_key IS NOT NULL AND status IN ('queued', 'running', 'succeeded');
     """,
+    """
+    CREATE INDEX issue_landing_audit_project
+        ON remote_write_audit (json_extract(evidence, '$.approval.source.project_id'))
+        WHERE action = 'merge-branch';
+    """,
 )
 
 

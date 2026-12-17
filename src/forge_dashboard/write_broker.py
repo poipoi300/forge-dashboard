@@ -20,7 +20,7 @@ from weakref import WeakValueDictionary
 
 from pydantic import BaseModel, JsonValue
 
-from forge_dashboard import gitops
+from forge_dashboard import gitops, landing
 from forge_dashboard.core.service import ActionError
 from forge_dashboard.domain.agent_issue import MAX_AGENT_ISSUE_DEPTH, AgentIssueOrigin, AgentIssueReport
 from forge_dashboard.github.client import (
@@ -31,7 +31,7 @@ from forge_dashboard.github.client import (
     validate_payload,
 )
 from forge_dashboard.github.payloads import IssuePayload, RunPayload
-from forge_dashboard.github.remote import parse_github_slug
+from forge_dashboard.github.remote import origin_github_slug, parse_github_slug
 from forge_dashboard.process import tree
 from forge_dashboard.services.automation import AutomationAction, AutomationService
 
@@ -145,6 +145,141 @@ class WriteBroker:
 
     def _lock(self, destination: str) -> asyncio.Lock:
         return self._locks.setdefault(destination, asyncio.Lock())
+
+    @staticmethod
+    def _landing_intent(source: landing.IssueLandingSource) -> _Intent:
+        return _Intent(
+            "merge-branch",
+            source.issue.repo,
+            f"refs/heads/{source.target}",
+            _digest(["issue-landing", source.run_id]),
+            _digest(source.model_dump(mode="json")),
+        )
+
+    def _landing_lock(self, source: landing.IssueLandingSource) -> asyncio.Lock:
+        return self._lock(f"issue-landing:{source.git_dir}:refs/heads/{source.target}")
+
+    async def issue_landing_receipt(self, run_id: int) -> landing.IssueLandingReceipt | None:
+        """Return confirmed evidence for downstream consumers, including after branch cleanup."""
+        row = await self._runtime.db.fetch_committed_one(
+            "SELECT evidence FROM remote_write_audit WHERE intent = ? AND phase = 'done' ORDER BY id DESC LIMIT 1",
+            (_digest(["issue-landing", run_id]),),
+        )
+        return landing.IssueLandingReceipt.model_validate_json(row["evidence"]) if row is not None else None
+
+    async def has_issue_landing_attempt(self, run_id: int) -> bool:
+        row = await self._runtime.db.fetch_one(
+            "SELECT 1 FROM remote_write_audit WHERE intent = ? LIMIT 1",
+            (_digest(["issue-landing", run_id]),),
+        )
+        return row is not None
+
+    async def unfinished_issue_landings(self, project_id: str) -> list[landing.IssueLandingReceipt]:
+        """Find attempts that may need reconciliation or cleanup, even after policy revocation."""
+        rows = await self._runtime.db.fetch_all(
+            "SELECT a.evidence FROM remote_write_audit AS a JOIN branch_runs AS b "
+            "ON b.id = json_extract(CASE WHEN a.action = 'merge-branch' THEN a.evidence END, "
+            "'$.approval.source.run_id') "
+            "WHERE a.action = 'merge-branch' AND json_extract(a.evidence, '$.approval.source.project_id') = ? "
+            "AND (a.phase = 'started' OR (a.phase = 'done' AND b.state = 'ready')) AND a.id = ("
+            "SELECT max(id) FROM remote_write_audit WHERE intent = a.intent AND approval != 'denied') "
+            "ORDER BY b.id",
+            (project_id,),
+        )
+        return [landing.IssueLandingReceipt.model_validate_json(row["evidence"]) for row in rows]
+
+    async def recover_issue_landing(
+        self, checkout: Path, attempt: landing.IssueLandingReceipt
+    ) -> landing.IssueLandingReceipt | None:
+        """Reconcile a recorded attempt without granting permission to dispatch a new update."""
+        source = attempt.approval.source
+        intent = self._landing_intent(source)
+        async with self._landing_lock(source):
+            previous = await self._previous(intent)
+            if previous is None or previous["evidence"] != attempt.model_dump_json():
+                return None
+            if await landing.git_dir(checkout) != source.git_dir:
+                return None
+            confirmed = previous["phase"] == "done"
+            if not confirmed and await landing.confirms_issue_landing(checkout, attempt):
+                await self._audit(intent, "policy", "done", evidence=previous["evidence"], receipt=source.run_id)
+                confirmed = True
+            await landing.release_reservation(
+                checkout, landing.reservation_path(self._runtime.paths.worktrees, attempt)
+            )
+            return attempt if confirmed else None
+
+    async def land_issue_branch(
+        self,
+        checkout: Path,
+        approval: landing.IssueLandingApproval,
+        *,
+        owner: str,
+        checks_digest: str,
+        before_write: Callable[[], Awaitable[None]],
+        can_dispatch: Callable[[], bool],
+    ) -> landing.IssueLandingReceipt:
+        """Serialize, authorize and journal one checked local ref update."""
+        source = approval.source
+        intent = self._landing_intent(source)
+
+        async def confirm_repository() -> None:
+            slug = await origin_github_slug(checkout)
+            if slug is None or slug.lower() != intent.destination or await landing.git_dir(checkout) != source.git_dir:
+                raise landing.IssueRefRejected("The issue landing repository changed", 409)
+
+        async def authorize() -> None:
+            await confirm_repository()
+            settings = self._runtime.services.get(AutomationService.id)
+            policy = settings.policy_for_repo(intent.destination) if isinstance(settings, AutomationService) else None
+            if policy is None or policy.owner != owner or not policy.allows_issue_batch_landing() or not can_dispatch():
+                raise landing.IssueRefRejected("Issue batch landing requires maintainer policy", 403)
+
+        async with self._landing_lock(source):
+            previous = await self._previous(intent)
+            if previous is not None:
+                if previous["phase"] == "done":
+                    await confirm_repository()
+                    confirmed = landing.IssueLandingReceipt.model_validate_json(previous["evidence"])
+                    if (
+                        confirmed.approval != approval
+                        or confirmed.owner != owner
+                        or confirmed.checks_digest != checks_digest
+                    ):
+                        raise ActionError("The issue landing receipt belongs to another approval", 409)
+                    return confirmed
+                if previous["phase"] != "failed":
+                    raise ActionError("The previous issue landing is unconfirmed", 409)
+            await authorize()
+            if await landing.checkout_of(checkout, source.target) is not None:
+                raise ActionError("The target is checked out and requires manual merge", 409)
+            if not await landing.is_fast_forward(checkout, approval.base_sha, approval.head_sha):
+                raise ActionError("The checked branch cannot fast-forward the reviewed target", 409)
+            attempt = landing.IssueLandingReceipt(
+                id=uuid.uuid4().hex, approval=approval, owner=owner, checks_digest=checks_digest
+            )
+            evidence = attempt.model_dump_json()
+            await self._audit(intent, "policy", "started", evidence=evidence)
+
+            async def confirm() -> None:
+                try:
+                    await before_write()
+                except ActionError as error:
+                    raise landing.IssueRefRejected(error.message, error.status) from error
+                await authorize()
+
+            try:
+                await landing.advance_issue_ref(checkout, self._runtime.paths.worktrees, attempt, confirm)
+            except landing.IssueRefRejected:
+                await self._audit(intent, "policy", "failed", evidence=evidence, failure="rejected")
+                raise
+            if not await landing.confirms_issue_landing(checkout, attempt):
+                raise ActionError("The issue landing is unconfirmed", 409)
+            await self._audit(intent, "policy", "done", evidence=evidence, receipt=source.run_id)
+            await landing.release_reservation(
+                checkout, landing.reservation_path(self._runtime.paths.worktrees, attempt)
+            )
+            return attempt
 
     async def was_created_by_dashboard(self, repo: str, number: int, body: str) -> bool:
         """Recognize broker-created issues even if the GitHub credential belongs to the maintainer."""

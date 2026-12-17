@@ -21719,6 +21719,12 @@
             "description": "Actions allowed automatically when automation is enabled. All other actions require approval.",
             "default": []
           },
+          "issue_batch_landing": {
+            "type": "boolean",
+            "title": "Land checked issue branches",
+            "description": "Also requires Merge branch permission and a current independent approval. Targets open in a checkout wait for manual merge.",
+            "default": false
+          },
           "provider_route": {
             "type": "string",
             "enum": [

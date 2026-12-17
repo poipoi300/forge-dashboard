@@ -90,6 +90,13 @@ class RepoAutomationPolicy(BaseModel):
     automatic_actions: tuple[AutomationAction, ...] = Field(
         (), description="Actions allowed automatically when automation is enabled. All other actions require approval."
     )
+    issue_batch_landing: bool = Field(
+        False,
+        strict=True,
+        title="Land checked issue branches",
+        description="Also requires Merge branch permission and a current independent approval. "
+        "Targets open in a checkout wait for manual merge.",
+    )
     provider_route: ProviderRoute = Field(
         title="Provider route",
         description="Provider account to use for this repository's automated model calls.",
@@ -147,6 +154,9 @@ class RepoAutomationPolicy(BaseModel):
     def allows_outside_pr_review(self) -> bool:
         """The tool-free review sandbox uses a quota-backed Claude subscription."""
         return self.allows_automatic("review-outside-pr") and self.provider_route == "claude" and self.quota_weight > 0
+
+    def allows_issue_batch_landing(self) -> bool:
+        return self.issue_batch_landing and self.allows_automatic("merge-branch")
 
     def effective_vouchers(self) -> frozenset[str]:
         """Logins permitted to vouch issues or PRs for this repository (always includes the maintainer)."""

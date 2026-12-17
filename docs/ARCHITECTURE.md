@@ -241,6 +241,18 @@ to their section.
   only after checks pass and the generation is still current. A local
   fast-forward or a merged PR for the checked commit marks the issue done.
   The ledger never writes issue labels to GitHub.
+- **Batch landing is a separate repository opt-in.** It requires **Land
+  checked issue branches** and **Merge branch** in Automation settings.
+  The queue uses repository polling and honors the Scheduler pause. It
+  requires current owner authorization, passing gates from a committed
+  snapshot, and a positive independent review of the exact local target
+  and source commits. A checked-out target waits for a manual merge. An
+  advanced target needs fresh review evidence before the next compatible
+  branch can land. The broker records the intent before the ref update and
+  confirms the receipt using the target ref and its reflog before cleanup.
+  Ambiguous attempts keep their worktrees for inspection. The confirmed
+  receipt is available by branch run ID after cleanup. Automatic cleanup
+  removes an unchanged, clean worktree and retains its source branch.
 - **Agent reports enter the same issue ledger.** When the repository enables
   automatic `create-issue`, issue implementation and dependency-update runs
   can end their successful harness response with a single `forge-issue`

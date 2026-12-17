@@ -7577,6 +7577,12 @@ export interface components {
              */
             automatic_actions: ("push" | "open-pull-request" | "merge-branch" | "create-issue" | "comment" | "close-issue" | "reopen-issue" | "set-labels" | "rerun-failed-jobs" | "queue-issue" | "dispatch-issue" | "review-branch" | "review-outside-pr" | "investigate-issue" | "apply-issue-triage" | "apply-high-severity")[];
             /**
+             * Land checked issue branches
+             * @description Also requires Merge branch permission and a current independent approval. Targets open in a checkout wait for manual merge.
+             * @default false
+             */
+            issue_batch_landing: boolean;
+            /**
              * Provider route
              * @description Provider account to use for this repository's automated model calls.
              * @enum {string}

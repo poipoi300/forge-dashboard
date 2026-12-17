@@ -334,6 +334,10 @@ describe("SettingsPage service sections", () => {
     await user.type(formField("owner").getByRole("textbox"), "maintainer");
     await user.click(enabled);
     await user.click(screen.getByRole("checkbox", { name: "Queue issue" }));
+    const batchLanding = screen.getByRole("switch", { name: "Land checked issue branches" });
+    expect(batchLanding.getAttribute("aria-checked")).toBe("false");
+    await user.click(screen.getByRole("checkbox", { name: "Merge branch" }));
+    await user.click(batchLanding);
     await user.click(formField("provider_route").getByRole("combobox"));
     await user.click(screen.getByRole("option", { name: "Codex" }));
     const weight = formField("quota_weight").getByRole("slider", {
@@ -359,7 +363,8 @@ describe("SettingsPage service sections", () => {
             repo: "team/widget",
             owner: "maintainer",
             enabled: true,
-            automatic_actions: ["queue-issue"],
+            automatic_actions: ["merge-branch", "queue-issue"],
+            issue_batch_landing: true,
             provider_route: "codex",
             quota_weight: 3,
             issue_check_retries: 0,

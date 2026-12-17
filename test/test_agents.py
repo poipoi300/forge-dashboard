@@ -13,8 +13,9 @@ from collections.abc import AsyncIterator, Awaitable, Callable
 from contextlib import aclosing, asynccontextmanager, suppress
 from dataclasses import replace
 from datetime import UTC, datetime, timedelta
+from functools import partial
 from pathlib import Path
-from typing import Literal, cast
+from typing import Any, Literal, cast
 from unittest.mock import AsyncMock, MagicMock
 
 import httpx
@@ -26,9 +27,16 @@ from respx import MockRouter
 from test_github_service import issue_json
 from testing_support import FAKE_HARNESS, fake_harness_config, wait_for
 
-from forge_dashboard import gitops, worktrees, write_broker
+from forge_dashboard import gitops, landing, worktrees, write_broker
 from forge_dashboard.api.app import create_app
-from forge_dashboard.branchwork import INTERRUPTED, BranchReview, BranchRun, BranchRunState
+from forge_dashboard.branchwork import (
+    INTERRUPTED,
+    BranchReview,
+    BranchRun,
+    BranchRunState,
+    CheckOutcomeBrief,
+    check_suite_digest,
+)
 from forge_dashboard.core.paths import DataPaths
 from forge_dashboard.core.runtime import Runtime
 from forge_dashboard.core.service import ActionError, JobRef, NoInput, ProjectRef
@@ -48,6 +56,7 @@ from forge_dashboard.github.client import GitHubClient
 from forge_dashboard.github.fetch import IssueMirror, RepoSnapshot
 from forge_dashboard.github.models import IssueRef
 from forge_dashboard.github.payloads import IssuePayload, RepoPayload
+from forge_dashboard.manifest.models import Check
 from forge_dashboard.process import sandbox, tree
 from forge_dashboard.process.delegate_model import KEY_ENV, DelegateModel
 from forge_dashboard.services.admission import NAMESPACE
@@ -76,7 +85,7 @@ from forge_dashboard.services.automation import (
     ModelQuotaUnavailable,
     RepoAutomationPolicy,
 )
-from forge_dashboard.services.checks import ChecksService
+from forge_dashboard.services.checks import ChecksService, Outcome
 from forge_dashboard.services.discovery import DiscoveryService, PathInput
 from forge_dashboard.services.git import GitService
 from forge_dashboard.services.github import GitHubService
@@ -2708,3 +2717,507 @@ async def test_cancelled_council_job_can_be_started_again(
         assert lifecycle.failure == "Council investigation was interrupted"
     assert (await jobs.wait((await agents.investigate_issue(request)).job_id)).status is JobStatus.ATTENTION
     assert len(calls) == 3 and not github.proposal_writes
+
+
+def test_issue_batch_landing_requires_its_own_opt_in() -> None:
+    legacy = RepoAutomationPolicy(
+        repo="o/r", owner="owner", provider_route="codex", enabled=True, automatic_actions=("merge-branch",)
+    )
+    assert not legacy.allows_issue_batch_landing()
+    assert legacy.model_copy(update={"issue_batch_landing": True}).allows_issue_batch_landing()
+    assert not legacy.model_copy(
+        update={"issue_batch_landing": True, "automatic_actions": ()}
+    ).allows_issue_batch_landing()
+    assert not legacy.model_copy(update={"issue_batch_landing": True, "enabled": False}).allows_issue_batch_landing()
+
+
+@pytest.fixture
+async def batch_landing_repo(agents_env: AgentsEnv, make_project: Callable[..., Path], git: Git) -> Path:
+    _agents, _projects, discovery, _jobs, github, runtime = agents_env
+    repo = make_project(
+        "Alpha",
+        manifest=MANIFEST + '\n[[checks]]\nid = "fixture"\nlabel = "Fixture check"\nargv = ["true"]\n',
+    )
+    git(repo, "remote", "add", "origin", "https://github.com/o/r.git")
+    await discovery.add_project(PathInput(path=str(repo)))
+    git(repo, "switch", "--detach")
+    github.author = "owner"
+    policy = RepoAutomationPolicy(
+        repo="o/r",
+        owner="owner",
+        provider_route="codex",
+        enabled=True,
+        automatic_actions=("merge-branch",),
+        issue_batch_landing=True,
+    )
+    await cast(AutomationService, runtime.services["automation"]).update_config(
+        AutomationConfig(repositories=(policy,))
+    )
+    return repo
+
+
+async def ready_issue_landing(
+    agents: AgentsService, record: ProjectRecord, git: Git, number: int, *, parent: str | None = None
+) -> BranchRun:
+    store = agents.issue_store
+    async with store.observe(record.id, number, repo="o/r") as (tracked, _):
+        ref = tracked.lifecycle.ref
+        run, worktree = await agents.branch_work.start(
+            repo=record.path,
+            project_id=record.id,
+            kind="delegate",
+            title=f"Issue {number}",
+            branch_prefix=f"forge-issue/{number}",
+            base_branch="main",
+            job_id=f"job-{number}",
+            issue_generation=ref,
+        )
+        if parent is not None:
+            git(worktree.path, "reset", "--hard", parent)
+        (worktree.path / f"issue-{number}.txt").write_text(f"Issue {number}\n", encoding="utf-8")
+        head = git.commit_all(worktree.path, f"Resolve issue {number}")
+        assert record.manifest is not None and record.manifest.checks
+        checks = record.manifest.checks
+        run = await agents.branch_work.save(
+            run.model_copy(
+                update={
+                    "state": BranchRunState.READY,
+                    "checked_sha": head,
+                    "checked_suite": check_suite_digest(checks),
+                    "checks": [
+                        CheckOutcomeBrief(check_id=check.id, label=check.label, outcome="passed") for check in checks
+                    ],
+                    "agent_run_ids": [f"implementer-{number}"],
+                }
+            )
+        )
+        await store.set_stage(
+            tracked,
+            IssueStage.IN_PROGRESS,
+            approval="owner",
+            job_id=run.job_id,
+            branch_run_id=run.id,
+        )
+    return run
+
+
+async def fake_landing_review(
+    agents: AgentsService,
+    jobs: JobsService,
+    run: BranchRun,
+    monkeypatch: pytest.MonkeyPatch,
+    verdict: str = '{"decision":"approve","findings":[]}',
+    reviewer: str | None = None,
+) -> None:
+    fake = AsyncMock(
+        return_value=AgentRun(
+            run_id=reviewer or f"independent-{run.id}",
+            outcome="succeeded",
+            result=harness.RunResult(result=verdict),
+        )
+    )
+    with monkeypatch.context() as patch:
+        patch.setattr(agents, "run_agent", fake)
+        review = await agents.review_branch(BranchRunInput(run_id=run.id))
+        assert (await jobs.wait(review.job_id)).status is JobStatus.SUCCEEDED
+    assert fake.call_args.kwargs["expected_repo"] == "o/r"
+    assert "Return a JSON object" in fake.call_args.kwargs["prompt"]
+
+
+async def test_issue_batch_landing_waits_for_review_of_advanced_target(
+    agents_env: AgentsEnv, batch_landing_repo: Path, git: Git, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    agents, projects, _discovery, jobs, github, runtime = agents_env
+    repo = batch_landing_repo
+    record = projects.record("alpha")
+    first = await ready_issue_landing(agents, record, git, 7)
+    second = await ready_issue_landing(agents, record, git, 8, parent=first.checked_sha)
+    await fake_landing_review(agents, jobs, first, monkeypatch)
+    await fake_landing_review(agents, jobs, second, monkeypatch)
+    first_source = await agents.branch_work.issue_landing_source(
+        first, repo, IssueGeneration(repo="o/r", number=7, generation=1)
+    )
+    second_source = first_source.model_copy(update={"branch": second.branch, "run_id": second.id})
+    assert runtime.writes._landing_lock(first_source) is runtime.writes._landing_lock(second_source)
+    await agents.sync_issues(record, "o/r", _repo_snapshot(7, 8))
+
+    assert git(repo, "rev-parse", "main") == first.checked_sha
+    one = await runtime.writes.issue_landing_receipt(first.id)
+    assert one is not None and one.approval.source.issue == first.issue_generation
+    assert (one.approval.base_sha, one.approval.head_sha) == (first.base_sha, first.checked_sha)
+    assert (await agents.branch_work.get(first.id)).state is BranchRunState.MERGED
+    assert not Path(first.worktree).exists()
+    assert await runtime.writes.issue_landing_receipt(second.id) is None
+    assert Path(second.worktree).is_dir()
+
+    await fake_landing_review(agents, jobs, second, monkeypatch)
+    await agents.sync_issues(record, "o/r", _repo_snapshot(7, 8))
+    await agents.sync_issues(record, "o/r", _repo_snapshot(7, 8))
+    assert git(repo, "rev-parse", "main") == second.checked_sha
+    two = await runtime.writes.issue_landing_receipt(second.id)
+    assert two is not None and (two.approval.base_sha, two.approval.head_sha) == (first.checked_sha, second.checked_sha)
+    assert (await agents.branch_work.get(second.id)).state is BranchRunState.MERGED
+    rows = await runtime.db.fetch_all("SELECT phase FROM remote_write_audit WHERE action = 'merge-branch' ORDER BY id")
+    assert [row["phase"] for row in rows] == ["started", "done", "started", "done"]
+    assert not github.pulls and not github.proposal_writes
+
+
+@pytest.mark.parametrize(
+    "case",
+    [
+        "legacy",
+        "vouch",
+        "dirty",
+        "diverged",
+        "empty-checks",
+        "failed-check",
+        "changed-checks",
+        "unclear",
+        "negative-review",
+        "self-review",
+        "contradictory-review",
+        "moved-head",
+        "issue-edit",
+        "late-issue-edit",
+        "other-origin",
+        "copied-review",
+        "copied-repo-review",
+        "revoked",
+        "paused",
+    ],
+)
+async def test_issue_batch_landing_parks_invalid_evidence(
+    agents_env: AgentsEnv, batch_landing_repo: Path, git: Git, monkeypatch: pytest.MonkeyPatch, case: str
+) -> None:
+    agents, projects, _discovery, jobs, github, runtime = agents_env
+    repo = batch_landing_repo
+    record = projects.record("alpha")
+    run = await ready_issue_landing(agents, record, git, 7)
+    automation = cast(AutomationService, runtime.services["automation"])
+    [policy] = automation.config.repositories
+
+    if case == "diverged":
+        (repo / "diverged.txt").write_text("Different change\n", encoding="utf-8")
+        divergent = git.commit_all(repo, "Diverge from issue")
+        git(repo, "update-ref", "refs/heads/main", divergent)
+    response = "No issues found." if case == "unclear" else '{"decision":"approve","findings":[]}'
+    if case == "contradictory-review":
+        response = '{"decision":"request-changes","findings":["Regression"],"decision":"approve","findings":[]}'
+    if case == "negative-review":
+        response = '{"decision":"request-changes","findings":[]}'
+    reviewer = run.agent_run_ids[0] if case == "self-review" else None
+    await fake_landing_review(agents, jobs, run, monkeypatch, response, reviewer)
+    if case == "legacy":
+        await automation.update_config(
+            AutomationConfig(
+                repositories=(
+                    policy.model_copy(
+                        update={
+                            "issue_batch_landing": False,
+                        }
+                    ),
+                )
+            )
+        )
+    elif case == "vouch":
+        tracked = await agents.issue_store.get("o/r", 7)
+        assert tracked is not None
+        await agents.issue_store.set_stage(tracked, IssueStage.IN_PROGRESS, approval="vouch")
+    elif case == "dirty":
+        git(repo, "switch", "main")
+        (repo / "README.md").write_text("Keep my changes\n", encoding="utf-8")
+    elif case == "empty-checks":
+        await agents.branch_work.save(run.model_copy(update={"checks": []}))
+    elif case == "failed-check":
+        await agents.branch_work.save(
+            run.model_copy(
+                update={
+                    "checks": [check.model_copy(update={"outcome": "failed"}) for check in run.checks],
+                }
+            )
+        )
+    elif case == "changed-checks":
+        manifest = repo / "forge.project.toml"
+        manifest.write_text(
+            manifest.read_text(encoding="utf-8").replace('argv = ["true"]', 'argv = ["false"]'), encoding="utf-8"
+        )
+    elif case == "moved-head":
+        (Path(run.worktree) / "extra.txt").write_text("Changed after checks", encoding="utf-8")
+        git.commit_all(Path(run.worktree), "Move checked head")
+    elif case == "issue-edit":
+        github.issue_body = "Changed after checks."
+    elif case == "late-issue-edit":
+        confirm = agents._confirm_issue_landing
+
+        async def edit(*args: Any) -> None:
+            github.issue_body = "Changed after the polling snapshot."
+            await confirm(*args)
+
+        monkeypatch.setattr(agents, "_confirm_issue_landing", edit)
+    elif case == "other-origin":
+        git(repo, "remote", "set-url", "origin", "https://github.com/o/other.git")
+    elif case in {"copied-review", "copied-repo-review"}:
+        reviewed = (await agents.branch_work.get(run.id)).review
+        assert reviewed is not None and reviewed.landing_approval is not None
+        approval = reviewed.landing_approval
+        changes = {"run_id": run.id + 1} if case == "copied-review" else {"git_dir": str(repo / "other")}
+        copied = approval.model_copy(update={"source": approval.source.model_copy(update=changes)})
+        reviewed.landing_approval = copied
+        await agents.branch_work.save_review(run.id, reviewed)
+    elif case == "revoked":
+        confirm = agents._confirm_issue_landing
+
+        async def revoke(*args: Any) -> None:
+            await confirm(*args)
+            await automation.update_config(AutomationConfig())
+
+        monkeypatch.setattr(agents, "_confirm_issue_landing", revoke)
+    elif case == "paused":
+        confirm = agents._confirm_issue_landing
+        scheduler = cast(SchedulerService, runtime.services["scheduler"])
+
+        async def pause(*args: Any) -> None:
+            await confirm(*args)
+            await scheduler.pause(NoInput())
+
+        monkeypatch.setattr(agents, "_confirm_issue_landing", pause)
+
+    base = git(repo, "rev-parse", "main")
+    await agents.sync_issues(record, "o/r", _repo_snapshot(7))
+    assert git(repo, "rev-parse", "main") == base
+    assert await runtime.writes.issue_landing_receipt(run.id) is None
+    assert (await agents.branch_work.get(run.id)).state is BranchRunState.READY
+    assert Path(run.worktree).is_dir()
+    if case in {"changed-checks", "dirty", "diverged"}:
+        await agents.sync_issues(record, "o/r", _repo_snapshot(7))
+        rows = await runtime.db.fetch_all("SELECT 1 FROM remote_write_audit WHERE action = 'merge-branch'")
+        assert not rows
+
+
+@pytest.mark.parametrize("interruption", ["before-ref", "before-unchanged", "after-ref", "after-receipt", "rewound"])
+async def test_issue_batch_landing_recovers_durable_attempt(
+    agents_env: AgentsEnv, batch_landing_repo: Path, git: Git, monkeypatch: pytest.MonkeyPatch, interruption: str
+) -> None:
+    agents, projects, _discovery, jobs, _github, runtime = agents_env
+    repo = batch_landing_repo
+    record = projects.record("alpha")
+    run = await ready_issue_landing(agents, record, git, 7)
+    await fake_landing_review(agents, jobs, run, monkeypatch)
+    persisted = runtime.writes._audit
+    ref_write = landing.advance_issue_ref
+
+    async def interrupt_ref(*args: Any) -> None:
+        raise RuntimeError("synthetic interruption")
+
+    async def interrupt_audit(*args: Any, **kwargs: Any) -> None:
+        if args[2] == "done":
+            raise RuntimeError("synthetic interruption")
+        await persisted(*args, **kwargs)
+
+    async def rewind(*args: Any) -> None:
+        await ref_write(*args)
+        git(repo, "update-ref", "refs/heads/main", run.base_sha)
+
+    with monkeypatch.context() as patch:
+        if interruption == "rewound":
+            patch.setattr(landing, "advance_issue_ref", rewind)
+            await agents.sync_issues(record, "o/r", _repo_snapshot(7))
+        else:
+            if interruption.startswith("before-"):
+                patch.setattr(landing, "advance_issue_ref", interrupt_ref)
+            elif interruption == "after-ref":
+                patch.setattr(runtime.writes, "_audit", interrupt_audit)
+            else:
+                patch.setattr(agents.branch_work, "finish_issue_landing", interrupt_ref)
+            with pytest.raises(RuntimeError, match="synthetic interruption"):
+                await agents.sync_issues(record, "o/r", _repo_snapshot(7))
+    assert Path(run.worktree).exists()
+
+    if interruption == "before-ref":
+        # Another writer even moving to the identical head cannot create a receipt.
+        assert git(repo, "rev-parse", "main") == run.base_sha
+        assert run.checked_sha is not None
+        git(repo, "update-ref", "-m", "external change", "refs/heads/main", run.checked_sha)
+    elif interruption in {"after-ref", "after-receipt"}:
+        assert git(repo, "rev-parse", "main") == run.checked_sha
+    else:
+        assert git(repo, "rev-parse", "main") == run.base_sha
+    assert landing.advance_issue_ref is ref_write
+    if interruption == "before-unchanged":
+        await agents.sync_issues(record, "o/r", _repo_snapshot(7))
+        assert git(repo, "rev-parse", "main") == run.base_sha
+    reopened = Runtime(runtime.paths)
+    await reopened.open()
+    try:
+        with monkeypatch.context() as patch:
+            patch.setattr(runtime, "writes", reopened.writes)
+            await agents.sync_issues(record, "o/r", _repo_snapshot(7))
+            await agents.sync_issues(record, "o/r", _repo_snapshot(7))
+        receipt = await reopened.writes.issue_landing_receipt(run.id)
+    finally:
+        await reopened.stop()
+    confirmed = interruption in {"after-ref", "after-receipt"}
+    assert (receipt is not None) == confirmed
+    assert Path(run.worktree).exists() != confirmed
+    rows = await runtime.db.fetch_all("SELECT phase FROM remote_write_audit WHERE action = 'merge-branch' ORDER BY id")
+    assert [row["phase"] for row in rows] == (["started", "done"] if confirmed else ["started"])
+
+
+@pytest.mark.parametrize("moving", ["source", "target", "checkout"])
+async def test_issue_batch_landing_guards_the_git_write(
+    agents_env: AgentsEnv, batch_landing_repo: Path, git: Git, monkeypatch: pytest.MonkeyPatch, moving: str
+) -> None:
+    agents, projects, _discovery, jobs, _github, runtime = agents_env
+    repo = batch_landing_repo
+    record = projects.record("alpha")
+    run = await ready_issue_landing(agents, record, git, 7)
+    await fake_landing_review(agents, jobs, run, monkeypatch)
+    (repo / "advance.txt").write_text("Concurrent change", encoding="utf-8")
+    competitor = git.commit_all(repo, "Prepare a competing update")
+    original = gitops.run
+
+    async def race(path: Path, *args: str, **kwargs: Any) -> tree.CompletedRun:
+        if args[0] == "update-ref" and "--stdin" in args:
+            if moving == "checkout":
+                blocked = await original(repo, "switch", "main", check=False)
+                assert not blocked.ok and "already" in blocked.stderr
+            else:
+                ref = run.branch if moving == "source" else "main"
+                git(repo, "update-ref", f"refs/heads/{ref}", competitor)
+        return await original(path, *args, **kwargs)
+
+    monkeypatch.setattr(gitops, "run", race)
+    await agents.sync_issues(record, "o/r", _repo_snapshot(7))
+    expected = {"source": run.base_sha, "target": competitor, "checkout": run.checked_sha}
+    assert git(repo, "rev-parse", "main") == expected[moving]
+    assert (await runtime.writes.issue_landing_receipt(run.id) is not None) == (moving == "checkout")
+    assert Path(run.worktree).exists() == (moving != "checkout")
+    if moving == "source":
+        assert run.checked_sha is not None
+        git(repo, "update-ref", f"refs/heads/{run.branch}", run.checked_sha)
+    elif moving == "target":
+        git(repo, "update-ref", "refs/heads/main", run.base_sha)
+    monkeypatch.setattr(gitops, "run", original)
+    await agents.sync_issues(record, "o/r", _repo_snapshot(7))
+    assert git(repo, "rev-parse", "main") == run.checked_sha
+    assert await runtime.writes.issue_landing_receipt(run.id) is not None
+
+
+async def test_issue_batch_landing_checks_a_committed_snapshot(
+    agents_env: AgentsEnv, batch_landing_repo: Path, git: Git, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    agents, _projects, _discovery, jobs, _github, _runtime = agents_env
+    checks = agents._checks.run_checks_in
+    roots: list[Path] = []
+
+    async def verify_snapshot(
+        context: JobContext, record: ProjectRecord, definitions: list[Check], root: Path, **options: Any
+    ) -> list[tuple[Check, Outcome]]:
+        assert git(root, "branch", "--show-current") == ""
+        assert git(root, "status", "--porcelain") == ""
+        roots.append(root)
+        options["sandbox"] = None  # This fixture's only command is a local no-op.
+        return await checks(context, record, definitions, root, **options)
+
+    async def implement(_context: JobContext, *, cwd: Path, **_kwargs: Any) -> AgentRun:
+        (cwd / "fixture.txt").write_text("Synthetic change", encoding="utf-8")
+        return AgentRun(run_id="fake-implementation", outcome="succeeded")
+
+    monkeypatch.setattr(sandbox.Sandbox, "require", AsyncMock(return_value=sandbox.Sandbox("fixture")))
+    monkeypatch.setattr(sandbox.Sandbox, "read_worktree_file", AsyncMock(return_value=None))
+    monkeypatch.setattr(agents, "run_agent", implement)
+    monkeypatch.setattr(agents._checks, "run_checks_in", verify_snapshot)
+    job = await agents.delegate_issue(DelegateInput(project_id="alpha", issue_number=7))
+    assert (await jobs.wait(job.job_id)).status is JobStatus.ATTENTION
+    [run] = (await agents.branch_runs(BranchRunsInput(project_id="alpha"))).runs
+    [root] = roots
+    assert root != Path(run.worktree) and not root.exists()
+    assert run.checked_suite and run.checked_sha == git(batch_landing_repo, "rev-parse", run.branch)
+    assert [check.outcome for check in run.checks] == ["passed"]
+
+
+async def test_issue_batch_landing_receipt_replay_binds_checkout_and_commits(
+    agents_env: AgentsEnv, batch_landing_repo: Path, git: Git, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    agents, projects, _discovery, jobs, _github, runtime = agents_env
+    record = projects.record("alpha")
+    repo = batch_landing_repo
+    run = await ready_issue_landing(agents, record, git, 7)
+    await fake_landing_review(agents, jobs, run, monkeypatch)
+    await agents.sync_issues(record, "o/r", _repo_snapshot(7))
+    receipt = await runtime.writes.issue_landing_receipt(run.id)
+    assert receipt is not None
+    confirm = AsyncMock()
+    retry = partial(
+        runtime.writes.land_issue_branch,
+        owner=receipt.owner,
+        checks_digest=receipt.checks_digest,
+        before_write=confirm,
+        can_dispatch=lambda: True,
+    )
+    assert await retry(repo, receipt.approval) == receipt
+    wrong_head = receipt.approval.model_copy(update={"head_sha": run.base_sha})
+    with pytest.raises(ActionError, match="another approval"):
+        await retry(repo, wrong_head)
+    wrong_reviewer = receipt.approval.model_copy(update={"reviewer_run_id": "another-reviewer"})
+    with pytest.raises(ActionError, match="another approval"):
+        await retry(repo, wrong_reviewer)
+    with pytest.raises(ActionError, match="another approval"):
+        await retry(repo, receipt.approval, owner="another-owner")
+    other = tmp_path / "second-clone"
+    git(repo, "clone", "--no-local", str(repo), str(other))
+    git(other, "remote", "set-url", "origin", "https://github.com/o/r.git")
+    with pytest.raises(ActionError, match="repository changed"):
+        await retry(other, receipt.approval)
+    confirm.assert_not_awaited()
+    assert git(repo, "rev-parse", "main") == run.checked_sha
+
+
+@pytest.mark.parametrize("visibility", ["ignored", "skip-worktree", "assume-unchanged"])
+async def test_issue_batch_landing_preserves_local_source_edits(
+    agents_env: AgentsEnv, batch_landing_repo: Path, git: Git, monkeypatch: pytest.MonkeyPatch, visibility: str
+) -> None:
+    agents, projects, _discovery, jobs, _github, runtime = agents_env
+    record = projects.record("alpha")
+    run = await ready_issue_landing(agents, record, git, 7)
+    await fake_landing_review(agents, jobs, run, monkeypatch)
+    if visibility == "ignored":
+        with (batch_landing_repo / ".git/info/exclude").open("a", encoding="utf-8") as stream:
+            stream.write("\nlocal-notes.txt\n")
+        notes = Path(run.worktree) / "local-notes.txt"
+    else:
+        git(Path(run.worktree), "update-index", f"--{visibility}", "README.md")
+        notes = Path(run.worktree) / "README.md"
+    notes.write_text("Uncommitted notes", encoding="utf-8")
+
+    await agents.sync_issues(record, "o/r", _repo_snapshot(7))
+    assert await runtime.writes.issue_landing_receipt(run.id) is not None
+    assert notes.read_text(encoding="utf-8") == "Uncommitted notes"
+    assert (await agents.branch_work.get(run.id)).state is BranchRunState.READY
+
+
+async def test_issue_batch_landing_recovers_reservation_cleanup(
+    agents_env: AgentsEnv, batch_landing_repo: Path, git: Git, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    agents, projects, _discovery, jobs, _github, runtime = agents_env
+    record = projects.record("alpha")
+    run = await ready_issue_landing(agents, record, git, 7)
+    await fake_landing_review(agents, jobs, run, monkeypatch)
+    release = landing.release_reservation
+
+    async def prevent_removal(repo: Path, path: Path) -> None:
+        assert await runtime.writes.issue_landing_receipt(run.id) is not None
+        git(repo, "worktree", "lock", str(path))
+        await release(repo, path)
+
+    with monkeypatch.context() as patch:
+        patch.setattr(landing, "release_reservation", prevent_removal)
+        await agents.sync_issues(record, "o/r", _repo_snapshot(7))
+    receipt = await runtime.writes.issue_landing_receipt(run.id)
+    assert receipt is not None
+    reservation = landing.reservation_path(runtime.paths.worktrees, receipt)
+    assert reservation.exists() and Path(run.worktree).exists()
+    git(batch_landing_repo, "worktree", "unlock", str(reservation))
+    await agents.sync_issues(record, "o/r", _repo_snapshot(7))
+    assert not reservation.exists() and not Path(run.worktree).exists()
+    assert await runtime.writes.issue_landing_receipt(run.id) == receipt
