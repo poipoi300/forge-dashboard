@@ -112,6 +112,46 @@ updates by agent, build-artifact cleanup, backup and restore, report export
 (`/api/report.md`), a scripting API (`/api/projects`), and a CLI
 (`uv run forge-dashboard list | status | check | sync`).
 
+## Move deferred work into issues
+
+Run `uv run forge-dashboard deferred scan /path/to/repo` for counts from the
+repository's committed HEAD. Add `--details` and redirect stdout to a
+private inventory JSON file to review each tracked TODO file or TODO/FIXME
+comment. A tracking file is one entry. The detailed inventory includes
+source text, so keep it local. It lists files with unsupported comment
+syntax for manual review.
+
+```sh
+uv run forge-dashboard deferred scan /path/to/repo --details > /private/work/inventory.json
+```
+
+For each approved entry, prepare a JSON report with the issue's `title` and
+`body`. Review the report and repository, then select the entry by its
+one-based position in the inventory. Use a private directory for the report
+and patch as well.
+
+```sh
+uv run forge-dashboard deferred apply /path/to/repo --repo owner/repo \
+  --inventory /private/work/inventory.json --entry 1 --report /private/work/report.json \
+  --approve > /private/work/source.patch
+```
+
+After the command succeeds, check and apply the patch from your chosen branch.
+The patch replaces a comment in place or replaces a tracking file with a
+sibling link ending in `.issue.md`.
+
+```sh
+git -C /path/to/repo apply --check /private/work/source.patch
+git -C /path/to/repo apply /private/work/source.patch
+```
+
+An issue can already exist if verification fails. Retry with the same
+approved report and dashboard data directory to recover the existing issue.
+When identical entries cannot be distinguished, use the original inventory
+or apply the earlier verified patch before filing another issue. Other
+edits near an unlinked issue can also require reconciling that issue first.
+Scan again when changes to the surrounding source invalidate a saved approval.
+
 ## Make a project dashboard-aware
 
 Add a `forge.project.toml` at the repo root. It declares V1 milestones,

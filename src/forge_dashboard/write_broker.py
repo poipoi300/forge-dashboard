@@ -181,7 +181,7 @@ class WriteBroker:
             and prior != run_id
         ]
 
-    async def _agent_issue_origin(self, repo: str, number: int) -> AgentIssueOrigin | None:
+    async def agent_issue_origin(self, repo: str, number: int) -> AgentIssueOrigin | None:
         row = await self._runtime.db.fetch_one(
             "SELECT evidence FROM remote_write_audit WHERE destination = ? AND action = 'create-issue' "
             "AND phase = 'done' AND receipt = ? ORDER BY id DESC LIMIT 1",
@@ -260,7 +260,7 @@ class WriteBroker:
         if parent is not None:
             await self.recover_agent_issues(api, repo, essential=True)
             unresolved = await self.may_be_pending_agent_issue(repo, parent)
-            parent_origin = await self._agent_issue_origin(repo, parent.number)
+            parent_origin = await self.agent_issue_origin(repo, parent.number)
             if parent_origin is None and unresolved:
                 raise ActionError("The parent issue's agent origin is still being reconciled", 409)
         depth = parent_origin.depth + 1 if parent_origin is not None else int(parent is not None)
