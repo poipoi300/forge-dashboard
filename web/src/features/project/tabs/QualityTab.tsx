@@ -16,6 +16,7 @@ import { cn } from "@/lib/utils";
 import { ActionButton } from "@/schema/ActionButton";
 import type { Tone } from "@/schema/schema";
 import type { TabProps } from "../ProjectPage";
+import { SecurityFindingsPanel } from "./SecurityFindingsPanel";
 
 const OUTCOME_TONE: Record<string, Tone> = {
   passed: "good",
@@ -639,6 +640,8 @@ export function QualityTab({ project }: TabProps) {
           )}
         </Section>
       </div>
+
+      <SecurityFindingsPanel projectId={project.id} />
 
       <Section title="CI" description={onGitHub ? "GitHub Actions" : undefined}>
         {onGitHub ? (

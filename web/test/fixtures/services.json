@@ -37639,6 +37639,300 @@
     "events": []
   },
   {
+    "id": "security-findings",
+    "title": "Security findings",
+    "description": "Private findings from local scanner reports. Publishing requires approval of a redacted summary.",
+    "config_schema": {
+      "properties": {},
+      "title": "SecurityFindingsConfig",
+      "type": "object"
+    },
+    "state_schema": {
+      "properties": {},
+      "title": "SecurityFindingsState",
+      "type": "object"
+    },
+    "actions": [
+      {
+        "id": "approve-and-publish",
+        "title": "Approve and publish summary",
+        "description": "Create one GitHub issue using the redacted summary on the selected finding.",
+        "input_schema": {
+          "properties": {
+            "project_id": {
+              "title": "Project Id",
+              "type": "string",
+              "x-ui": {
+                "bind": "project",
+                "hidden": true
+              }
+            },
+            "finding_id": {
+              "pattern": "^[0-9a-f]{32}$",
+              "title": "Finding Id",
+              "type": "string",
+              "x-ui": {
+                "hidden": true
+              }
+            },
+            "approval": {
+              "pattern": "^[0-9a-f]{64}$",
+              "title": "Approval",
+              "type": "string",
+              "x-ui": {
+                "hidden": true
+              }
+            }
+          },
+          "required": [
+            "project_id",
+            "finding_id",
+            "approval"
+          ],
+          "title": "ApproveFindingInput",
+          "type": "object"
+        },
+        "output_schema": {
+          "properties": {
+            "issue_number": {
+              "title": "Issue Number",
+              "type": "integer"
+            }
+          },
+          "required": [
+            "issue_number"
+          ],
+          "title": "PublishedFinding",
+          "type": "object"
+        },
+        "long_running": false,
+        "danger": false,
+        "confirm": true,
+        "query": false
+      },
+      {
+        "id": "findings",
+        "title": "Security findings",
+        "description": "Read only redacted findings for the project's current GitHub origin.",
+        "input_schema": {
+          "properties": {
+            "project_id": {
+              "title": "Project Id",
+              "type": "string",
+              "x-ui": {
+                "bind": "project",
+                "hidden": true
+              }
+            }
+          },
+          "required": [
+            "project_id"
+          ],
+          "title": "SecurityProjectRef",
+          "type": "object"
+        },
+        "output_schema": {
+          "$defs": {
+            "AgentIssueReport": {
+              "additionalProperties": false,
+              "properties": {
+                "title": {
+                  "maxLength": 256,
+                  "minLength": 1,
+                  "pattern": "^[^\\r\\n]+$",
+                  "title": "Title",
+                  "type": "string"
+                },
+                "body": {
+                  "maxLength": 10000,
+                  "minLength": 1,
+                  "title": "Body",
+                  "type": "string"
+                }
+              },
+              "required": [
+                "title",
+                "body"
+              ],
+              "title": "AgentIssueReport",
+              "type": "object"
+            },
+            "SecurityFinding": {
+              "properties": {
+                "id": {
+                  "title": "Id",
+                  "type": "string",
+                  "x-ui": {
+                    "hidden": true
+                  }
+                },
+                "repo": {
+                  "title": "Repo",
+                  "type": "string",
+                  "x-ui": {
+                    "format": "code"
+                  }
+                },
+                "kind": {
+                  "enum": [
+                    "secret",
+                    "dependency",
+                    "static-analysis"
+                  ],
+                  "title": "Kind",
+                  "type": "string",
+                  "x-ui": {
+                    "hidden": true
+                  }
+                },
+                "ecosystem": {
+                  "anyOf": [
+                    {
+                      "enum": [
+                        "PyPI",
+                        "npm",
+                        "crates.io"
+                      ],
+                      "type": "string"
+                    },
+                    {
+                      "type": "null"
+                    }
+                  ],
+                  "title": "Ecosystem",
+                  "x-ui": {
+                    "hidden": true
+                  }
+                },
+                "sha": {
+                  "title": "Source commit",
+                  "type": "string",
+                  "x-ui": {
+                    "format": "code"
+                  }
+                },
+                "summary": {
+                  "$ref": "#/$defs/AgentIssueReport"
+                },
+                "approval": {
+                  "title": "Approval",
+                  "type": "string",
+                  "x-ui": {
+                    "hidden": true
+                  }
+                },
+                "issue_number": {
+                  "anyOf": [
+                    {
+                      "type": "integer"
+                    },
+                    {
+                      "type": "null"
+                    }
+                  ],
+                  "title": "Issue Number",
+                  "x-ui": {
+                    "hidden": true
+                  }
+                }
+              },
+              "required": [
+                "id",
+                "repo",
+                "kind",
+                "ecosystem",
+                "sha",
+                "summary",
+                "approval",
+                "issue_number"
+              ],
+              "title": "SecurityFinding",
+              "type": "object"
+            }
+          },
+          "properties": {
+            "inbox": {
+              "anyOf": [
+                {
+                  "type": "string"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "default": null,
+              "title": "Inbox"
+            },
+            "findings": {
+              "items": {
+                "$ref": "#/$defs/SecurityFinding"
+              },
+              "title": "Findings",
+              "type": "array"
+            }
+          },
+          "title": "SecurityFindingList",
+          "type": "object"
+        },
+        "long_running": false,
+        "danger": false,
+        "confirm": false,
+        "query": true
+      },
+      {
+        "id": "import-reports",
+        "title": "Import scanner reports",
+        "description": "Import Gitleaks, offline OSV-Scanner, and Semgrep results from the local inbox.",
+        "input_schema": {
+          "properties": {
+            "project_id": {
+              "title": "Project Id",
+              "type": "string",
+              "x-ui": {
+                "bind": "project",
+                "hidden": true
+              }
+            }
+          },
+          "required": [
+            "project_id"
+          ],
+          "title": "SecurityProjectRef",
+          "type": "object"
+        },
+        "output_schema": {
+          "description": "Output of an action that only reports success.",
+          "properties": {
+            "ok": {
+              "default": true,
+              "title": "Ok",
+              "type": "boolean"
+            },
+            "message": {
+              "anyOf": [
+                {
+                  "type": "string"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "default": null,
+              "title": "Message"
+            }
+          },
+          "title": "Done",
+          "type": "object"
+        },
+        "long_running": false,
+        "danger": false,
+        "confirm": false,
+        "query": false
+      }
+    ],
+    "events": []
+  },
+  {
     "id": "actions",
     "title": "Actions",
     "description": "Runs manifest custom actions with schema-validated params, and cleans build artifacts.",

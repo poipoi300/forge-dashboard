@@ -255,6 +255,22 @@ to their section.
   write is unresolved. At most three follow-up generations can descend
   from an issue. Created issues enter the lifecycle as `untrusted`,
   including when the GitHub credential belongs to the maintainer.
+- **Security report import is local and manual.** Quality shows the inbox
+  for each GitHub origin under the dashboard data directory. Supply one
+  UTF-8 JSON bundle with `repo` (the GitHub owner/name), `sha` (the full
+  source commit), and `gitleaks`, `osv`, and `semgrep` (the three tools'
+  parsed JSON outputs). Use Gitleaks with full redaction, OSV-Scanner in
+  offline mode against local advisory data, and Semgrep with Forge's pinned
+  local rules. Supply the bundle from a trusted local scan and restrict its
+  file permissions. The importer checks the claimed origin and source
+  commit and keeps the original bundle in the inbox.
+  Findings group secret and static analysis matches by scanner rule and
+  file, and dependency matches by ecosystem, pinned package version and
+  advisory group. Only opaque identities, safe categories, and repository
+  provenance enter storage. Review the generated issue summary and its
+  destination in Quality before approving a brokered write. Scheduled and
+  agent-branch scanning are tracked in
+  [issue #4](https://github.com/poipoi300/forge-dashboard/issues/4).
 - **Vouched pickup fails closed against post-vouch tampering.**
   `fetch_vouch_subject` reads issue/PR content, labels, timeline events
   (including PR commits and head/base mutations), GraphQL `userContentEdits`
