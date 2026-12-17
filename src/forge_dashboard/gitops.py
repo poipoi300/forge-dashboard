@@ -85,22 +85,23 @@ async def output(repo: Path, *args: str, timeout_s: float = 60, env: Mapping[str
 
 
 async def without_project_code(repo: Path, *, transport: bool = False) -> dict[str, str]:
-    """Git environment for handling an untrusted branch without starting hooks or content filters."""
+    """Git environment for handling an untrusted branch without starting hooks, filters, or diff and merge drivers."""
     env = tree.minimal_env(transport_env() if transport else None)
-    # Attributes can select any filter configured on this machine, including one in the user's Git config.
-    filters = await run(
+    # Attributes can select any driver configured on this machine, including one in the user's Git config. An empty
+    # filter is skipped; git refuses to run an empty diff or merge driver, so a command that would use one fails.
+    drivers = await run(
         repo,
         "config",
         "-z",
         "--name-only",
         "--get-regexp",
-        r"^filter\..*\.(clean|smudge|process|required)$",
+        r"^(filter\..*\.(clean|smudge|process|required)|diff\..*\.(command|textconv)|merge\..*\.driver)$",
         env=env,
         check=False,
     )
-    if filters.exit_code not in (0, 1):
-        raise GitError(f"could not enumerate Git filters: {failure_reason(filters)}")
-    config = {key: "false" if key.endswith(".required") else "" for key in filters.stdout.split("\0") if key}
+    if drivers.exit_code not in (0, 1):
+        raise GitError(f"could not enumerate Git drivers: {failure_reason(drivers)}")
+    config = {key: "false" if key.endswith(".required") else "" for key in drivers.stdout.split("\0") if key}
     config.update(
         {
             "core.hooksPath": os.devnull,

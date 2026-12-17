@@ -437,7 +437,8 @@ commits since.
   they need network access. A custom harness and all repository commands run
   offline with a fresh home and no host credentials.
   Use system tools and dependencies available from the worktree. Delegation
-  disables Git hooks and filters for its branch operations.
+  disables Git hooks, filters, and diff and merge drivers for its branch
+  operations.
 - **Built-ins:**
   - run checks;
   - run all commit gates (`pre-commit run --all-files`);

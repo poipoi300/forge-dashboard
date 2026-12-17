@@ -76,8 +76,9 @@ to their section.
   The built-in agent sends model requests through the dashboard to the Anthropic
   Messages API using `FORGE_DELEGATE_ANTHROPIC_API_KEY`. Repository subprocesses
   never receive that key. A custom harness runs entirely inside the offline
-  sandbox with the same filesystem limits. Git disables hooks and content
-  filters for the delegated checkout, commit, branch review, landing and push.
+  sandbox with the same filesystem limits. Git disables hooks, content
+  filters, and diff and merge drivers for the delegated checkout, commit,
+  branch review, landing and push.
 - **A start is active immediately.** `Supervisor.start` moves the service to
   `starting` before its task first runs, so a dependent waiting for readiness
   never mistakes a just-started provider for a stopped one.

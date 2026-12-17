@@ -1,6 +1,7 @@
 """Git parsing against real git output, and the git service on fixture repos."""
 
 import dataclasses
+import shlex
 from collections.abc import AsyncIterator, Callable
 from pathlib import Path
 
@@ -13,6 +14,7 @@ from forge_dashboard.core.paths import DataPaths
 from forge_dashboard.core.runtime import Runtime
 from forge_dashboard.core.service import ActionError, ProjectRef
 from forge_dashboard.domain import gitparse
+from forge_dashboard.process import tree
 from forge_dashboard.services.discovery import DiscoveryService, PathInput
 from forge_dashboard.services.git import (
     BranchInput,
@@ -128,6 +130,61 @@ async def test_merge_tree_predicts_conflicts_without_a_checkout(tmp_path: Path, 
     prediction = await gitops.merge_tree(repo, "main", "theirs")
     assert not prediction.clean and prediction.conflicted_files == ("shared.txt",)
     assert (repo / "shared.txt").read_text(encoding="utf-8") == "ours\n"
+
+
+async def test_untrusted_branch_env_runs_no_configured_diff_or_merge_driver(tmp_path: Path, git: Git) -> None:
+    # Attributes in an untrusted branch can select any driver configured on this machine (#78).
+    log = tmp_path / "drivers.log"
+    record = f">> {shlex.quote(log.as_posix())}"
+    repo = git.init(tmp_path / "repo")
+    git(repo, "config", "user.name", "Fixture Author")
+    git(repo, "config", "user.email", "author@example.com")
+    git(repo, "config", "diff.ext.command", f"echo ext {record}; true")
+    git(repo, "config", "diff.conv.textconv", f"echo textconv {record}; cat")
+    git(repo, "config", "merge.custom.driver", f"echo merge {record}; true")
+    (repo / ".gitattributes").write_text("a.txt diff=ext\nb.txt diff=conv\nc.txt merge=custom\n", encoding="utf-8")
+    for name in ("a.txt", "b.txt", "c.txt"):
+        (repo / name).write_text("1\n2\n3\n", encoding="utf-8")
+    git.commit_all(repo, "Base")
+    git(repo, "switch", "-q", "-c", "side")
+    for name in ("a.txt", "b.txt", "c.txt"):
+        (repo / name).write_text("side\n2\n3\n", encoding="utf-8")
+    git.commit_all(repo, "Side")
+    git(repo, "switch", "-q", "main")
+    (repo / "c.txt").write_text("1\n2\nmain\n", encoding="utf-8")
+    git.commit_all(repo, "Main")
+
+    async def drivers_run(*args: str, hardened: bool) -> set[str]:
+        log.unlink(missing_ok=True)
+        env = await gitops.without_project_code(repo) if hardened else tree.minimal_env()
+        await gitops.run(repo, *args, env=env, check=False)
+        return set(log.read_text(encoding="utf-8").split()) if log.exists() else set()
+
+    async def assert_only_unhardened_runs(args: tuple[str, ...], configured: set[str]) -> None:
+        assert await drivers_run(*args, hardened=True) == set(), args
+        assert await drivers_run(*args, hardened=False) == configured, args
+
+    for name in ("a.txt", "b.txt"):
+        (repo / name).write_text("1\n2\n3\nedit\n", encoding="utf-8")
+    await assert_only_unhardened_runs(("diff",), {"ext", "textconv"})
+    await assert_only_unhardened_runs(("log", "-p", "-1", "side"), {"textconv"})
+    await assert_only_unhardened_runs(("show", "side"), {"textconv"})
+    git(repo, "checkout", "--", "a.txt", "b.txt")
+    await assert_only_unhardened_runs(("merge-tree", "--write-tree", "main", "side"), {"merge"})
+    # Git refuses to run the blanked driver, so the hardened merge stops at a conflict.
+    assert await drivers_run("merge", "--no-edit", "side", hardened=True) == set()
+    assert git(repo, "diff", "--name-only", "--diff-filter=U") == "c.txt"
+    git(repo, "merge", "--abort")
+    assert await drivers_run("merge", "--no-edit", "side", hardened=False) == {"merge"}
+    assert git(repo, "rev-parse", "HEAD^2") == git(repo, "rev-parse", "side")
+
+
+async def test_untrusted_branch_env_refuses_a_config_it_cannot_read(tmp_path: Path, git: Git) -> None:
+    repo = git.init(tmp_path / "repo")
+    with (repo / ".git" / "config").open("a", encoding="utf-8") as config:
+        config.write("[core\n")
+    with pytest.raises(gitops.GitError, match=r"could not enumerate Git drivers: .*bad config line"):
+        await gitops.without_project_code(repo)
 
 
 @pytest.fixture
