@@ -7,7 +7,7 @@ exclude: '^\.venv/'
 
 repos:
   - repo: https://github.com/poipoi300/forge
-    rev: 361ab791b99ee0db5aad66bcdeea8667320a2d4d
+    rev: dd0750e59fa14f8566ff53741161346a1a9ad554
     hooks:
       - id: trailing-whitespace
       - id: end-of-file-fixer

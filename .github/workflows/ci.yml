@@ -42,7 +42,7 @@ jobs:
           if-no-files-found: error
   gates:
     needs: sandbox-coverage
-    uses: poipoi300/forge/.github/workflows/gates.yml@361ab791b99ee0db5aad66bcdeea8667320a2d4d
+    uses: poipoi300/forge/.github/workflows/gates.yml@dd0750e59fa14f8566ff53741161346a1a9ad554
     with:
       bun: true
       bun-dir: web
