@@ -343,6 +343,36 @@ to their section.
   the runner's probe) passes, and the Bun dev server on another loopback port
   keeps working. Binding another address requires naming it with
   `--allow-host`. `server.json` carries only the URL the CLI needs.
+- **Remote fleet inventory uses a separate read-only, authenticated listener.**
+  Opt-in `[snapshot]` settings in `<data_dir>/host.toml` (disabled by default;
+  raw `token` keys forbidden with `hide_input_in_errors=True`) run a dedicated
+  `FastAPI` app (`api/snapshot.py`, `docs_url=None`, `openapi_url=None`,
+  uvicorn `access_log=False`, `proxy_headers=False`, `lifespan="off"`) mounting
+  only `GET /api/fleet/snapshot`. It enforces `TrustedHostMiddleware` (no
+  wildcards; explicit `allowed_hosts` required for non-loopback binds), rejects
+  any `Origin` header (`403`), requires a single `Authorization: Bearer` token
+  verified in constant time over UTF-8 bytes (`401` + `WWW-Authenticate: Bearer`),
+  rejects WebSockets, query strings, and non-`GET` methods, and emits
+  `Cache-Control: no-store` and `X-Content-Type-Options: nosniff`. The bearer
+  token is supplied only via `FORGE_DASHBOARD_SNAPSHOT_TOKEN`,
+  `FORGE_DASHBOARD_SNAPSHOT_TOKEN_FILE`, or `snapshot.token_file` (owner-only
+  regular file on POSIX), stripped from every child subprocess environment (and
+  forwarded by the runner only to `api`), and popped from `os.environ` after
+  loading. Enabling the listener automatically reserves `snapshot.port` against
+  dynamic project-service allocation. `domain/fleet_snapshot.py` projects a
+  bounded v1 snapshot (`FleetSnapshot`) with credential-free canonical Git
+  origins (`<host>/<path>`), active bound service ports (`running`/`external`
+  only), gate summaries, and deployment probe state while omitting local
+  filesystem paths, notes, configs, and logs. Plaintext HTTP bearer auth is
+  intended only over an encrypted/trusted network (such as WireGuard/Tailscale)
+  or behind a local TLS reverse proxy.
+- **Deployment health probes do not follow redirects by default.**
+  `DeploymentHealth.follow_redirects` defaults to `false`, so a deployment
+  behind SSO/forward-auth that returns `302` to a `200` login page is reported
+  as `down` unless `follow_redirects = true` is explicitly opted into in
+  `[[deployments]]`. Probes disable environment trust (`trust_env=False`),
+  clear cookies between targets, stream headers without buffering unbounded
+  bodies, and redact credentials from stored error strings.
 - **Issue-driven agent runs get project tools, not a shell.** Delegated
   issues and dependency updates read text anyone can write, so those runs may
   edit files and run the project's own `uv`, `bun`, and `cargo` commands,

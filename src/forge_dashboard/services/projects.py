@@ -375,6 +375,12 @@ class ProjectsService(Service[ProjectsConfig, ProjectsState]):
     def summary(self, project_id: str) -> ProjectSummary:
         return rules.compose_summary(self._facts[self.record(project_id).id])
 
+    def all_summaries(self) -> tuple[list[ProjectSummary], frozenset[str]]:
+        """Every discovered project's summary (hidden ones included) and the set of hidden project ids."""
+        hidden_ids = frozenset(pid for pid, settings in self._settings.items() if settings.hidden)
+        summaries = [rules.compose_summary(facts) for facts in self._facts.values()]
+        return summaries, hidden_ids
+
     def settings(self, project_id: str) -> ProjectSettings:
         return self._settings.get(project_id, ProjectSettings())
 
