@@ -7,7 +7,9 @@ repository goes through this module.
 
 Platform behaviour: where the platform has `O_NOFOLLOW` (POSIX), opening a
 symlink fails in the kernel, which closes the window between checking and
-opening. Where it does not (Windows), the open is bracketed instead: a
+opening. Where it does not (Windows), new writes use `CreateFileW` with
+`CREATE_NEW` and `FILE_FLAG_OPEN_REPARSE_POINT` so a swapped-in dangling symlink
+never creates an external file, and existing opens are bracketed instead: a
 `is_symlink()` check immediately before it and an identity check of the opened
 descriptor against `lstat` immediately after it, so a link swapped in during the
 open is still refused. Writes never truncate before that verification.
@@ -15,10 +17,16 @@ open is still refused. Writes never truncate before that verification.
 
 from __future__ import annotations
 
+import ctypes
 import errno
 import os
 import stat
+import sys
+from collections.abc import Callable
+from dataclasses import dataclass
+from functools import lru_cache
 from pathlib import Path
+from typing import Any
 
 # Where the platform has it, opening a symlink fails instead of following it, closing the check-then-open race.
 NOFOLLOW = getattr(os, "O_NOFOLLOW", 0)
@@ -26,6 +34,16 @@ NOFOLLOW = getattr(os, "O_NOFOLLOW", 0)
 NONBLOCK = getattr(os, "O_NONBLOCK", 0)
 # What `open(O_NOFOLLOW)` reports for a symlink: ELOOP on Linux and macOS, EMLINK on FreeBSD.
 _SYMLINK_ERRNOS = frozenset(code for code in (errno.ELOOP, getattr(errno, "EMLINK", None)) if code is not None)
+# Win32 CreateFileW flags so exclusive file creation refuses symlinks instead of creating dangling targets.
+_WIN_GENERIC_WRITE = 0x40000000
+_WIN_FILE_READ_ATTRIBUTES = 0x00000080
+_WIN_FILE_SHARE_ALL = 0x00000001 | 0x00000002 | 0x00000004
+_WIN_CREATE_NEW = 1
+_WIN_FILE_ATTRIBUTE_NORMAL = 0x00000080
+_WIN_FILE_FLAG_OPEN_REPARSE_POINT = 0x00200000
+_WIN_INVALID_HANDLE_VALUE = ctypes.c_void_p(-1).value
+_WIN_O_BINARY = getattr(os, "O_BINARY", 0)
+_WIN_O_NOINHERIT = getattr(os, "O_NOINHERIT", 0)
 
 
 class SymlinkRefused(Exception):
@@ -142,16 +160,98 @@ def read_text(path: Path, *, errors: str = "strict") -> str | None:
         return handle.read()
 
 
+@dataclass(frozen=True)
+class _Win32CreateAPI:
+    create_file: Callable[[str, int, int, None, int, int, None], int | None]
+    open_osfhandle: Callable[[int, int], int]
+    close_handle: Callable[[int], int]
+    get_last_error: Callable[[], int]
+    win_error: Callable[[int], OSError]
+
+
+def _bind_win32_create_api(
+    kernel32: Any,
+    open_osfhandle: Callable[[int, int], int],
+    get_last_error: Callable[[], int],
+    win_error: Callable[[int], OSError],
+) -> _Win32CreateAPI:
+    kernel32.CreateFileW.argtypes = (
+        ctypes.c_wchar_p,
+        ctypes.c_uint32,
+        ctypes.c_uint32,
+        ctypes.c_void_p,
+        ctypes.c_uint32,
+        ctypes.c_uint32,
+        ctypes.c_void_p,
+    )
+    kernel32.CreateFileW.restype = ctypes.c_void_p
+    kernel32.CloseHandle.argtypes = (ctypes.c_void_p,)
+    kernel32.CloseHandle.restype = ctypes.c_int
+    return _Win32CreateAPI(
+        create_file=kernel32.CreateFileW,
+        open_osfhandle=open_osfhandle,
+        close_handle=kernel32.CloseHandle,
+        get_last_error=get_last_error,
+        win_error=win_error,
+    )
+
+
+@lru_cache(maxsize=1)
+def _win32_create_api() -> _Win32CreateAPI:
+    if sys.platform != "win32":
+        raise RuntimeError("Win32 CreateFileW is only available on Windows")
+    import msvcrt
+
+    return _bind_win32_create_api(
+        ctypes.WinDLL("kernel32", use_last_error=True),
+        msvcrt.open_osfhandle,
+        ctypes.get_last_error,
+        ctypes.WinError,
+    )
+
+
+def _win32_create_new_no_follow(path: Path, api: _Win32CreateAPI | None = None) -> int:
+    """Create a new regular file on Windows without following a reparse point at the final component."""
+    win32 = api or _win32_create_api()
+    handle = win32.create_file(
+        os.fspath(path),
+        _WIN_GENERIC_WRITE | _WIN_FILE_READ_ATTRIBUTES,
+        _WIN_FILE_SHARE_ALL,
+        None,
+        _WIN_CREATE_NEW,
+        _WIN_FILE_ATTRIBUTE_NORMAL | _WIN_FILE_FLAG_OPEN_REPARSE_POINT,
+        None,
+    )
+    if handle is None or handle == _WIN_INVALID_HANDLE_VALUE:
+        raise win32.win_error(win32.get_last_error())
+    try:
+        return win32.open_osfhandle(handle, _WIN_O_BINARY | _WIN_O_NOINHERIT)
+    except BaseException:
+        win32.close_handle(handle)
+        raise
+
+
+def _create_new_no_follow(path: Path) -> int:
+    """Atomically create a new regular file without following a symlink (dangling ones included)."""
+    if sys.platform == "win32":
+        return _win32_create_new_no_follow(path)
+    return os.open(path, os.O_WRONLY | os.O_CREAT | os.O_EXCL | NONBLOCK, 0o666)
+
+
 def _open_for_write(path: Path) -> int:
     if NOFOLLOW:
         return _open_no_follow(path, os.O_WRONLY | os.O_CREAT | NONBLOCK)
     if path.is_symlink():
         raise SymlinkRefused(path)
-    # Without O_NOFOLLOW, try O_CREAT|O_EXCL first so a swapped-in dangling symlink never creates an external target.
+    # Without O_NOFOLLOW, try exclusive creation first so a swapped dangling symlink cannot create an external target.
     try:
-        return os.open(path, os.O_WRONLY | os.O_CREAT | os.O_EXCL | NONBLOCK, 0o666)
+        return _create_new_no_follow(path)
     except FileExistsError:
         pass
+    except OSError as error:
+        if path.is_symlink():
+            raise SymlinkRefused(path) from error
+        raise
     return _open_no_follow(path, os.O_WRONLY | NONBLOCK)
 
 
