@@ -30,7 +30,7 @@ from forge_dashboard.domain.agent_sessions import (
     t3_sessions_for_project,
 )
 from forge_dashboard.domain.claude_sessions import encode_project_path
-from forge_dashboard.domain.session_models import one_line_prompt
+from forge_dashboard.domain.session_models import MAX_PROMPT_CHARS, one_line_prompt
 from forge_dashboard.process.ports import path_is_within
 
 
@@ -687,6 +687,18 @@ def test_only_agent_sessions_scans_agent_processes_and_providers_declares_provid
         assert not hasattr(claude_sessions, removed)
     assert AgentSession.__name__ == "AgentSession"
     assert one_line_prompt("   \n\t  ") is None
+
+
+def test_session_prompts_never_show_secrets(tmp_path: Path, project: Path) -> None:
+    token = "ghp_" + "A1b2C3d4E5f6G7h8I9j0"
+    codex_dir = tmp_path / "codex" / "sessions"
+    prompt = f"Use token {token} and password=hunter2hunter2 to push"
+    _write_codex_rollout(codex_dir / "2026" / "11" / "20" / "rollout-s.jsonl", "cx-s", project, prompt)
+    [found] = codex_sessions_for_project(codex_dir, project, index=AgentSessionIndex())
+    assert found.first_prompt == "Use token [REDACTED] and password=[REDACTED] to push"
+    # Redaction runs before truncation, so a secret cut at the limit leaves no prefix behind.
+    straddling = one_line_prompt("x" * (MAX_PROMPT_CHARS - 10) + " " + token)
+    assert straddling is not None and "ghp_" not in straddling and len(straddling) == MAX_PROMPT_CHARS
 
 
 def test_sqlite_insight_reads_closed_and_active_wal_without_copying_db(

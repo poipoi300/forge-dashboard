@@ -5,6 +5,7 @@ from __future__ import annotations
 from pydantic import BaseModel, Field
 
 from forge_dashboard.core.ui import ui
+from forge_dashboard.domain.harness import redact_text
 from forge_dashboard.domain.providers import SessionProvider
 
 MAX_PROMPT_CHARS = 200
@@ -25,10 +26,14 @@ class AgentSession(BaseModel):
 
 
 def one_line_prompt(text: str) -> str | None:
-    """First non-empty line of `text`, whitespace-collapsed and truncated to `MAX_PROMPT_CHARS`."""
+    """First non-empty line of `text`, whitespace-collapsed, redacted, and truncated to `MAX_PROMPT_CHARS`.
+
+    Prompts are typed by people and often carry tokens or passwords; the session list is shown in the WebUI
+    and sent over the API, so secrets are redacted before truncation can cut one in half and hide it.
+    """
     for line in text.splitlines():
         if line.strip():
-            collapsed = " ".join(line.split())
+            collapsed = redact_text(" ".join(line.split()))
             return collapsed if len(collapsed) <= MAX_PROMPT_CHARS else collapsed[: MAX_PROMPT_CHARS - 1] + "…"
     return None
 

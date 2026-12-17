@@ -689,6 +689,19 @@ def test_redaction_keeps_an_agent_issue_report_parseable(body: str) -> None:
     assert parsed is not None and "[REDACTED]" in parsed.body
 
 
+def test_custom_transcripts_read_as_redacted_stream_json() -> None:
+    records: list[dict[str, JsonValue]] = [
+        {"type": "assistant", "message": {"content": [{"type": "text", "text": "token ghp_A1b2C3d4E5f6G7h8I9j0"}]}},
+        {"type": "result", "is_error": False, "result": "Done", "total_cost_usd": 0.5},
+    ]
+    custom, claude = TranscriptNormalizer("custom"), TranscriptNormalizer("claude")
+    normalized = [line for record in records for line in custom.feed(record)] + custom.finish()
+    assert normalized == [line for record in records for line in claude.feed(record)] + claude.finish()
+    assert "ghp_" not in json.dumps(normalized)
+    result = harness.result_of(normalized[-1])
+    assert result.result == "Done" and not result.is_error
+
+
 def test_claude_branch_review_disables_tools_and_session_persistence() -> None:
     argv, stdin = harness.subscription_command("claude", "claude", RunKinds().review, "diff", "/p", review=True)
     assert argv[argv.index("--tools") + 1] == ""
