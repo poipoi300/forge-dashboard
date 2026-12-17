@@ -192,6 +192,18 @@ class GitHubIssueList(BaseModel):
     truncated: bool = Field(False, json_schema_extra=ui(help="More issues match than were listed."))
 
 
+class GitHubDuplicateGroup(BaseModel):
+    canonical: int = Field(description="Oldest matching issue observed in the scan.")
+    duplicates: list[int]
+
+
+class GitHubDuplicateGroups(BaseModel):
+    repo: str
+    groups: list[GitHubDuplicateGroup]
+    incomplete: str | None = Field(description="Why the scan stopped before the end of the issue listing.")
+    stale: bool = Field(description="The scan detected inconsistent page or repository data.")
+
+
 class GitHubComment(BaseModel):
     id: int = Field(json_schema_extra=ui(hidden=True))
     author: str | None = None

@@ -9,12 +9,13 @@ reads keep the rate-limit gate and failures easy to reason about.
 from __future__ import annotations
 
 from dataclasses import dataclass
+from itertools import pairwise
 from typing import Literal
 
-from pydantic import JsonValue
+from pydantic import AwareDatetime, JsonValue
 
 from forge_dashboard.domain.vouch import ContentEdit, PullReview, TimelineEvent, VouchComment, VouchSubject
-from forge_dashboard.github.client import GitHubClient, NotFoundError
+from forge_dashboard.github.client import GitHubClient, GitHubError, NotFoundError, RateLimitedError
 from forge_dashboard.github.facts import (
     ChecksState,
     checks_from_check_runs,
@@ -47,6 +48,8 @@ PULL_SAMPLE = 30
 PULL_PAGES = 3
 # Pages of open issues (pull requests included) sampled for labels and the newest title.
 ISSUE_SAMPLE_PAGES = 2
+ISSUE_MIRROR_PAGES = 5
+ISSUE_MIRROR_PAGE_SIZE = 100
 _GRAPHQL_PULL_STATES: dict[PullState, list[JsonValue]] = {
     "open": ["OPEN"],
     "closed": ["CLOSED", "MERGED"],
@@ -101,6 +104,77 @@ class RepoSnapshot:
     latest_runs: list[RunPayload]
     milestone: MilestonePayload | None
     pending_agent_issues: frozenset[int] = frozenset()
+
+
+@dataclass(frozen=True)
+class IssueMirror:
+    """An advisory scan of one repository, with coverage and observed drift reported separately."""
+
+    repo: str
+    issues: list[IssuePayload]
+    incomplete: str | None = None
+    stale: bool = False
+
+
+class _MirrorIssuePayload(IssuePayload):
+    created_at: AwareDatetime
+    updated_at: AwareDatetime
+    closed_at: AwareDatetime | None = None
+
+
+async def fetch_issue_mirror(client: GitHubClient, slug: str) -> IssueMirror:
+    """Read recently updated issues first, with overlapping boundaries to detect offset shifts."""
+    path = f"/repos/{slug}/issues"
+    seen: dict[int, IssuePayload] = {}
+    seen_numbers: set[int] = set()
+    conflicts: set[int] = set()
+    previous: list[_MirrorIssuePayload] = []
+    stale = False
+    incomplete: str | None = "Issue scan reached its page limit."
+    for page in range(1, ISSUE_MIRROR_PAGES + 1):
+        # Offsets are (page - 1) * per_page. Shrinking each page by one
+        # overlaps the previous page by page - 1 rows, inside the same request cap.
+        overlap = page - 1
+        size = ISSUE_MIRROR_PAGE_SIZE - overlap
+        try:
+            batch = await client.get_models(
+                path,
+                _MirrorIssuePayload,
+                {"state": "all", "sort": "updated", "direction": "desc", "per_page": size, "page": page},
+                essential=True,
+            )
+        except GitHubError as error:
+            denied = 400 <= error.status < 500 and error.status != 408 and not isinstance(error, RateLimitedError)
+            if page == 1 or denied:
+                raise
+            incomplete = f"Issue scan was interrupted on page {page}."
+            break
+        if overlap and previous[-overlap:] != batch[:overlap]:
+            stale = True
+        if any(earlier.updated_at < later.updated_at for earlier, later in pairwise(batch)):
+            stale = True
+        for index, item in enumerate(batch):
+            if index >= overlap and item.number in seen_numbers:
+                stale = True
+            seen_numbers.add(item.number)
+            if item.is_pull_request:
+                if item.number <= 0 or item.html_url.lower() != f"https://github.com/{slug.lower()}/pull/{item.number}":
+                    stale = True
+                continue
+            if not item.matches_link(slug, item.number):
+                stale = True
+                continue
+            if item.number in seen:
+                if seen[item.number] != item:
+                    conflicts.add(item.number)
+                    stale = True
+            else:
+                seen[item.number] = item
+        if len(batch) < size:
+            incomplete = None
+            break
+        previous = batch
+    return IssueMirror(slug, [seen[number] for number in sorted(seen.keys() - conflicts)], incomplete, stale)
 
 
 async def take_snapshot(

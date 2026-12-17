@@ -11,9 +11,11 @@ import threading
 import time
 from collections.abc import AsyncIterator, Awaitable, Callable
 from contextlib import aclosing, asynccontextmanager, suppress
+from dataclasses import replace
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
 from typing import Literal, cast
+from unittest.mock import AsyncMock, MagicMock
 
 import httpx
 import psutil
@@ -43,7 +45,7 @@ from forge_dashboard.domain.issue_lifecycle import CouncilProposal, IssueGenerat
 from forge_dashboard.domain.vouch import ContentEdit, TimelineEvent, VouchSubject
 from forge_dashboard.github.auth import AuthSource, GitHubAuth
 from forge_dashboard.github.client import GitHubClient
-from forge_dashboard.github.fetch import RepoSnapshot
+from forge_dashboard.github.fetch import IssueMirror, RepoSnapshot
 from forge_dashboard.github.models import IssueRef
 from forge_dashboard.github.payloads import IssuePayload, RepoPayload
 from forge_dashboard.process import sandbox, tree
@@ -208,16 +210,19 @@ class FakeGitHub:
             timeline=self.timeline,
         )
 
-    async def council_candidates(self, project_id: str, repo: str) -> list[IssuePayload]:
-        return [
+    async def issue_mirror(self, project_id: str, repo: str | None = None) -> IssueMirror:
+        if repo is not None and repo != self.repo:
+            raise ActionError("origin changed", 409)
+        issues = [
             IssuePayload.model_validate(
                 {
                     **issue.model_dump(exclude={"comments"}),
-                    "html_url": f"https://github.com/{repo}/issues/{issue.number}",
+                    "html_url": f"https://github.com/{self.repo}/issues/{issue.number}",
                 }
             )
             for issue in self.other_issues.values()
         ]
+        return IssueMirror(self.repo, issues)
 
     async def publish_council_proposal(
         self,
@@ -2374,6 +2379,53 @@ async def test_council_duplicate_approval_stays_on_the_source(
     assert lifecycle.proposal.model_dump() == proposal.model_dump()
 
 
+@pytest.mark.parametrize("target", [9, 10])
+async def test_council_reports_an_incomplete_stale_scan_and_shortlists_only_likely_duplicates(
+    agents_env: AgentsEnv, make_project: Callable[..., Path], monkeypatch: pytest.MonkeyPatch, target: int
+) -> None:
+    agents, _, _, _, github, _ = agents_env
+    _, issue = await github.issue_snapshot("alpha", 7)
+    github.other_issues[9] = issue.model_copy(update={"number": 9, "node_id": "I_9"})
+    github.other_issues[10] = issue.model_copy(
+        update={"number": 10, "node_id": "I_10", "title": "Greeting settings", "body": "Greeting"}
+    )
+    mirror = await github.issue_mirror("alpha", github.repo)
+    incomplete = "Issue scan was interrupted on page 2."
+
+    async def partial_mirror(project_id: str, repo: str | None = None) -> IssueMirror:
+        return replace(mirror, incomplete=incomplete, stale=True)
+
+    monkeypatch.setattr(github, "issue_mirror", partial_mirror)
+    proposal = CouncilProposal(
+        summary="Same greeting error",
+        disposition="close",
+        comment="Both reports identify the missing greeting.",
+        duplicate_of=target,
+        evidence="Same symptom in both reports.",
+    )
+    calls = AsyncMock(side_effect=["Independent findings", "Independent findings", proposal.model_dump_json()])
+    monkeypatch.setattr(agents.council, "_call", calls)
+    monkeypatch.setattr(agents.council, "_current", AsyncMock(return_value=issue))
+    monkeypatch.setattr("forge_dashboard.services.issue_council._repo_excerpts", AsyncMock(return_value=""))
+    context = MagicMock(spec=JobContext, job_id="fixture")
+    record = ProjectRecord("alpha", make_project("Alpha"), "managed", None, (), True, True)
+    ref = IssueGeneration(repo=github.repo, number=7, generation=1)
+
+    if target == 9:
+        assert await agents.council._investigate(record, ref, sandbox.Sandbox("unused"), context) == proposal
+    else:
+        with pytest.raises(ActionError, match="must be one of the supplied candidates"):
+            await agents.council._investigate(record, ref, sandbox.Sandbox("unused"), context)
+    assert not github.proposal_writes
+    assert calls.await_count == 3
+    for call in calls.await_args_list:
+        prompt = call.args[-1]
+        assert f'"candidate_scan": {{"incomplete": "{incomplete}", "stale": true}}' in prompt
+        assert '"candidate_issues": [{"number": 9,' in prompt and '"number": 10' not in prompt
+    context.log.assert_any_call(f"Council candidates: {incomplete}")
+    context.log.assert_any_call("Council candidates: GitHub returned inconsistent issue pages.")
+
+
 @pytest.mark.parametrize("mode", ["self", "old", "dissimilar", "changed"])
 async def test_council_rejects_unverified_duplicates(
     council_env: tuple[AgentsEnv, list[tuple[str, str]]], monkeypatch: pytest.MonkeyPatch, mode: str
@@ -2383,6 +2435,9 @@ async def test_council_rejects_unverified_duplicates(
     _, issue = await github.issue_snapshot("alpha", 7)
     target = 7 if mode == "self" else 9
     candidate = issue.model_copy(update={"number": 9, "node_id": "I_9"})
+    github.other_issues[9] = candidate
+    mirror = await github.issue_mirror("alpha", github.repo)
+    monkeypatch.setattr(github, "issue_mirror", AsyncMock(return_value=mirror))
     if mode == "old":
         candidate = candidate.model_copy(
             update={"state": "closed", "closed_at": datetime.now(UTC) - timedelta(days=31)}

@@ -1083,6 +1083,26 @@ export interface paths {
         patch?: never;
         trace?: never;
     };
+    "/api/services/github/actions/duplicate-groups": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        /**
+         * Likely duplicate issues
+         * @description Suggest groups of similar reports from the project's issue listing.
+         */
+        post: operations["github_duplicate_groups"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
     "/api/services/github/actions/issue": {
         parameters: {
             query?: never;
@@ -5618,6 +5638,33 @@ export interface components {
             environments: components["schemas"]["GitHubEnvironment"][];
             /** Deployments */
             deployments: components["schemas"]["GitHubDeployment"][];
+        };
+        /** GitHubDuplicateGroup */
+        GitHubDuplicateGroup: {
+            /**
+             * Canonical
+             * @description Oldest matching issue observed in the scan.
+             */
+            canonical: number;
+            /** Duplicates */
+            duplicates: number[];
+        };
+        /** GitHubDuplicateGroups */
+        GitHubDuplicateGroups: {
+            /** Repo */
+            repo: string;
+            /** Groups */
+            groups: components["schemas"]["GitHubDuplicateGroup"][];
+            /**
+             * Incomplete
+             * @description Why the scan stopped before the end of the issue listing.
+             */
+            incomplete: string | null;
+            /**
+             * Stale
+             * @description The scan detected inconsistent page or repository data.
+             */
+            stale: boolean;
         };
         /** GitHubEnvironment */
         GitHubEnvironment: {
@@ -10644,6 +10691,39 @@ export interface operations {
                 };
                 content: {
                     "application/json": components["schemas"]["GitHubDeploymentList"];
+                };
+            };
+            /** @description Validation Error */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["HTTPValidationError"];
+                };
+            };
+        };
+    };
+    github_duplicate_groups: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["ProjectRef"];
+            };
+        };
+        responses: {
+            /** @description Successful Response */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["GitHubDuplicateGroups"];
                 };
             };
             /** @description Validation Error */

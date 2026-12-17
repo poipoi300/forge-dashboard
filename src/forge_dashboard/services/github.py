@@ -26,6 +26,7 @@ from forge_dashboard.core.service import ActionError, Done, NoInput, ProjectRef,
 from forge_dashboard.core.tasks import BackgroundTasks, repeat
 from forge_dashboard.core.ui import ui
 from forge_dashboard.domain.agent_issue import AgentIssueReport
+from forge_dashboard.domain.council import likely_duplicate_groups
 from forge_dashboard.domain.issue_lifecycle import IssueGeneration
 from forge_dashboard.domain.summary import CiFacts, GitHubLink, IssueFacts
 from forge_dashboard.domain.vouch import VouchSubject
@@ -48,7 +49,9 @@ from forge_dashboard.github.client import (
 )
 from forge_dashboard.github.facts import ci_facts, has_active_run, issue_facts, run_verdict
 from forge_dashboard.github.fetch import (
+    IssueMirror,
     RepoSnapshot,
+    fetch_issue_mirror,
     fetch_pulls,
     fetch_vouch_subject,
     find_milestone,
@@ -63,6 +66,8 @@ from forge_dashboard.github.models import (
     GitHubComment,
     GitHubDeployment,
     GitHubDeploymentList,
+    GitHubDuplicateGroup,
+    GitHubDuplicateGroups,
     GitHubEnvironment,
     GitHubIssue,
     GitHubIssueDetail,
@@ -418,16 +423,11 @@ class GitHubService(Service[GitHubConfig, GitHubState], ProjectListener):
         with self._github_errors():
             return slug.lower(), await fetch_vouch_subject(api, slug, number, essential=essential)
 
-    async def council_candidates(self, project_id: str, repo: str) -> list[IssuePayload]:
-        """Return the most recently updated issues for local duplicate ranking."""
+    async def issue_mirror(self, project_id: str, repo: str | None = None) -> IssueMirror:
+        """Read a bounded issue listing from the project's verified origin."""
         api, slug = await self._verified_reader(project_id, repo)
         with self._github_errors():
-            return await api.get_models(
-                f"/repos/{slug}/issues",
-                IssuePayload,
-                {"state": "all", "sort": "updated", "per_page": 100},
-                essential=True,
-            )
+            return await fetch_issue_mirror(api, slug)
 
     async def publish_council_proposal(
         self,
@@ -833,6 +833,20 @@ class GitHubService(Service[GitHubConfig, GitHubState], ProjectListener):
         issues = [GitHubIssue.from_payload(item) for item in page.items if not item.is_pull_request]
         return GitHubIssueList(
             repo=slug, issues=issues[: request.limit], truncated=page.more_available or len(issues) > request.limit
+        )
+
+    @action(title="Likely duplicate issues", query=True)
+    async def duplicate_groups(self, request: ProjectRef) -> GitHubDuplicateGroups:
+        """Suggest groups of similar reports from the project's issue listing."""
+        mirror = await self.issue_mirror(request.project_id)
+        return GitHubDuplicateGroups(
+            repo=mirror.repo,
+            groups=[
+                GitHubDuplicateGroup(canonical=canonical, duplicates=duplicates)
+                for canonical, *duplicates in likely_duplicate_groups(mirror.issues)
+            ],
+            incomplete=mirror.incomplete,
+            stale=mirror.stale,
         )
 
     @action(title="Issue", query=True)

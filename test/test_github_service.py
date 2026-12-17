@@ -39,6 +39,7 @@ from forge_dashboard.github.facts import (
     combine_checks,
     top_labels,
 )
+from forge_dashboard.github.fetch import ISSUE_MIRROR_PAGES
 from forge_dashboard.github.models import (
     CloseIssueInput,
     CommentInput,
@@ -131,7 +132,7 @@ def issue_json(
         "state": state,
         "body": body,
         "user": {"login": "monalisa", "id": 123},
-        "html_url": f"{REPO_URL}/issues/{number}",
+        "html_url": f"{REPO_URL}/{'pull' if pull_request else 'issues'}/{number}",
         "labels": [{"name": label, "color": "ededed"} for label in labels],
         "assignees": [{"login": login} for login in assignees],
         "milestone": {"number": 3, "title": milestone, "state": "open", "open_issues": 1, "closed_issues": 2}
@@ -1626,6 +1627,7 @@ def test_every_action_is_declared_with_the_right_flags() -> None:
     assert {action_id for action_id, meta in specs.items() if meta.query} == {
         "repo",
         "issues",
+        "duplicate-groups",
         "issue",
         "pulls",
         "runs",
@@ -1847,8 +1849,10 @@ def test_the_service_is_served_over_http_with_typed_models(
     path = make_project("Hello", manifest=None)
     git(path, "remote", "add", "origin", f"{REPO_URL}.git")
     record = ProjectRecord("hello", path, "managed", None, (), False, True)
+    router.get(f"{REPO_PATH.lower()}/issues").respond(200, json=[])
     with TestClient(create_app(runtime), base_url="http://127.0.0.1") as client:
         assert client.portal is not None
+        projects._records[record.id] = record
         client.portal.call(service.project_upserted, record)
         descriptor = {d["id"]: d for d in client.get("/api/services").json()}["github"]
         assert {a["id"] for a in descriptor["actions"] if a["confirm"]} == {
@@ -1875,12 +1879,257 @@ def test_the_service_is_served_over_http_with_typed_models(
         }
         unknown = client.post("/api/services/github/actions/issues", json={"project_id": "ghost"})
         assert (unknown.status_code, unknown.json()) == (404, {"detail": "no project 'ghost'"})
+        duplicates = client.post("/api/services/github/actions/duplicate-groups", json={"project_id": "hello"})
+        assert duplicates.status_code == 200
+        assert duplicates.json() == {"repo": SLUG.lower(), "groups": [], "incomplete": None, "stale": False}
         assert client.post("/api/services/github/actions/save-token", json={"token": ""}).status_code == 422
         saved = client.post("/api/services/github/actions/save-token", json={"token": SECRET})
         assert saved.status_code == 200 and SECRET not in saved.text
         state = client.get("/api/services/github/state").json()["state"]
         assert (state["authenticated"], state["auth_source"]) == (True, "keyring") and SECRET not in json.dumps(state)
         assert "SaveTokenInput" in client.get("/openapi.json").json()["components"]["schemas"]
+
+
+@pytest.mark.parametrize("reordered", [False, True])
+@pytest.mark.parametrize(("canonical_number", "other_number", "canonical_age"), [(100, 101, 600), (101, 100, 700)])
+async def test_duplicate_groups_keep_the_older_match_across_pages_without_tracker_writes(
+    harness: Harness,
+    hello: ProjectRecord,
+    router: respx.MockRouter,
+    reordered: bool,
+    canonical_number: int,
+    other_number: int,
+    canonical_age: int,
+) -> None:
+    harness.projects._records[hello.id] = hello
+    title = "Export drops the final worksheet"
+    reports = [
+        {
+            **issue_json(1, title, created_ago=32 * 86400, state="closed"),
+            "closed_at": stamp(31 * 86400),
+            "updated_at": stamp(100),
+        },
+        *({**issue_json(number, f"Component{number}"), "updated_at": stamp(100)} for number in range(2, 99)),
+        {**issue_json(102, title, created_ago=500, pull_request=True), "updated_at": stamp(100)},
+        {**issue_json(other_number, title, created_ago=600), "updated_at": stamp(100)},
+        {**issue_json(103, "Export destination forgets permissions"), "updated_at": stamp(100)},
+        {**issue_json(canonical_number, title, created_ago=canonical_age), "updated_at": stamp(canonical_age)},
+    ]
+    if reordered:
+        # The two tied rows can be returned in either order across the page boundary.
+        reports[99], reports[100] = reports[100], reports[99]
+
+    def page(request: httpx.Request) -> httpx.Response:
+        params = request.url.params
+        assert (params["state"], params["sort"], params["direction"]) == ("all", "updated", "desc")
+        size = int(params["per_page"])
+        offset = (int(params["page"]) - 1) * size
+        return httpx.Response(200, json=reports[offset : offset + size])
+
+    route = router.get(f"{REPO_PATH.lower()}/issues").mock(side_effect=page)
+    result = await harness.github.duplicate_groups(ProjectRef(project_id=hello.id))
+    assert result.model_dump() == {
+        "repo": SLUG.lower(),
+        "groups": [{"canonical": canonical_number, "duplicates": [other_number]}],
+        "incomplete": None,
+        "stale": False,
+    }
+    assert [call.request.url.params["page"] for call in route.calls] == ["1", "2"]
+    assert len(router.calls) == 2 and all(call.request.method == "GET" for call in router.calls)
+    assert await harness.runtime.db.fetch_one("SELECT intent FROM remote_write_audit") is None
+
+
+async def test_council_reads_matching_issues_beyond_its_old_one_page_sample(
+    harness: Harness, hello: ProjectRecord, router: respx.MockRouter
+) -> None:
+    harness.projects._records[hello.id] = hello
+    path = f"{REPO_PATH.lower()}/issues"
+    reports = [
+        *(issue_json(number, f"Component{number}", created_ago=number, pull_request=True) for number in range(1, 101)),
+        issue_json(101, "Export drops the final worksheet", created_ago=300),
+    ]
+
+    def page(request: httpx.Request) -> httpx.Response:
+        params = request.url.params
+        size = int(params["per_page"])
+        offset = (int(params.get("page", "1")) - 1) * size
+        return httpx.Response(200, json=reports[offset : offset + size])
+
+    route = router.get(path).mock(side_effect=page)
+    mirror = await harness.github.issue_mirror(hello.id, SLUG.lower())
+    assert route.call_count == 2
+    assert [issue.number for issue in mirror.issues] == [101]
+    assert not mirror.stale and mirror.incomplete is None
+
+
+async def test_a_revalidated_page_can_reveal_a_shift_after_an_issue_disappears(
+    harness: Harness, hello: ProjectRecord, router: respx.MockRouter
+) -> None:
+    harness.projects._records[hello.id] = hello
+    rows = [issue_json(number, f"Component{number}", created_ago=number) for number in range(1, 105)]
+    removed = False
+
+    def page(request: httpx.Request) -> httpx.Response:
+        params = request.url.params
+        number, size = int(params["page"]), int(params["per_page"])
+        if removed and number == 1:
+            # The deletion happens between revalidating this page and reading the next.
+            assert request.headers["If-None-Match"] == '"page-1"'
+            return httpx.Response(304)
+        if removed:
+            assert request.headers["If-None-Match"] == '"page-2"'
+        visible = rows[1:] if removed else rows
+        offset = (number - 1) * size
+        return httpx.Response(200, json=visible[offset : offset + size], headers={"ETag": f'"page-{number}"'})
+
+    route = router.get(f"{REPO_PATH.lower()}/issues").mock(side_effect=page)
+    first = await harness.github.issue_mirror(hello.id)
+    assert not first.stale and first.incomplete is None
+    removed = True
+    second = await harness.github.issue_mirror(hello.id)
+    assert route.call_count == 4
+    assert second.stale and second.incomplete is None
+    assert 104 in {item.number for item in second.issues}
+
+
+async def test_recent_duplicate_candidates_are_kept_even_when_old_closed_issues_fill_the_scan_cap(
+    harness: Harness, hello: ProjectRecord, router: respx.MockRouter
+) -> None:
+    harness.projects._records[hello.id] = hello
+    reports = [
+        *(
+            {
+                **issue_json(number, f"Component{number}", created_ago=40 * 86400, state="closed"),
+                "updated_at": stamp(33 * 86400),
+                "closed_at": stamp(35 * 86400),
+            }
+            for number in range(1, 481)
+        ),
+        issue_json(481, "Export drops the final worksheet", created_ago=600),
+        issue_json(482, "Export drops the final worksheet", created_ago=500),
+    ]
+
+    def page(request: httpx.Request) -> httpx.Response:
+        params = request.url.params
+        field = f"{params['sort']}_at"
+        ordered = sorted(reports, key=lambda row: str(row[field]), reverse=params["direction"] == "desc")
+        size = int(params["per_page"])
+        offset = (int(params["page"]) - 1) * size
+        return httpx.Response(200, json=ordered[offset : offset + size])
+
+    route = router.get(f"{REPO_PATH.lower()}/issues").mock(side_effect=page)
+    result = await harness.github.duplicate_groups(ProjectRef(project_id=hello.id))
+    assert route.call_count == ISSUE_MIRROR_PAGES
+    assert [(group.canonical, group.duplicates) for group in result.groups] == [(481, [482])]
+    assert result.incomplete and not result.stale
+
+
+async def test_a_repeated_pull_request_marks_the_scan_stale_even_when_the_boundary_matches(
+    harness: Harness, hello: ProjectRecord, router: respx.MockRouter
+) -> None:
+    harness.projects._records[hello.id] = hello
+    pull = issue_json(99, "A pull request", pull_request=True)
+    boundary = issue_json(100, "Page boundary")
+    first = [*(issue_json(number, f"Component{number}") for number in range(1, 99)), pull, boundary]
+    router.get(f"{REPO_PATH.lower()}/issues").mock(
+        side_effect=[
+            httpx.Response(200, json=first),
+            httpx.Response(200, json=[boundary, pull, issue_json(102, "Export drops the final worksheet")]),
+        ]
+    )
+    mirror = await harness.github.issue_mirror(hello.id)
+    assert mirror.stale and all(issue.number != 99 for issue in mirror.issues)
+
+
+async def test_pull_requests_from_another_repository_mark_the_scan_stale(
+    harness: Harness, hello: ProjectRecord, router: respx.MockRouter
+) -> None:
+    harness.projects._records[hello.id] = hello
+    router.get(f"{REPO_PATH.lower()}/issues").respond(
+        200,
+        json=[
+            {**issue_json(89, "Foreign PR", pull_request=True), "html_url": "https://github.com/other/repo/pull/89"},
+        ],
+    )
+    mirror = await harness.github.issue_mirror(hello.id)
+    assert mirror.stale and not mirror.issues
+
+
+async def test_duplicate_grouping_requires_shared_title_evidence_even_when_the_issue_template_matches(
+    harness: Harness, hello: ProjectRecord, router: respx.MockRouter
+) -> None:
+    harness.projects._records[hello.id] = hello
+    router.get(f"{REPO_PATH.lower()}/issues").respond(200, json=[issue_json(1, "CI"), issue_json(2, "DB")])
+    groups = await harness.github.duplicate_groups(ProjectRef(project_id=hello.id))
+    assert not groups.groups
+
+
+async def test_issue_scan_marks_an_invalid_timestamp_on_a_later_page_as_incomplete(
+    harness: Harness, hello: ProjectRecord, router: respx.MockRouter
+) -> None:
+    harness.projects._records[hello.id] = hello
+    first = [issue_json(number, f"Component{number}") for number in range(1, 101)]
+    invalid = {**issue_json(101, "Malformed date"), "created_at": "2026-01-01T00:00:00"}
+    router.get(f"{REPO_PATH.lower()}/issues").mock(
+        side_effect=[httpx.Response(200, json=first), httpx.Response(200, json=[first[-1], invalid])]
+    )
+    mirror = await harness.github.issue_mirror(hello.id)
+    assert mirror.incomplete == "Issue scan was interrupted on page 2."
+    assert [issue.number for issue in mirror.issues] == list(range(1, 101))
+
+
+@pytest.mark.parametrize("reverse_versions", [False, True])
+async def test_conflicting_copies_are_skipped_and_foreign_rows_cannot_shadow_local_issues(
+    harness: Harness, hello: ProjectRecord, router: respx.MockRouter, reverse_versions: bool
+) -> None:
+    harness.projects._records[hello.id] = hello
+    versions = [issue_json(100, "Report before edit"), issue_json(100, "Report after edit")]
+    if reverse_versions:
+        versions.reverse()
+    foreign = {**issue_json(101, "Foreign report"), "html_url": "https://github.com/other/repo/issues/101"}
+    local = issue_json(101, "Local report")
+    first = [*(issue_json(number, f"Component{number}") for number in range(1, 100)), versions[0]]
+    router.get(f"{REPO_PATH.lower()}/issues").mock(
+        side_effect=[httpx.Response(200, json=first), httpx.Response(200, json=[versions[1], foreign, local])]
+    )
+    mirror = await harness.github.issue_mirror(hello.id)
+    assert mirror.stale
+    assert [(item.number, item.title) for item in mirror.issues if item.number >= 100] == [(101, "Local report")]
+
+
+@pytest.mark.parametrize("interrupted", [False, True])
+async def test_issue_scan_marks_a_page_limit_or_a_later_failure_as_incomplete(
+    harness: Harness, hello: ProjectRecord, router: respx.MockRouter, interrupted: bool
+) -> None:
+    harness.projects._records[hello.id] = hello
+
+    def page(request: httpx.Request) -> httpx.Response:
+        params = request.url.params
+        number, size = int(params["page"]), int(params["per_page"])
+        if interrupted and number == 2:
+            return httpx.Response(503)
+        offset = (number - 1) * size
+        return httpx.Response(
+            200, json=[issue_json(row + 1, f"Component{row}") for row in range(offset, offset + size)]
+        )
+
+    route = router.get(f"{REPO_PATH.lower()}/issues").mock(side_effect=page)
+    mirror = await harness.github.issue_mirror(hello.id)
+    assert route.call_count == (2 if interrupted else ISSUE_MIRROR_PAGES)
+    assert mirror.incomplete == (
+        "Issue scan was interrupted on page 2." if interrupted else "Issue scan reached its page limit."
+    )
+    assert len(mirror.issues) == (100 if interrupted else 480)
+    assert not mirror.stale
+
+
+async def test_issue_scan_refuses_a_changed_origin_before_requesting_any_pages(
+    harness: Harness, hello: ProjectRecord, router: respx.MockRouter
+) -> None:
+    harness.projects._records[hello.id] = hello
+    with pytest.raises(ActionError, match="origin is now"):
+        await harness.github.issue_mirror(hello.id, "other/repo")
+    assert not router.calls
 
 
 async def test_council_publishes_to_the_pinned_issue_and_recovers_a_partial_write(
@@ -1892,7 +2141,7 @@ async def test_council_publishes_to_the_pinned_issue_and_recovers_a_partial_writ
     candidates = router.get(f"{REPO_PATH.lower()}/issues").respond(
         200, json=[{**issue_json(9, "Same symptom", state="closed"), "closed_at": stamp()}]
     )
-    [candidate] = await harness.github.council_candidates("hello", ref.repo)
+    [candidate] = (await harness.github.issue_mirror("hello", ref.repo)).issues
     assert candidate.number == 9 and candidate.closed_at == NOW
     assert request_of(candidates).url.params["state"] == "all"
 

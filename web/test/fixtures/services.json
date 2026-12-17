@@ -15053,6 +15053,97 @@
         "query": true
       },
       {
+        "id": "duplicate-groups",
+        "title": "Likely duplicate issues",
+        "description": "Suggest groups of similar reports from the project's issue listing.",
+        "input_schema": {
+          "description": "Input naming one project; the UI fills it from the page it is on.",
+          "properties": {
+            "project_id": {
+              "title": "Project Id",
+              "type": "string",
+              "x-ui": {
+                "bind": "project",
+                "hidden": true
+              }
+            }
+          },
+          "required": [
+            "project_id"
+          ],
+          "title": "ProjectRef",
+          "type": "object"
+        },
+        "output_schema": {
+          "$defs": {
+            "GitHubDuplicateGroup": {
+              "properties": {
+                "canonical": {
+                  "description": "Oldest matching issue observed in the scan.",
+                  "title": "Canonical",
+                  "type": "integer"
+                },
+                "duplicates": {
+                  "items": {
+                    "type": "integer"
+                  },
+                  "title": "Duplicates",
+                  "type": "array"
+                }
+              },
+              "required": [
+                "canonical",
+                "duplicates"
+              ],
+              "title": "GitHubDuplicateGroup",
+              "type": "object"
+            }
+          },
+          "properties": {
+            "repo": {
+              "title": "Repo",
+              "type": "string"
+            },
+            "groups": {
+              "items": {
+                "$ref": "#/$defs/GitHubDuplicateGroup"
+              },
+              "title": "Groups",
+              "type": "array"
+            },
+            "incomplete": {
+              "anyOf": [
+                {
+                  "type": "string"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "description": "Why the scan stopped before the end of the issue listing.",
+              "title": "Incomplete"
+            },
+            "stale": {
+              "description": "The scan detected inconsistent page or repository data.",
+              "title": "Stale",
+              "type": "boolean"
+            }
+          },
+          "required": [
+            "repo",
+            "groups",
+            "incomplete",
+            "stale"
+          ],
+          "title": "GitHubDuplicateGroups",
+          "type": "object"
+        },
+        "long_running": false,
+        "danger": false,
+        "confirm": false,
+        "query": true
+      },
+      {
         "id": "issue",
         "title": "Issue",
         "description": "One issue with its markdown body and comments.",

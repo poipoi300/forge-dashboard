@@ -19,11 +19,11 @@ from forge_dashboard.domain.issue_lifecycle import (
     IssueStage,
 )
 from forge_dashboard.domain.vouch import VouchSubject
-from forge_dashboard.github.payloads import IssuePayload
 from forge_dashboard.write_broker import automatic_invocation
 
 if TYPE_CHECKING:
     from forge_dashboard.core.runtime import Runtime
+    from forge_dashboard.github.fetch import IssueMirror
     from forge_dashboard.services.automation import AutomationService
 
 ACTIVE_STAGES = frozenset({IssueStage.QUEUED, IssueStage.IN_PROGRESS})
@@ -45,7 +45,7 @@ class IssueSource(Protocol):
         self, project_id: str, repo: str, pull_url: str, source_sha: str, base: str
     ) -> bool: ...
 
-    async def council_candidates(self, project_id: str, repo: str) -> list[IssuePayload]: ...
+    async def issue_mirror(self, project_id: str, repo: str | None = None) -> IssueMirror: ...
 
     async def publish_council_proposal(
         self,

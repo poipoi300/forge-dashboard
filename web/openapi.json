@@ -2292,6 +2292,48 @@
         }
       }
     },
+    "/api/services/github/actions/duplicate-groups": {
+      "post": {
+        "tags": [
+          "github"
+        ],
+        "summary": "Likely duplicate issues",
+        "description": "Suggest groups of similar reports from the project's issue listing.",
+        "operationId": "github_duplicate_groups",
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/ProjectRef"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "description": "Successful Response",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/GitHubDuplicateGroups"
+                }
+              }
+            }
+          },
+          "422": {
+            "description": "Validation Error",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
     "/api/services/github/actions/issue": {
       "post": {
         "tags": [
@@ -14727,6 +14769,68 @@
           "deployments"
         ],
         "title": "GitHubDeploymentList"
+      },
+      "GitHubDuplicateGroup": {
+        "properties": {
+          "canonical": {
+            "type": "integer",
+            "title": "Canonical",
+            "description": "Oldest matching issue observed in the scan."
+          },
+          "duplicates": {
+            "items": {
+              "type": "integer"
+            },
+            "type": "array",
+            "title": "Duplicates"
+          }
+        },
+        "type": "object",
+        "required": [
+          "canonical",
+          "duplicates"
+        ],
+        "title": "GitHubDuplicateGroup"
+      },
+      "GitHubDuplicateGroups": {
+        "properties": {
+          "repo": {
+            "type": "string",
+            "title": "Repo"
+          },
+          "groups": {
+            "items": {
+              "$ref": "#/components/schemas/GitHubDuplicateGroup"
+            },
+            "type": "array",
+            "title": "Groups"
+          },
+          "incomplete": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Incomplete",
+            "description": "Why the scan stopped before the end of the issue listing."
+          },
+          "stale": {
+            "type": "boolean",
+            "title": "Stale",
+            "description": "The scan detected inconsistent page or repository data."
+          }
+        },
+        "type": "object",
+        "required": [
+          "repo",
+          "groups",
+          "incomplete",
+          "stale"
+        ],
+        "title": "GitHubDuplicateGroups"
       },
       "GitHubEnvironment": {
         "properties": {
