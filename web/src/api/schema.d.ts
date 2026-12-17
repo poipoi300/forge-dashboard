@@ -7575,7 +7575,7 @@ export interface components {
              * @description Actions allowed automatically when automation is enabled. All other actions require approval.
              * @default []
              */
-            automatic_actions: ("push" | "open-pull-request" | "merge-branch" | "create-issue" | "comment" | "close-issue" | "reopen-issue" | "set-labels" | "rerun-failed-jobs" | "queue-issue" | "dispatch-issue" | "review-branch" | "review-outside-pr" | "investigate-issue" | "apply-issue-triage" | "apply-high-severity")[];
+            automatic_actions: ("push" | "open-pull-request" | "merge-branch" | "create-issue" | "comment" | "close-issue" | "reopen-issue" | "set-labels" | "rerun-failed-jobs" | "queue-issue" | "dispatch-issue" | "review-branch" | "review-outside-pr" | "review-post-merge" | "investigate-issue" | "apply-issue-triage" | "apply-high-severity")[];
             /**
              * Land checked issue branches
              * @description Also requires Merge branch permission and a current independent approval. Targets open in a checkout wait for manual merge.

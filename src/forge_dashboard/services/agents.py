@@ -100,6 +100,7 @@ from forge_dashboard.services.outside_reviews import (
     OutsidePullReviews,
     OutsidePullReviewState,
 )
+from forge_dashboard.services.post_merge_reviews import POST_MERGE_REVIEW_JOB, PostMergeReviews
 from forge_dashboard.services.projects import ProjectListener, ProjectRecord, ProjectsService
 from forge_dashboard.services.scheduler import SchedulerService
 from forge_dashboard.write_broker import automatic_invocation, write_scope
@@ -483,6 +484,11 @@ class AgentsService(Service[AgentsConfig, AgentsState], ProjectListener):
         self._automation = automation
         self._outside_reviews = (
             OutsidePullReviews(github, jobs, automation) if github is not None and automation is not None else None
+        )
+        self._post_merge_reviews = (
+            PostMergeReviews(github, jobs, automation, projects)
+            if github is not None and automation is not None
+            else None
         )
         self._issue_store: IssueLifecycleStore | None = None
         self._council: IssueCouncil | None = None
@@ -1534,6 +1540,8 @@ class AgentsService(Service[AgentsConfig, AgentsState], ProjectListener):
                     raise
                 self.runtime.log.debug("Issue lifecycle sync deferred for %s#%s: %s", repo, number, error.message)
         await self._land_ready_issues(record, repo)
+        if self._post_merge_reviews is not None:
+            await self._post_merge_reviews.sync(record, repo)
         if self.council.enabled(repo):
             await self._sync_council(record, repo, snapshot)
 
@@ -1870,7 +1878,8 @@ class AgentsService(Service[AgentsConfig, AgentsState], ProjectListener):
             return set()
         waiting_projects = self._jobs.queued_model_projects()
         outside_targets = self._jobs.queued_model_targets(OUTSIDE_PR_REVIEW_JOB) if provider == "claude" else set()
-        outside_projects = {project_id for project_id, _ in outside_targets}
+        landed_targets = self._jobs.queued_model_targets(POST_MERGE_REVIEW_JOB) if provider == "claude" else set()
+        review_projects = {project_id for project_id, _ in outside_targets | landed_targets}
         subscription_ready = self.supports_issue_subscription(provider)
         queued_repos = {
             policy.repo
@@ -1883,7 +1892,7 @@ class AgentsService(Service[AgentsConfig, AgentsState], ProjectListener):
         }
         repos: set[str] = set()
         for record in self._projects.records():
-            if record.id not in waiting_projects and record.id not in outside_projects and not queued_repos:
+            if record.id not in waiting_projects and record.id not in review_projects and not queued_repos:
                 continue
             policy = await automation.policy_for_project(record)
             if (
@@ -1894,6 +1903,7 @@ class AgentsService(Service[AgentsConfig, AgentsState], ProjectListener):
                     record.id in waiting_projects
                     or policy.repo in queued_repos
                     or ((record.id, policy.repo) in outside_targets and policy.allows_outside_pr_review())
+                    or ((record.id, policy.repo) in landed_targets and policy.allows_post_merge_review())
                 )
             ):
                 repos.add(policy.repo)

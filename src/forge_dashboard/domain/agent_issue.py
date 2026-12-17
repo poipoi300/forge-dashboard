@@ -1,7 +1,7 @@
 """The report an implementation harness can hand back to the dashboard."""
 
 import re
-from typing import Annotated
+from typing import Annotated, Self
 
 from pydantic import BaseModel, ConfigDict, StringConstraints, ValidationError
 
@@ -21,7 +21,7 @@ class AgentIssueReport(BaseModel):
     body: Annotated[str, StringConstraints(strip_whitespace=True, min_length=1, max_length=10_000)]
 
     @classmethod
-    def from_result(cls, text: str | None) -> "AgentIssueReport | None":
+    def from_result(cls, text: str | None) -> Self | None:
         if text is None:
             return None
         match = _REPORT.search(text)
@@ -33,8 +33,15 @@ class AgentIssueReport(BaseModel):
             return None
 
 
+class LandedIssueProvenance(BaseModel, frozen=True):
+    receipt_id: str
+    base_sha: str
+    parent_generation: int
+
+
 class AgentIssueOrigin(BaseModel, frozen=True):
     run_id: str
     sha: str
     parent_number: int | None = None
     depth: int
+    landing: LandedIssueProvenance | None = None

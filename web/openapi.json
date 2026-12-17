@@ -21689,6 +21689,7 @@
                 "dispatch-issue",
                 "review-branch",
                 "review-outside-pr",
+                "review-post-merge",
                 "investigate-issue",
                 "apply-issue-triage",
                 "apply-high-severity"
@@ -21710,6 +21711,7 @@
                   "rerun-failed-jobs": "Re-run failed jobs",
                   "review-branch": "Review agent branches",
                   "review-outside-pr": "Review outside pull requests (sandboxed Claude)",
+                  "review-post-merge": "Review landed issue changes (sandboxed Claude)",
                   "set-labels": "Set labels"
                 }
               }

@@ -370,6 +370,14 @@ class JobsService(Service[JobsConfig, JobsState]):
             return None
         return self._job_detail(row)
 
+    async def unsuccessful_attempts(self, kind: str, key: str) -> int:
+        """Count the keyed request's earlier runs that ended without success."""
+        row = await self.runtime.db.fetch_committed_one(
+            f"SELECT COUNT(*) AS attempts FROM jobs WHERE kind = ? AND dedupe_key = ? AND NOT ({_DEDUPED_JOBS})",
+            (kind, key),
+        )
+        return int(row["attempts"]) if row is not None else 0
+
     def _job_detail(self, row: sqlite3.Row) -> JobDetail:
         live = self._jobs.get(row["id"])
         summary = _summary_from_row(row)
