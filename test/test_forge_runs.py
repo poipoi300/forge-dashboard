@@ -167,15 +167,17 @@ async def open_stack(data_paths: DataPaths, tmp_path: Path, *, runs_before_start
     discovery = DiscoveryService(runtime, jobs)
     manifests = ManifestsService(runtime)
     projects = ProjectsService(runtime, discovery, manifests)
-    runs = ForgeRunsService(runtime, projects)
+    runs = ForgeRunsService(runtime, projects) if runs_before_start else None
     # Discovery starts last so every project listener is in place before it publishes.
-    runtime.register([jobs, manifests, projects, *([runs] if runs_before_start else []), discovery])
+    runtime.register([jobs, manifests, projects, *([runs] if runs is not None else []), discovery])
     await runtime.open()
     await runtime.db.kv_put("config", "discovery", {"roots": [str(tmp_path)], "max_depth": 4})
     await runtime.start()
     await wait_for(lambda: projects.state.loaded)
-    if not runs_before_start:
-        runtime.register([runs])  # after start, so no background loop races the test's own refreshes
+    if runs is None:
+        # Construction subscribes to discovery, so defer it until the initial announcement is over.
+        runs = ForgeRunsService(runtime, projects)
+        runtime.register([runs])
     return Stack(runs, projects, runtime)
 
 
@@ -723,7 +725,8 @@ async def test_a_failing_refresh_is_logged_and_the_loop_survives(
             await wait_for(lambda: [run.name for run in stack.runs.state.runs] == ["alpha"])
         finally:
             await stack.runs.stop()
-    assert "forge runs refresh failed" in caplog.text and len(calls) >= 2
+    assert "forge runs refresh failed" in caplog.text
+    assert len(calls) >= 2
 
 
 def test_state_and_config_schemas_carry_the_display_hints_the_ui_renders_from() -> None:
