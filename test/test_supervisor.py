@@ -103,12 +103,29 @@ def _spec(name: str, argv: list[str], cwd: Path, **overrides: object) -> Service
     return ServiceSpec(**fields)  # type: ignore[arg-type]
 
 
-async def _settle(supervisor: Supervisor, name: str, states: set[ServiceState], timeout_s: float = 20) -> None:
+async def _until(
+    supervisor: Supervisor, name: str, condition: Callable[[], bool], waiting_for: str, timeout_s: float = 20
+) -> None:
+    """Poll `condition`; on timeout, name what was awaited and show the service's state and log tail."""
+
     async def wait() -> None:
-        while supervisor.services[name].state not in states:
+        while not condition():
             await asyncio.sleep(0.02)
 
-    await asyncio.wait_for(wait(), timeout_s)
+    try:
+        await asyncio.wait_for(wait(), timeout_s)
+    except TimeoutError:
+        service = supervisor.services[name]
+        tail = "\n".join(list(service.lines)[-20:])
+        raise TimeoutError(
+            f"{name}: timed out after {timeout_s:g}s waiting for {waiting_for}; "
+            f"state {service.state.value} ({service.detail})\n{tail}"
+        ) from None
+
+
+async def _settle(supervisor: Supervisor, name: str, states: set[ServiceState], timeout_s: float = 20) -> None:
+    wanted = "state " + " or ".join(sorted(state.value for state in states))
+    await _until(supervisor, name, lambda: supervisor.services[name].state in states, wanted, timeout_s)
 
 
 async def test_crash_loop_parks_as_failed_after_five_crashes(tmp_path: Path) -> None:
@@ -230,30 +247,61 @@ async def test_pinned_port_held_by_a_foreign_process_blocks(tmp_path: Path) -> N
 
 
 async def test_http_readiness_waits_for_the_expected_status(tmp_path: Path) -> None:
+    healthy = tmp_path / "healthy"
+    # Until the marker exists the server alternates 200 and 503, then answers the configured
+    # 202, so a probe that takes any success, or anything but a failure, for ready fails.
+    # Binding through TCPServer skips HTTPServer's reverse lookup of the host name, which can
+    # stall the bind past this test's waits on macOS runners.
     server = (
-        "import http.server, sys\n"
+        "import http.server, os, socketserver, sys\n"
         "class H(http.server.BaseHTTPRequestHandler):\n"
+        "    answers = 0\n"
         "    def do_GET(self):\n"
-        "        self.send_response(200 if self.path == '/health' else 404); self.end_headers()\n"
+        "        H.answers += 1\n"
+        "        unready = 200 if H.answers % 2 else 503\n"
+        "        status = 202 if self.path == '/health' and os.path.exists(sys.argv[2]) else unready\n"
+        "        self.send_response(status); self.end_headers()\n"
+        "        print(f'served {self.path} {status}', flush=True)\n"
         "    def log_message(self, *a): pass\n"
-        "http.server.HTTPServer(('127.0.0.1', int(sys.argv[1])), H).serve_forever()\n"
+        "class S(http.server.HTTPServer):\n"
+        "    def server_bind(self): socketserver.TCPServer.server_bind(self)\n"
+        "s = S(('127.0.0.1', int(sys.argv[1])), H)\n"
+        "print('listening', flush=True)\n"
+        "s.serve_forever()\n"
     )
     spec = _spec(
         "web",
-        [PY, "-c", server, "{port}"],
+        [PY, "-c", server, "{port}", str(healthy)],
         tmp_path,
         port=PortRequest(policy="dynamic"),
-        readiness=Readiness(kind="http", path="/health"),
+        readiness=Readiness(kind="http", path="/health", expect_status=202),
         open_path="/ui",
     )
     supervisor = Supervisor([spec])
     await supervisor.start("web")
-    await _settle(supervisor, "web", {ServiceState.RUNNING})
-    status = supervisor.status("web")
-    assert status.url is not None and status.url.endswith("/ui")
-    log_dir = tmp_path / "logs"
-    assert supervisor.write_log("web", log_dir).read_text(encoding="utf-8").startswith("# web, captured")
-    await supervisor.stop("web")
+    try:
+
+        def unready_answers() -> int:
+            lines = supervisor.log_lines("web")
+            return lines.count("served /health 200") + lines.count("served /health 503")
+
+        def judged_or_running() -> bool:
+            return unready_answers() >= 3 or supervisor.services["web"].state is ServiceState.RUNNING
+
+        # The watcher probes again only after it has judged the previous answer, so a third
+        # unready answer proves the 200 and the 503 before it did not count as ready.
+        await _until(supervisor, "web", judged_or_running, "a third unready answer")
+        assert supervisor.services["web"].state is ServiceState.STARTING, supervisor.log_lines("web")
+        healthy.touch()
+        await _settle(supervisor, "web", {ServiceState.RUNNING})
+        # Output arrives through a separate pipe, so the 202 line may land after the state flips.
+        await _until(supervisor, "web", lambda: "served /health 202" in supervisor.log_lines("web"), "the 202 line")
+        status = supervisor.status("web")
+        assert status.url is not None and status.url.endswith("/ui")
+        log_dir = tmp_path / "logs"
+        assert supervisor.write_log("web", log_dir).read_text(encoding="utf-8").startswith("# web, captured")
+    finally:
+        await supervisor.stop("web")
 
 
 async def test_replacing_a_running_spec_is_refused(tmp_path: Path) -> None:
