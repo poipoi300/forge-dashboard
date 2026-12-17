@@ -11,6 +11,7 @@ from typing import cast
 
 import psutil
 import pytest
+from testing_support import wait_for
 
 from forge_dashboard.process import ports, tree
 
@@ -250,11 +251,23 @@ async def test_force_kill_spares_the_stranger_that_now_owns_a_recorded_pid(
         await owned.kill()
 
 
-async def test_a_process_tree_snapshot_keeps_the_identity_of_every_member(tmp_path: Path) -> None:
-    owned = await tree.spawn([PY, "-c", "import time; time.sleep(60)"], tmp_path)
+@pytest.mark.parametrize("behind_launcher", [False, True], ids=["interpreter", "behind-a-launcher"])
+async def test_a_process_tree_snapshot_keeps_the_identity_of_every_member(
+    tmp_path: Path, behind_launcher: bool
+) -> None:
+    # A Windows venv's python.exe is itself a launcher that starts the interpreter as its child,
+    # so the tree is only complete once the sleeping interpreter has said it is up.
+    ready = tmp_path / "sleeper.pid"
+    sleeper = f"import os, pathlib, time; pathlib.Path({str(ready)!r}).write_text(str(os.getpid())); time.sleep(60)"
+    launcher = f"import subprocess, sys; sys.exit(subprocess.call([sys.executable, '-c', {sleeper!r}]))"
+    owned = await tree.spawn([PY, "-c", launcher if behind_launcher else sleeper], tmp_path)
     try:
+        await wait_for(lambda: ready.exists() and bool(ready.read_text()))
         snapshot = owned._tree_processes()
-        assert snapshot[owned.pid].create_time() == psutil.Process(owned.pid).create_time()
+        assert int(ready.read_text()) in snapshot
+        assert {pid: member.create_time() for pid, member in snapshot.items()} == {
+            pid: psutil.Process(pid).create_time() for pid in snapshot
+        }
         assert owned.tree_pids() == set(snapshot)
     finally:
         await owned.kill()
@@ -367,7 +380,8 @@ async def test_owned_lines_truncates_oversized_lines_without_raising(tmp_path: P
     ids=["spans-reads-then-unterminated-tail", "oversized-unterminated-tail"],
 )
 async def test_owned_lines_bound_lines_that_span_many_reads(tmp_path: Path, output: str, expected: list[str]) -> None:
-    script = f"import sys; sys.stdout.write({output}); sys.stdout.flush()"
+    # Bytes, not text: a text-mode stdout on Windows would turn the `\r\n` under test into `\r\r\n`.
+    script = f"import sys; sys.stdout.buffer.write(({output}).encode()); sys.stdout.flush()"
     owned = await tree.spawn([PY, "-c", script], tmp_path, tree.minimal_env())
     try:
         collected = [line async for line in owned.lines(max_line_bytes=100_000)]
