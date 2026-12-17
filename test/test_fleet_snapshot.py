@@ -13,6 +13,7 @@ from collections.abc import Callable, Iterator
 from contextlib import contextmanager
 from pathlib import Path
 from typing import Any
+from unittest.mock import AsyncMock
 
 import httpx
 import pytest
@@ -55,6 +56,7 @@ from forge_dashboard.domain.summary import (
 from forge_dashboard.services.checks import ChecksService, RunChecksInput
 from forge_dashboard.services.discovery import DiscoveryService, PathInput
 from forge_dashboard.services.git import GitService
+from forge_dashboard.services.github import GitHubService
 from forge_dashboard.services.jobs import JobsService, JobStatus
 from forge_dashboard.services.project_services import DeploymentStatus, ProjectServicesService, ProjectServiceStatus
 from forge_dashboard.services.projects import ProjectSettings, ProjectsService, SettingsInput
@@ -662,7 +664,9 @@ async def test_authenticated_snapshot_projects_canonical_origin_git_gates_actual
     tmp_path: Path,
     make_project: Callable[..., Path],
     git: Git,
+    monkeypatch: pytest.MonkeyPatch,
 ) -> None:
+    monkeypatch.setattr(GitHubService, "_poll_round", AsyncMock())
     server_script = """
 import http.server
 import sys
