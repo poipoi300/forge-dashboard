@@ -482,6 +482,32 @@ def _manifest_schema() -> int:
     return 0
 
 
+async def _deferred(args: argparse.Namespace) -> int:
+    from forge_dashboard import deferred_work
+    from forge_dashboard.domain.agent_issue import AgentIssueReport
+
+    try:
+        if args.deferred_command == "scan":
+            inventory = await deferred_work.scan(args.path)
+            result = inventory.model_dump(exclude=None if args.details else {"entries"})
+            if not args.details:
+                result["entries"] = len(inventory.entries)
+                result["unsupported_files"] = len(inventory.unsupported_files)
+            print(json.dumps(result, indent=2))
+        else:
+            inventory = deferred_work.Inventory.model_validate(json.loads(args.inventory.read_bytes()))
+            report = AgentIssueReport.model_validate_json(args.report.read_bytes())
+            patch = await deferred_work.apply_approved_entry(
+                args.path, args.repo, inventory, args.entry, report, DataPaths.default()
+            )
+            sys.stdout.buffer.write(patch)
+    except ActionError as error:
+        raise CliError(error.message) from None
+    except (OSError, ValueError):
+        raise CliError("Unable to read the deferred-work inputs or write the output") from None
+    return EXIT_OK
+
+
 def build_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(prog="forge-dashboard", description=__doc__)
     commands = parser.add_subparsers(dest="command", required=True)
@@ -507,6 +533,19 @@ def build_parser() -> argparse.ArgumentParser:
     validate = manifest_commands.add_parser("validate", help="validate a forge.project.toml (file or repo dir)")
     validate.add_argument("path", type=Path)
     manifest_commands.add_parser("schema", help="print the forge.project.toml JSON Schema")
+
+    deferred = commands.add_parser("deferred", help="inventory deferred work and prepare verified issue links")
+    deferred_commands = deferred.add_subparsers(dest="deferred_command", required=True)
+    scan = deferred_commands.add_parser("scan", help="inventory one repository's committed source")
+    scan.add_argument("path", type=Path, help="root of the repository to scan")
+    scan.add_argument("--details", action="store_true", help="include source entries for private review")
+    apply = deferred_commands.add_parser("apply", help="file one approved issue and print its source patch")
+    apply.add_argument("path", type=Path, help="root of the repository to read for the source patch")
+    apply.add_argument("--repo", required=True, help="explicit GitHub owner/name approved for publication")
+    apply.add_argument("--inventory", type=Path, required=True, help="reviewed detailed JSON inventory")
+    apply.add_argument("--entry", type=int, required=True, help="one-based position in the inventory's entries")
+    apply.add_argument("--report", type=Path, required=True, help="approved JSON with issue title and body")
+    apply.add_argument("--approve", action="store_true", required=True, help="authorize publishing the selected report")
     return parser
 
 
@@ -521,6 +560,8 @@ def main(argv: Sequence[str] | None = None) -> int:
     if args.command == "descriptors":
         return _write_or_print(descriptors_text(), args.output)
     try:
+        if args.command == "deferred":
+            return asyncio.run(_deferred(args))
         return asyncio.run(_with_backend(args.handler, args))
     except CliError as error:
         print(f"error: {error}", file=sys.stderr)
