@@ -89,12 +89,19 @@ from forge_dashboard.services.issue_lifecycle import (
     TrackedIssue,
 )
 from forge_dashboard.services.jobs import JobContext, JobOutcome, JobsService, JobStatus
+from forge_dashboard.services.outside_reviews import (
+    OUTSIDE_PR_REVIEW_JOB,
+    OutsidePullReviewInput,
+    OutsidePullReviews,
+    OutsidePullReviewState,
+)
 from forge_dashboard.services.projects import ProjectListener, ProjectRecord, ProjectsService
 from forge_dashboard.services.scheduler import SchedulerService
-from forge_dashboard.write_broker import write_scope
+from forge_dashboard.write_broker import automatic_invocation, write_scope
 
 if TYPE_CHECKING:
     from forge_dashboard.core.runtime import Runtime
+    from forge_dashboard.services.github import GitHubService
 
 INSIGHT_REFRESH_S = 30
 TRANSCRIPT_BATCH_S = 0.2
@@ -461,12 +468,17 @@ class AgentsService(Service[AgentsConfig, AgentsState], ProjectListener):
         jobs: JobsService,
         checks: ChecksService,
         automation: AutomationService | None = None,
+        *,
+        github: GitHubService | None = None,
     ) -> None:
         super().__init__(runtime)
         self._projects = projects
         self._jobs = jobs
         self._checks = checks
         self._automation = automation
+        self._outside_reviews = (
+            OutsidePullReviews(github, jobs, automation) if github is not None and automation is not None else None
+        )
         self._issue_store: IssueLifecycleStore | None = None
         self._council: IssueCouncil | None = None
         self._issue_completion: IssueCompletion | None = None
@@ -1641,6 +1653,8 @@ class AgentsService(Service[AgentsConfig, AgentsState], ProjectListener):
         if automation is None:
             return set()
         waiting_projects = self._jobs.queued_model_projects()
+        outside_targets = self._jobs.queued_model_targets(OUTSIDE_PR_REVIEW_JOB) if provider == "claude" else set()
+        outside_projects = {project_id for project_id, _ in outside_targets}
         subscription_ready = self.supports_issue_subscription(provider)
         queued_repos = {
             policy.repo
@@ -1651,16 +1665,20 @@ class AgentsService(Service[AgentsConfig, AgentsState], ProjectListener):
             and policy.allows_automatic("queue-issue")
             and await self._queued_owner_issues(policy.repo)
         }
-        repos = set()
+        repos: set[str] = set()
         for record in self._projects.records():
-            if record.id not in waiting_projects and not queued_repos:
+            if record.id not in waiting_projects and record.id not in outside_projects and not queued_repos:
                 continue
             policy = await automation.policy_for_project(record)
             if (
                 policy is not None
                 and policy.provider_route == provider
                 and policy.enabled
-                and (record.id in waiting_projects or policy.repo in queued_repos)
+                and (
+                    record.id in waiting_projects
+                    or policy.repo in queued_repos
+                    or ((record.id, policy.repo) in outside_targets and policy.allows_outside_pr_review())
+                )
             ):
                 repos.add(policy.repo)
         return repos
@@ -1993,6 +2011,25 @@ class AgentsService(Service[AgentsConfig, AgentsState], ProjectListener):
         if not run.can_review:
             raise ActionError("only ready branches with agent changes can be reviewed", status=409)
         return await self._submit_review(run, automatic=False)
+
+    @property
+    def outside_reviews(self) -> OutsidePullReviews:
+        if self._outside_reviews is None:
+            raise ActionError("Outside pull request review is unavailable", 409)
+        return self._outside_reviews
+
+    @action(title="Review outside pull request", long_running=True, confirm=True)
+    async def review_outside_pr(self, request: OutsidePullReviewInput) -> JobRef:
+        """Request a local advisory review of the current commits for an opted-in repository."""
+        if automatic_invocation.get():
+            raise ActionError("Requesting an outside pull request review requires the maintainer", 403)
+        record = self._projects.record(request.project_id)
+        return await self.outside_reviews.submit(record, request.pull_number)
+
+    @action(title="Current outside pull request review", query=True)
+    async def outside_pr_review(self, request: OutsidePullReviewInput) -> OutsidePullReviewState:
+        """Look up an advisory for the pull request's currently verified commits."""
+        return await self.outside_reviews.current(request.project_id, request.pull_number)
 
     async def _require_current_branch(self, run: BranchRun) -> None:
         if run.kind != "delegate":

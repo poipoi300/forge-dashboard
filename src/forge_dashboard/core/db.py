@@ -12,7 +12,8 @@ import asyncio
 import json
 import sqlite3
 import time
-from collections.abc import Iterable, Sequence
+from collections.abc import AsyncIterator, Iterable, Sequence
+from contextlib import asynccontextmanager
 from pathlib import Path
 from typing import Any
 
@@ -175,6 +176,11 @@ MIGRATIONS: tuple[str, ...] = (
     );
     CREATE INDEX security_findings_subject ON security_findings (repo, fingerprint);
     """,
+    """
+    ALTER TABLE jobs ADD COLUMN dedupe_key TEXT;
+    CREATE UNIQUE INDEX jobs_dedupe_key ON jobs (kind, dedupe_key)
+        WHERE dedupe_key IS NOT NULL AND status IN ('queued', 'running', 'succeeded');
+    """,
 )
 
 
@@ -220,17 +226,31 @@ class Database:
     async def close(self) -> None:
         await self._connection.close()
 
+    @asynccontextmanager
+    async def _transaction(self) -> AsyncIterator[None]:
+        async with self._writing:
+            try:
+                yield
+                await self._connection.commit()
+            except BaseException:
+                await self._connection.rollback()
+                raise
+
     async def execute(self, sql: str, params: SqlParams = ()) -> int:
         """Run one statement, commit, and return lastrowid."""
-        async with self._writing:
-            cursor = await self._connection.execute(sql, params)
-            await self._connection.commit()
+        async with self._transaction(), self._connection.execute(sql, params) as cursor:
             return cursor.lastrowid or 0
 
     async def execute_many(self, sql: str, rows: Iterable[SqlParams]) -> None:
-        async with self._writing:
+        async with self._transaction():
             await self._connection.executemany(sql, rows)
-            await self._connection.commit()
+
+    async def execute_returning(self, sql: str, params: SqlParams) -> sqlite3.Row:
+        """Commit a write that returns one row."""
+        async with self._transaction(), self._connection.execute(sql, params) as cursor:
+            row = await cursor.fetchone()
+        assert row is not None
+        return row
 
     async def fetch_all(self, sql: str, params: SqlParams = ()) -> list[sqlite3.Row]:
         async with self._connection.execute(sql, params) as cursor:
@@ -240,6 +260,11 @@ class Database:
         async with self._connection.execute(sql, params) as cursor:
             row: sqlite3.Row | None = await cursor.fetchone()
             return row
+
+    async def fetch_committed_one(self, sql: str, params: SqlParams) -> sqlite3.Row | None:
+        """Read after any in-progress write on the shared connection has committed or rolled back."""
+        async with self._writing:
+            return await self.fetch_one(sql, params)
 
     # --- key-value documents ---
 

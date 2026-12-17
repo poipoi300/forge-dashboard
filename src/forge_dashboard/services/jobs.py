@@ -35,6 +35,7 @@ if TYPE_CHECKING:
 
 LOG_BATCH_S = 0.1
 RECENT_JOBS = 150
+_DEDUPED_JOBS = "dedupe_key IS NOT NULL AND status IN ('queued', 'running', 'succeeded')"
 
 
 class JobStatus(StrEnum):
@@ -198,6 +199,10 @@ class JobContext:
         self._job.summary = self._job.summary.model_copy(update={"progress": fraction, "progress_label": label})
         self._service._refresh_state()
 
+    def model_admitted(self) -> None:
+        """The quota reservation now accounts for this job's model demand."""
+        self._job.quota_repo = None
+
     async def run(
         self,
         argv: Sequence[str],
@@ -238,7 +243,9 @@ class _Job:
     log_path: Path
     work: WorkFn
     automated: bool
+    quota_repo: str | None = None
     task: asyncio.Task[None] | None = None
+    finishing: bool = False
     log_file: TextIO | None = None
     line_count: int = 0
     pending: list[str] = field(default_factory=list)
@@ -273,10 +280,13 @@ class JobsService(Service[JobsConfig, JobsState]):
 
     async def stop(self) -> None:
         # Await the tasks, not `finished`: a task cancelled before its first step never runs its body.
-        tasks = [job.task for job in self._jobs.values() if job.task is not None and not job.task.done()]
-        for task in tasks:
-            task.cancel()
-        await asyncio.gather(*tasks, return_exceptions=True)
+        tasks = []
+        for job in self._jobs.values():
+            if job.task is not None and not job.task.done():
+                tasks.append(job.task)
+                if not job.finishing:
+                    job.task.cancel()
+        await asyncio.shield(asyncio.gather(*tasks, return_exceptions=True))
 
     @override
     async def on_config_changed(self, previous: JobsConfig) -> None:
@@ -298,6 +308,8 @@ class JobsService(Service[JobsConfig, JobsState]):
         project_id: str | None = None,
         resources: Iterable[str] = (),
         automated: bool = False,
+        dedupe_key: str | None = None,
+        quota_repo: str | None = None,
     ) -> JobRef:
         job_id = f"{time.strftime('%Y%m%d-%H%M%S')}-{uuid.uuid4().hex[:6]}"
         log_path = self.runtime.paths.jobs / f"{job_id}.log"
@@ -311,15 +323,60 @@ class JobsService(Service[JobsConfig, JobsState]):
             log_path=log_path,
             work=work,
             automated=automated or automatic_invocation.get(),
+            quota_repo=quota_repo,
         )
-        self._jobs[job_id] = job
-        await self.runtime.db.execute(
-            "INSERT INTO jobs (id, kind, title, project_id, status, created_at, log_path) VALUES (?, ?, ?, ?, ?, ?, ?)",
-            (job_id, kind, title, project_id, summary.status, summary.created_at, str(log_path)),
+        if dedupe_key is not None:
+            # The winning claim must get a worker even if its API caller disconnects during the write.
+            return await asyncio.shield(self._enqueue(job, dedupe_key))
+        return await self._enqueue(job, None)
+
+    async def _enqueue(self, job: _Job, dedupe_key: str | None) -> JobRef:
+        summary = job.summary
+        insert = (
+            "INSERT INTO jobs (id, kind, title, project_id, status, created_at, log_path, dedupe_key) "
+            "VALUES (?, ?, ?, ?, ?, ?, ?, ?)"
         )
-        job.task = asyncio.create_task(self._execute(job), name=f"job:{job_id}")
+        params = (
+            summary.id,
+            summary.kind,
+            summary.title,
+            summary.project_id,
+            summary.status,
+            summary.created_at,
+            str(job.log_path),
+            dedupe_key,
+        )
+        if dedupe_key is None:
+            await self.runtime.db.execute(insert, params)
+        else:
+            row = await self.runtime.db.execute_returning(
+                f"{insert} ON CONFLICT(kind, dedupe_key) WHERE {_DEDUPED_JOBS} "
+                "DO UPDATE SET dedupe_key = excluded.dedupe_key RETURNING id, title",
+                params,
+            )
+            if row["id"] != summary.id:
+                return JobRef(job_id=row["id"], kind=summary.kind, title=row["title"])
+        self._jobs[summary.id] = job
+        job.task = asyncio.create_task(self._execute(job), name=f"job:{summary.id}")
         self._refresh_state()
-        return JobRef(job_id=job_id, kind=kind, title=title)
+        return JobRef(job_id=summary.id, kind=summary.kind, title=summary.title)
+
+    async def deduped_job(self, kind: str, key: str) -> JobDetail | None:
+        """Load the active job or durable success for a keyed request."""
+        row = await self.runtime.db.fetch_committed_one(
+            f"SELECT * FROM jobs WHERE kind = ? AND dedupe_key = ? AND {_DEDUPED_JOBS}", (kind, key)
+        )
+        if row is None:
+            return None
+        return self._job_detail(row)
+
+    def _job_detail(self, row: sqlite3.Row) -> JobDetail:
+        live = self._jobs.get(row["id"])
+        summary = _summary_from_row(row)
+        if live is not None and summary.status == live.summary.status:
+            summary = live.summary
+        result = json.loads(row["result"]) if row["result"] else None
+        return JobDetail(job=summary, result=result)
 
     async def wait(self, job_id: str) -> JobSummary:
         """Wait for a job submitted in this process to finish and return its final summary."""
@@ -342,6 +399,7 @@ class JobsService(Service[JobsConfig, JobsState]):
             "standards.adopt",
             "standards.bring-up",
         }
+
         return {
             job.summary.project_id
             for job in self._jobs.values()
@@ -355,6 +413,18 @@ class JobsService(Service[JobsConfig, JobsState]):
             )
         }
 
+    def queued_model_targets(self, kind: str) -> set[tuple[str, str]]:
+        """Project and pinned repository for model jobs that admission has yet to account for."""
+        return {
+            (job.summary.project_id, job.quota_repo)
+            for job in self._jobs.values()
+            if job.automated
+            and job.summary.kind == kind
+            and job.summary.project_id is not None
+            and job.quota_repo is not None
+            and job.summary.status not in FINISHED
+        }
+
     def _semaphore(self, resource: str) -> asyncio.Semaphore:
         semaphore = self._semaphores.get(resource)
         if semaphore is None:
@@ -365,6 +435,7 @@ class JobsService(Service[JobsConfig, JobsState]):
     async def _execute(self, job: _Job) -> None:
         try:
             outcome, error = await self._perform(job)
+            job.finishing = True
             await self._finish(job, outcome, error)
         finally:
             self._jobs.pop(job.summary.id, None)
@@ -402,15 +473,19 @@ class JobsService(Service[JobsConfig, JobsState]):
 
     async def _finish(self, job: _Job, outcome: JobOutcome, error: str | None) -> None:
         result = outcome.result.model_dump(mode="json") if outcome.result is not None else None
-        await self._transition(
-            job,
-            outcome.status,
-            ended_at=time.time(),
-            summary=outcome.summary or job.summary.summary,
-            error=error,
-            progress=None if outcome.status is not JobStatus.SUCCEEDED else 1.0,
-            result=result,
-        )
+        changes = {
+            "ended_at": time.time(),
+            "summary": outcome.summary or job.summary.summary,
+            "error": error,
+            "progress": 1.0 if outcome.status is JobStatus.SUCCEEDED else None,
+        }
+        for attempt in range(2):
+            try:
+                await self._transition(job, outcome.status, result=result, **changes)
+                break
+            except sqlite3.OperationalError:
+                if attempt:
+                    raise
         final = job.summary
         self.publish(
             JobFinished(
@@ -428,8 +503,7 @@ class JobsService(Service[JobsConfig, JobsState]):
     async def _transition(
         self, job: _Job, status: JobStatus, *, result: dict[str, JsonValue] | None = None, **changes: object
     ) -> None:
-        self._update(job, status=status, **changes)
-        summary = job.summary
+        summary = job.summary.model_copy(update={"status": status, **changes})
         await self.runtime.db.execute(
             "UPDATE jobs SET status = ?, started_at = ?, ended_at = ?, summary = ?, error = ?, "
             "result = COALESCE(?, result) WHERE id = ?",
@@ -443,9 +517,10 @@ class JobsService(Service[JobsConfig, JobsState]):
                 summary.id,
             ),
         )
+        job.summary = summary
         if status in FINISHED:
             self._history = [summary, *[item for item in self._history if item.id != summary.id]][:RECENT_JOBS]
-            self._refresh_state()
+        self._refresh_state()
 
     def _update(self, job: _Job, **changes: object) -> None:
         job.summary = job.summary.model_copy(update=changes)
@@ -506,10 +581,13 @@ class JobsService(Service[JobsConfig, JobsState]):
     @action(title="Job details", query=True)
     async def get(self, request: JobIdInput) -> JobDetail:
         """A job's summary and result."""
-        summary = await self._load_summary(request.job_id)
-        row = await self.runtime.db.fetch_one("SELECT result FROM jobs WHERE id = ?", (request.job_id,))
-        result = json.loads(row["result"]) if row is not None and row["result"] else None
-        return JobDetail(job=summary, result=result)
+        live = self._jobs.get(request.job_id)
+        if live is not None and live.summary.status not in FINISHED:
+            return JobDetail(job=live.summary, result=None)
+        row = await self.runtime.db.fetch_committed_one("SELECT * FROM jobs WHERE id = ?", (request.job_id,))
+        if row is None:
+            raise ActionError(f"no job {request.job_id!r}", status=404)
+        return self._job_detail(row)
 
     @action(title="Job log", query=True)
     async def log(self, request: JobLogInput) -> JobLogChunk:
@@ -535,6 +613,8 @@ class JobsService(Service[JobsConfig, JobsState]):
         job = self._jobs.get(request.job_id)
         if job is None or job.task is None:
             raise ActionError("the job is not running", status=409)
+        if job.finishing:
+            raise ActionError("the job is already finishing", status=409)
         job.task.cancel()
         await asyncio.wait([job.task])
         return Done(message="cancelled")

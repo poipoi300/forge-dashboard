@@ -10,9 +10,9 @@ from __future__ import annotations
 
 import re
 from datetime import datetime
-from typing import Literal
+from typing import Annotated, Literal
 
-from pydantic import BaseModel, ConfigDict, Field, field_validator
+from pydantic import BaseModel, ConfigDict, Field, StringConstraints, field_validator
 
 _WRITE_MARKER = re.compile(r"\n\n<!-- forge-dashboard-write:[0-9a-f]{64} -->\s*$")
 
@@ -239,6 +239,76 @@ class PullPayload(Payload):
     updated_at: datetime
     head: BranchRefPayload
     base: BranchRefPayload
+
+
+CommitSha = Annotated[str, StringConstraints(pattern=r"^[0-9a-f]{40}$")]
+
+
+class PullReviewRepoPayload(Payload):
+    id: int = Field(gt=0, strict=True)
+    full_name: str
+
+
+class PullReviewRefPayload(Payload):
+    ref: str
+    sha: CommitSha
+    repo: PullReviewRepoPayload | None
+
+
+class PullReviewDetailPayload(Payload):
+    number: int
+    state: str
+    author_association: str
+    user: UserPayload | None
+    head: PullReviewRefPayload
+    base: PullReviewRefPayload
+    changed_files: int = Field(ge=0, strict=True)
+    additions: int = Field(ge=0, strict=True)
+    deletions: int = Field(ge=0, strict=True)
+
+
+class CommitShaPayload(Payload):
+    sha: CommitSha
+
+
+class ReviewBranchTipPayload(Payload):
+    ref: str
+    object: CommitShaPayload
+
+
+class ReviewFilePayload(Payload):
+    sha: CommitSha
+    filename: str = Field(min_length=1)
+    previous_filename: str | None = None
+    status: Literal["added", "removed", "modified", "renamed", "copied"]
+    additions: int = Field(ge=0, strict=True)
+    deletions: int = Field(ge=0, strict=True)
+    unified_diff: str | None = Field(None, alias="patch")
+
+
+class CommitTreePayload(Payload):
+    tree: CommitShaPayload
+
+
+class ReviewMergeBasePayload(CommitShaPayload):
+    commit: CommitTreePayload | None = None
+
+
+class ReviewTreeEntryPayload(CommitShaPayload):
+    path: str
+    type: str
+
+
+class ReviewTreePayload(CommitShaPayload):
+    tree: list[ReviewTreeEntryPayload]
+    truncated: bool
+
+
+class PullReviewComparePayload(Payload):
+    base_commit: CommitShaPayload
+    merge_base_commit: ReviewMergeBasePayload
+    commits: list[CommitShaPayload]
+    files: list[ReviewFilePayload]
 
 
 class CheckRunPayload(Payload):

@@ -36,6 +36,7 @@ AutomationAction = Annotated[
         "queue-issue",
         "dispatch-issue",
         "review-branch",
+        "review-outside-pr",
         "investigate-issue",
         "apply-issue-triage",
         "apply-high-severity",
@@ -55,6 +56,7 @@ AutomationAction = Annotated[
                 "queue-issue": "Queue issue",
                 "dispatch-issue": "Start queued issue fixes",
                 "review-branch": "Review agent branches",
+                "review-outside-pr": "Review outside pull requests (sandboxed Claude)",
                 "investigate-issue": "Investigate issues with Council",
                 "apply-issue-triage": "Apply Council triage for maintainer-authored issues",
                 "apply-high-severity": "Allow high-severity Council triage for maintainer-authored issues",
@@ -70,6 +72,7 @@ GitHubVoucherLogin = Annotated[
 ]
 GitHubActorId = Annotated[int, Field(ge=1)]
 GitHubLabel = Annotated[str, StringConstraints(strip_whitespace=True, min_length=1, max_length=64)]
+OUTSIDE_PR_REVIEW = "outside_pr_review"
 
 
 class RepoAutomationPolicy(BaseModel):
@@ -140,6 +143,10 @@ class RepoAutomationPolicy(BaseModel):
     def allows_automatic(self, action: AutomationAction) -> bool:
         """Whether the repo policy permits this action to proceed without approval."""
         return self.enabled and action in self.automatic_actions
+
+    def allows_outside_pr_review(self) -> bool:
+        """The tool-free review sandbox uses a quota-backed Claude subscription."""
+        return self.allows_automatic("review-outside-pr") and self.provider_route == "claude" and self.quota_weight > 0
 
     def effective_vouchers(self) -> frozenset[str]:
         """Logins permitted to vouch issues or PRs for this repository (always includes the maintainer)."""
@@ -260,6 +267,8 @@ class AutomationService(Service[AutomationConfig, NoInput]):
             raise ModelAdmissionError("model admission denied: issue queueing is disabled", status=409)
         if kind == "review" and not policy.allows_automatic("review-branch"):
             raise ModelAdmissionError("model admission denied: automatic branch review is disabled", status=409)
+        if kind == OUTSIDE_PR_REVIEW and not policy.allows_outside_pr_review():
+            raise ModelAdmissionError("outside PR review requires its own opt-in and a Claude quota allocation", 409)
         if kind in ("council", "composer") and not policy.allows_automatic("investigate-issue"):
             raise ModelAdmissionError("model admission denied: Council investigation is disabled", status=409)
         if policy.quota_weight == 0:
