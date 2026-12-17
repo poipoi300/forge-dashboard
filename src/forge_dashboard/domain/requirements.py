@@ -11,6 +11,7 @@ from typing import Literal
 
 from pydantic import BaseModel, ValidationError
 
+from forge_dashboard.core.host_config import SNAPSHOT_SECRET_ENV_VARS
 from forge_dashboard.manifest.models import Slug, ToolName
 
 FORGE_REPO_ENV = "FORGE_DASHBOARD_FORGE_REPO"
@@ -71,10 +72,12 @@ def read_report(manifest: Path, *, versions: bool = False) -> DoctorReport:
     argv = (*_doctor_command(), "doctor", "--json", "--manifest", str(manifest.absolute()))
     if versions:
         argv = (*argv, "--trust-manifest")
+    doctor_env = {name: value for name, value in os.environ.items() if name not in SNAPSHOT_SECRET_ENV_VARS}
     try:
         completed = subprocess.run(
             argv,
             cwd=Path(__file__).resolve().parent,
+            env=doctor_env,
             capture_output=True,
             # Each of the dashboard manifest's five tools can take two 15-second probes.
             timeout=180 if versions else 60,

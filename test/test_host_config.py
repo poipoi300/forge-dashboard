@@ -12,11 +12,16 @@ from pydantic import ValidationError
 
 from forge_dashboard.core.host_config import (
     DEFAULT_RESERVED_PORTS,
+    DEFAULT_SNAPSHOT_PORT,
     RESERVED_PORTS_ENV,
+    SNAPSHOT_TOKEN_ENV,
+    SNAPSHOT_TOKEN_FILE_ENV,
     HostConfig,
     HostConfigError,
+    SnapshotHostConfig,
     load_host_config,
     parse_reserved_ports_env,
+    resolve_snapshot_token,
     validate_reserved_ports,
 )
 from forge_dashboard.core.paths import DATA_DIR_ENV, DataPaths
@@ -33,11 +38,13 @@ def test_supervisors_do_not_define_hardcoded_reserved_ports_constants() -> None:
 def test_defaults_preserve_existing_reserved_ports_and_round_trip_json(data_paths: DataPaths) -> None:
     config = load_host_config(data_paths, environ={})
     assert config.reserved_ports == DEFAULT_RESERVED_PORTS == (8000, 8317)
-    assert config.model_dump(mode="json") == {"reserved_ports": [8000, 8317]}
+    assert config.snapshot is None
+    assert config.effective_reserved_ports == (8000, 8317)
+    assert config.model_dump(mode="json") == {"reserved_ports": [8000, 8317], "snapshot": None}
     assert HostConfig.model_validate_json(config.model_dump_json()) == config
 
     empty = HostConfig(reserved_ports=())
-    assert empty.model_dump(mode="json") == {"reserved_ports": []}
+    assert empty.model_dump(mode="json") == {"reserved_ports": [], "snapshot": None}
     assert HostConfig.model_validate_json(empty.model_dump_json()) == empty
 
     with pytest.raises(ValidationError):
@@ -232,3 +239,169 @@ def test_dynamic_allocation_skips_configured_reserved_ports_and_allows_unreserve
 
     assert ports.allocate_port(9100, reserved=reserved) == 41234
     assert ports.allocate_port(8000, reserved=reserved) == 8000
+
+
+# --- opt-in snapshot host config and secret isolation ---
+
+
+def test_snapshot_host_config_validation_and_port_reservation(data_paths: DataPaths) -> None:
+    data_paths.root.mkdir(parents=True, exist_ok=True)
+    # Disabled by default: snapshot port is NOT added to effective_reserved_ports.
+    data_paths.host_config.write_text("[snapshot]\nenabled = false\nport = 8762\n", encoding="utf-8")
+    disabled = load_host_config(data_paths, environ={})
+    assert disabled.snapshot is not None and disabled.snapshot.enabled is False
+    assert disabled.effective_reserved_ports == DEFAULT_RESERVED_PORTS
+
+    # Enabled on loopback: allowed_hosts may be empty, and snapshot port is reserved.
+    data_paths.host_config.write_text('[snapshot]\nenabled = true\nhost = "127.0.0.1"\nport = 8765\n', encoding="utf-8")
+    enabled = load_host_config(data_paths, environ={})
+    assert enabled.snapshot is not None and enabled.snapshot.enabled is True
+    assert enabled.effective_reserved_ports == (8000, 8317, 8765)
+
+    # Non-loopback enabled requires explicit allowed_hosts.
+    data_paths.host_config.write_text('[snapshot]\nenabled = true\nhost = "0.0.0.0"\n', encoding="utf-8")
+    with pytest.raises(HostConfigError, match="allowed_hosts"):
+        load_host_config(data_paths, environ={})
+
+    # Non-loopback enabled with normalized allowed_hosts succeeds.
+    data_paths.host_config.write_text(
+        '[snapshot]\nenabled = true\nhost = "0.0.0.0"\nallowed_hosts = ["Worker.LAN", "10.0.0.5", "worker.lan"]\n',
+        encoding="utf-8",
+    )
+    lan_cfg = load_host_config(data_paths, environ={})
+    assert lan_cfg.snapshot is not None
+    assert lan_cfg.snapshot.port == DEFAULT_SNAPSHOT_PORT
+    assert lan_cfg.snapshot.allowed_hosts == ("10.0.0.5", "worker.lan")
+
+    # String allowed_hosts must not be coerced to single characters.
+    data_paths.host_config.write_text('[snapshot]\nenabled = true\nallowed_hosts = "box"\n', encoding="utf-8")
+    with pytest.raises(HostConfigError, match="allowed_hosts"):
+        load_host_config(data_paths, environ={})
+
+    # Empty host or token_file rejected.
+    for bad_toml in (
+        '[snapshot]\nenabled = true\nhost = ""\n',
+        '[snapshot]\nenabled = true\ntoken_file = "   "\n',
+        '[snapshot]\nenabled = "true"\n',
+    ):
+        data_paths.host_config.write_text(bad_toml, encoding="utf-8")
+        with pytest.raises(HostConfigError):
+            load_host_config(data_paths, environ={})
+
+
+def test_raw_token_in_host_toml_is_rejected_without_echoing_secret(data_paths: DataPaths) -> None:
+    secret = "TopSecretSnapshotToken-9f3a7c2e-4b8d-41a6-a5f0-0123456789ab"
+    data_paths.root.mkdir(parents=True, exist_ok=True)
+    data_paths.host_config.write_text(f'[snapshot]\nenabled = true\ntoken = "{secret}"\n', encoding="utf-8")
+    with pytest.raises(HostConfigError) as failure:
+        load_host_config(data_paths, environ={})
+    assert secret not in str(failure.value)
+
+
+def test_resolve_snapshot_token_precedence_permissions_and_crlf(data_paths: DataPaths) -> None:
+    token_env = "EnvTokenValue-1234567890abcdef-9876543210fedcba"
+    token_file_val = "FileTokenValue-abcdef0123456789-fedcba9876543210"
+    data_paths.root.mkdir(parents=True, exist_ok=True)
+    token_path = data_paths.root / "snapshot.token"
+    token_path.write_bytes((token_file_val + "\r\n").encode("utf-8"))
+    if os.name == "posix":
+        token_path.chmod(0o600)
+
+    cfg = SnapshotHostConfig(enabled=True, token_file="snapshot.token")
+
+    # 1. Env token takes precedence over token_file.
+    resolved_env = resolve_snapshot_token(cfg, paths=data_paths, environ={SNAPSHOT_TOKEN_ENV: token_env})
+    assert resolved_env.matches(token_env) and not resolved_env.matches(token_file_val)
+
+    # 2. Empty env var fails loudly rather than falling back to token_file.
+    with pytest.raises(HostConfigError, match=SNAPSHOT_TOKEN_ENV):
+        resolve_snapshot_token(cfg, paths=data_paths, environ={SNAPSHOT_TOKEN_ENV: ""})
+
+    # 3. Relative snapshot.token_file resolves against data_paths.root and strips CRLF.
+    resolved_rel = resolve_snapshot_token(cfg, paths=data_paths, environ={})
+    assert resolved_rel.matches(token_file_val)
+
+    # 4. Env token_file overrides config.token_file.
+    other_token = "OtherFileToken-0011223344556677-8899aabbccddeeff"
+    other_path = data_paths.root / "other.token"
+    other_path.write_text(other_token + "\n", encoding="utf-8")
+    if os.name == "posix":
+        other_path.chmod(0o400)
+    resolved_override = resolve_snapshot_token(
+        cfg, paths=data_paths, environ={SNAPSHOT_TOKEN_FILE_ENV: str(other_path)}
+    )
+    assert resolved_override.matches(other_token)
+
+    with pytest.raises(HostConfigError, match=SNAPSHOT_TOKEN_FILE_ENV):
+        resolve_snapshot_token(cfg, paths=data_paths, environ={SNAPSHOT_TOKEN_FILE_ENV: "   "})
+
+    # 5. Missing token source fails loudly.
+    with pytest.raises(HostConfigError, match="snapshot listener requires"):
+        resolve_snapshot_token(SnapshotHostConfig(enabled=True), paths=data_paths, environ={})
+
+    # 6. POSIX rejects group- or world-accessible token files.
+    if os.name == "posix":
+        token_path.chmod(0o640)
+        with pytest.raises(HostConfigError, match="group- or world-accessible"):
+            resolve_snapshot_token(cfg, paths=data_paths, environ={})
+        token_path.chmod(0o600)
+
+    # 7. Directory, oversized, invalid UTF-8, and weak token files fail cleanly without echoing content.
+    dir_path = data_paths.root / "token-dir"
+    dir_path.mkdir()
+    with pytest.raises(HostConfigError, match="regular file"):
+        resolve_snapshot_token(SnapshotHostConfig(enabled=True, token_file=str(dir_path)), paths=data_paths, environ={})
+
+    big_path = data_paths.root / "big.token"
+    big_path.write_text("A" * 5000, encoding="utf-8")
+    if os.name == "posix":
+        big_path.chmod(0o600)
+    with pytest.raises(HostConfigError, match="maximum size"):
+        resolve_snapshot_token(SnapshotHostConfig(enabled=True, token_file=str(big_path)), paths=data_paths, environ={})
+
+    bad_utf8 = data_paths.root / "bad.token"
+    bad_utf8.write_bytes(b"\xff\xfe\xfd" * 16)
+    if os.name == "posix":
+        bad_utf8.chmod(0o600)
+    with pytest.raises(HostConfigError, match="not valid UTF-8"):
+        resolve_snapshot_token(SnapshotHostConfig(enabled=True, token_file=str(bad_utf8)), paths=data_paths, environ={})
+
+    weak_secret = "weak-secret-123"
+    token_path.write_text(weak_secret, encoding="utf-8")
+    with pytest.raises(HostConfigError) as weak_err:
+        resolve_snapshot_token(cfg, paths=data_paths, environ={})
+    assert weak_secret not in str(weak_err.value)
+
+
+def test_snapshot_secret_env_vars_are_stripped_from_children_but_forwarded_to_runner_api(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from forge_dashboard.process import tree
+    from forge_dashboard.supervisor.core import Endpoint
+
+    token = "RunnerForwardToken-0123456789abcdef-fedcba9876543210"
+    monkeypatch.setenv(SNAPSHOT_TOKEN_ENV, token)
+    monkeypatch.setenv(SNAPSHOT_TOKEN_FILE_ENV, "/tmp/token-file")
+
+    # Generic child environments never inherit snapshot secrets.
+    assert SNAPSHOT_TOKEN_ENV not in tree.inherited_env()
+    assert SNAPSHOT_TOKEN_FILE_ENV not in tree.inherited_env()
+    assert SNAPSHOT_TOKEN_ENV not in tree.child_env()
+    assert SNAPSHOT_TOKEN_FILE_ENV not in tree.child_env()
+
+    # Runner captures and strips snapshot env vars from its own os.environ (protecting browser launches),
+    # and forwards them explicitly only to `api`, never to `web`.
+    from forge_dashboard.runner.__main__ import _capture_and_strip_snapshot_env
+
+    captured = _capture_and_strip_snapshot_env()
+    assert SNAPSHOT_TOKEN_ENV not in os.environ
+    assert SNAPSHOT_TOKEN_FILE_ENV not in os.environ
+    specs = {spec.name: spec for spec in runner_specs.dashboard_specs(dev=True, api_env=captured)}
+    api_plan = specs["api"].plan(Endpoint("127.0.0.1", 8760), {})
+    web_plan = specs["web"].plan(Endpoint("127.0.0.1", 8761), {"api": Endpoint("127.0.0.1", 8760)})
+    assert api_plan.env[SNAPSHOT_TOKEN_ENV] == token
+    assert api_plan.env[SNAPSHOT_TOKEN_FILE_ENV] == "/tmp/token-file"
+    assert SNAPSHOT_TOKEN_ENV not in web_plan.env
+    assert SNAPSHOT_TOKEN_FILE_ENV not in web_plan.env
+    assert tree.child_env(api_plan.env)[SNAPSHOT_TOKEN_ENV] == token
+    assert SNAPSHOT_TOKEN_ENV not in tree.child_env(web_plan.env)

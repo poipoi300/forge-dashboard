@@ -71,6 +71,8 @@ def _isolated_data_dir(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> Itera
     """No test ever touches the real per-user data dir or live agent session stores."""
     monkeypatch.setenv("FORGE_DASHBOARD_DATA_DIR", str(tmp_path / "default-data"))
     monkeypatch.delenv("FORGE_DASHBOARD_RESERVED_PORTS", raising=False)
+    monkeypatch.delenv("FORGE_DASHBOARD_SNAPSHOT_TOKEN", raising=False)
+    monkeypatch.delenv("FORGE_DASHBOARD_SNAPSHOT_TOKEN_FILE", raising=False)
     agent_homes = tmp_path / "agent-homes"
     monkeypatch.setenv("CLAUDE_CONFIG_DIR", str(agent_homes / "claude"))
     monkeypatch.setenv("CODEX_HOME", str(agent_homes / "codex"))
