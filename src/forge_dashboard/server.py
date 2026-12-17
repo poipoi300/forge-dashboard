@@ -35,6 +35,7 @@ from forge_dashboard.api.access import LOOPBACK_HOSTS, is_loopback_host, parse_h
 from forge_dashboard.api.app import create_app
 from forge_dashboard.api.routes import ROUTE_INSTALLERS
 from forge_dashboard.container import build_runtime
+from forge_dashboard.core.host_config import HostConfig, HostConfigError, load_host_config
 from forge_dashboard.core.paths import DataPaths
 from forge_dashboard.core.runtime import Runtime
 
@@ -51,9 +52,14 @@ def advertised_host(host: str) -> str:
 
 
 def build_app(
-    paths: DataPaths, static_dir: Path | None, url: str, allowed_hosts: Iterable[str] = LOOPBACK_HOSTS
+    paths: DataPaths,
+    static_dir: Path | None,
+    url: str,
+    allowed_hosts: Iterable[str] = LOOPBACK_HOSTS,
+    *,
+    host_config: HostConfig | None = None,
 ) -> tuple[Runtime, FastAPI]:
-    runtime = build_runtime(paths)
+    runtime = build_runtime(paths, host_config=host_config)
     runtime.dashboard_url = url
 
     async def on_ready(ready_runtime: Runtime) -> None:
@@ -77,8 +83,9 @@ def server_endpoint(host: str, port: int, allow_hosts: Iterable[str]) -> tuple[s
 
 async def serve(host: str, port: int, static_dir: Path | None, allow_hosts: Iterable[str] = ()) -> None:
     paths = DataPaths.default()
+    host_config = load_host_config(paths)
     url, allowed_hosts = server_endpoint(host, port, allow_hosts)
-    _runtime, app = build_app(paths, static_dir, url, allowed_hosts)
+    _runtime, app = build_app(paths, static_dir, url, allowed_hosts, host_config=host_config)
     config = uvicorn.Config(app, host=host, port=port, log_level="info", ws="websockets", lifespan="on")
     server = uvicorn.Server(config)
     try:
@@ -116,7 +123,10 @@ def main(argv: Sequence[str] | None = None) -> int:
             "name every host name clients will use with --allow-host to confirm"
         )
     static = None if args.no_static or not args.static.is_dir() else args.static
-    asyncio.run(serve(args.host, args.port, static, args.allow_host))
+    try:
+        asyncio.run(serve(args.host, args.port, static, args.allow_host))
+    except HostConfigError as error:
+        raise SystemExit(f"error: {error}") from error
     return 0
 
 

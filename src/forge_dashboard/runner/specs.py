@@ -21,7 +21,6 @@ WEB = REPO_ROOT / "web"
 DIST = WEB / "dist"
 API_PREFERRED_PORT = 8760
 WEB_PREFERRED_PORT = 8761
-RESERVED_PORTS = (8000, 8317)
 
 INSTALL_INPUTS = ("package.json", "bun.lock")
 BUILD_INPUTS = ("package.json", "bun.lock", "build.ts", "tsconfig.json", "bunfig.toml", "src")

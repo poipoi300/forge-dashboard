@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import os
+from collections.abc import Mapping
 from dataclasses import dataclass
 from pathlib import Path
 
@@ -24,8 +25,9 @@ class DataPaths:
     root: Path
 
     @classmethod
-    def default(cls) -> DataPaths:
-        override = os.environ.get(DATA_DIR_ENV)
+    def default(cls, environ: Mapping[str, str] | None = None) -> DataPaths:
+        env = os.environ if environ is None else environ
+        override = env.get(DATA_DIR_ENV)
         root = Path(override) if override else platformdirs.user_data_path(APP_NAME, appauthor=False)
         return cls(root=root)
 
@@ -57,6 +59,11 @@ class DataPaths:
     def server_file(self) -> Path:
         """Written by a running API server so the CLI can find it."""
         return self.root / "server.json"
+
+    @property
+    def host_config(self) -> Path:
+        """Host-local dashboard configuration (TOML), not shared across machines."""
+        return self.root / "host.toml"
 
     def ensure(self) -> None:
         for directory in (self.root, self.jobs, self.worktrees, self.reports, self.transcripts, self.backups):

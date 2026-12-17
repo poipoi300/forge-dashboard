@@ -53,7 +53,6 @@ if TYPE_CHECKING:
     from forge_dashboard.core.runtime import Runtime
 
 LAUNCH_TIMEOUT_S = 180
-RESERVED_PORTS = (8000, 8317)
 # A service in these states keeps the spec it started with; it is re-synced once it settles.
 _BUSY_STATES = ACTIVE_STATES | {ServiceState.STOPPING}
 # Supervisor events after which a service is no longer running.
@@ -234,6 +233,9 @@ class ProjectServicesService(Service[ProjectServicesConfig, ProjectServicesState
 
     @override
     async def start(self) -> None:
+        reserved = self.runtime.host_config.reserved_ports
+        for supervisor in self._supervisors.values():
+            supervisor.set_reserved_ports(reserved)
         self._background.spawn(
             repeat(self._scan_external, lambda: self.config.external_scan_s, label="external service scan"),
             "services-external",
@@ -272,7 +274,7 @@ class ProjectServicesService(Service[ProjectServicesConfig, ProjectServicesState
                 log_tag="dashboard",
                 on_change=self._changed,
                 on_event=self._event_handler(record.id),
-                reserved_ports=RESERVED_PORTS,
+                reserved_ports=self.runtime.host_config.reserved_ports,
             )
         self._sync_specs(record.id)
         self._publish()

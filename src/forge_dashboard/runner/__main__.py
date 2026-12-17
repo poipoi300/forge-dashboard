@@ -15,11 +15,12 @@ import contextlib
 import signal
 import sys
 import webbrowser
-from collections.abc import Callable, Sequence
+from collections.abc import Callable, Iterable, Sequence
 
+from forge_dashboard.core.host_config import HostConfigError, load_host_config, validate_reserved_ports
 from forge_dashboard.domain.requirements import DoctorError, read_report
 from forge_dashboard.process import ports
-from forge_dashboard.runner.specs import REPO_ROOT, RESERVED_PORTS, browser_target, dashboard_specs
+from forge_dashboard.runner.specs import REPO_ROOT, browser_target, dashboard_specs
 from forge_dashboard.runner.tui import RunnerApp
 from forge_dashboard.supervisor.core import ServiceSpec, Supervisor, SupervisorEvent, SupervisorEventKind
 
@@ -46,8 +47,15 @@ def select(specs: list[ServiceSpec], only: Sequence[str] | None) -> list[Service
     return [spec for spec in specs if spec.name in only]
 
 
-def preflight(specs: list[ServiceSpec]) -> list[str]:
+def _resolve_reserved_ports(reserved_ports: Iterable[int] | None) -> tuple[int, ...]:
+    if reserved_ports is None:
+        return load_host_config().reserved_ports
+    return validate_reserved_ports(reserved_ports)
+
+
+def preflight(specs: list[ServiceSpec], *, reserved_ports: Iterable[int] | None = None) -> list[str]:
     """Port problems that would stop a service from starting."""
+    reserved = frozenset(_resolve_reserved_ports(reserved_ports))
     problems: list[str] = []
     for spec in specs:
         request = spec.port
@@ -57,9 +65,12 @@ def preflight(specs: list[ServiceSpec]) -> list[str]:
                 for holder in ports.holders([request.pinned])
             )
     reserved_conflicts = [
-        f"{spec.name}: preferred port {spec.port.preferred} belongs to other software"
+        f"{spec.name}: preferred port {spec.port.preferred} is reserved on this host"
         for spec in specs
-        if spec.port is not None and spec.port.preferred in RESERVED_PORTS
+        if spec.port is not None
+        and spec.port.policy == "dynamic"
+        and spec.port.preferred is not None
+        and spec.port.preferred in reserved
     ]
     return problems + reserved_conflicts
 
@@ -88,11 +99,18 @@ def _opener(enabled: bool) -> Callable[[str], object]:
     return open_url
 
 
-async def run_plain(specs: list[ServiceSpec], *, open_target: str | None, open_url: Callable[[str], object]) -> int:
+async def run_plain(
+    specs: list[ServiceSpec],
+    *,
+    open_target: str | None,
+    open_url: Callable[[str], object],
+    reserved_ports: Iterable[int] | None = None,
+) -> int:
     """Supervise without a TUI: prefixed log lines on stdout until interrupted."""
     stop = asyncio.Event()
     opened = False
     supervisor: Supervisor
+    reserved = _resolve_reserved_ports(reserved_ports)
 
     def on_line(service: str, line: str) -> None:
         print(f"[{service}] {line}", flush=True)
@@ -107,7 +125,7 @@ async def run_plain(specs: list[ServiceSpec], *, open_target: str | None, open_u
                 print(f"[runner] open {url}", flush=True)
                 open_url(url)
 
-    supervisor = Supervisor(specs, log_tag="runner", on_line=on_line, on_event=on_event, reserved_ports=RESERVED_PORTS)
+    supervisor = Supervisor(specs, log_tag="runner", on_line=on_line, on_event=on_event, reserved_ports=reserved)
     loop = asyncio.get_running_loop()
     for name in ("SIGINT", "SIGTERM", "SIGBREAK"):
         signum = getattr(signal, name, None)
@@ -127,22 +145,33 @@ def main(argv: Sequence[str] | None = None) -> int:
     args = build_parser().parse_args(argv)
     specs = select(dashboard_specs(dev=args.dev), args.only)
     if args.check:
-        problems = _tool_problems() + preflight(specs)
+        problems = _tool_problems()
+        try:
+            reserved = load_host_config().reserved_ports
+        except HostConfigError as error:
+            problems.append(str(error))
+            problems.extend(preflight(specs, reserved_ports=()))
+        else:
+            problems.extend(preflight(specs, reserved_ports=reserved))
         for problem in problems:
             print(f"problem: {problem}")
         print("ok" if not problems else f"{len(problems)} problem(s)")
         return 0 if not problems else 1
+    try:
+        reserved = load_host_config().reserved_ports
+    except HostConfigError as error:
+        raise SystemExit(f"error: {error}") from error
     target = browser_target(args.dev)
     open_target = target if any(spec.name == target for spec in specs) else None
     open_url = _opener(not args.no_browser)
     if args.plain or not sys.stdout.isatty():
         try:
-            return asyncio.run(run_plain(specs, open_target=open_target, open_url=open_url))
+            return asyncio.run(run_plain(specs, open_target=open_target, open_url=open_url, reserved_ports=reserved))
         except KeyboardInterrupt:
             return 0
     app: RunnerApp
     supervisor = Supervisor(
-        specs, log_tag="runner", on_change=lambda: app.supervisor_changed(), reserved_ports=RESERVED_PORTS
+        specs, log_tag="runner", on_change=lambda: app.supervisor_changed(), reserved_ports=reserved
     )
     app = RunnerApp(
         supervisor,
