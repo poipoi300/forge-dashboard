@@ -253,12 +253,16 @@ export function inDialog(): ReturnType<typeof within> {
 function resetStores(): void {
   useStream.setState({ connection: "live", connectedAt: null, states: {}, events: [] });
   localStorage.clear();
+  document.title = "";
+  delete document.documentElement.dataset.screenshot;
   usePreferences.setState({
     theme: "system",
     density: "comfortable",
     overview: "grid",
     savedViews: [],
     tableColumns: null,
+    screenshotMode: false,
+    screenshotSession: null,
   });
   useClock.setState({ now: NOW_MS });
 }

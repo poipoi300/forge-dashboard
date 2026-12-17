@@ -7,6 +7,8 @@ const DEFAULTS = {
   overview: "grid",
   savedViews: [],
   tableColumns: null,
+  screenshotMode: false,
+  screenshotSession: null,
 } as const;
 
 beforeEach(() => {
@@ -53,8 +55,12 @@ describe("preference actions", () => {
 
   test("preferences are written to local storage so they survive a reload", () => {
     usePreferences.getState().setTheme("light");
+    usePreferences.getState().setScreenshotMode(true);
+    usePreferences.getState().setScreenshotSession(true);
     const stored = JSON.parse(localStorage.getItem("forge-dashboard-preferences") ?? "null");
     expect(stored.state.theme).toBe("light");
+    expect(stored.state.screenshotMode).toBe(true);
+    expect("screenshotSession" in stored.state).toBe(false);
   });
 });
 
