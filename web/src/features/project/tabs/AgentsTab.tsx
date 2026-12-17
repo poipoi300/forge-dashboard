@@ -6,6 +6,7 @@ import type { Schemas } from "@/api/client";
 import { useAction } from "@/api/query";
 import { RelativeTime } from "@/components/data";
 import { Markdown } from "@/components/Markdown";
+import { Private } from "@/components/Privacy";
 import { EmptyState, QueryState, Section } from "@/components/states";
 import { StatusMark } from "@/components/status";
 import { duration } from "@/lib/time";
@@ -39,19 +40,39 @@ function resultText(content: unknown): string {
   return JSON.stringify(content, null, 2);
 }
 
+const KNOWN_PROVIDERS = new Set(["claude", "codex", "grok", "opencode", "t3", "custom"]);
+
 /** One stream-json record from `claude -p --output-format stream-json`. */
 function TranscriptRecord({ record }: { record: Record<string, unknown> }) {
   const type = String(record.type ?? "");
   if (type === "system") {
-    const label = record.model
-      ? String(record.model)
-      : record.provider
-        ? String(record.provider)
-        : null;
+    const provider = record.provider ? String(record.provider) : null;
     return (
       <p className="text-2xs text-ink-3">
-        session started{label ? ` · ${label}` : ""}
-        {record.cwd ? ` · ${String(record.cwd)}` : ""}
+        session started
+        {record.model ? (
+          <>
+            {" · "}
+            <Private field="AgentRunRecord.model">{String(record.model)}</Private>
+          </>
+        ) : provider ? (
+          <>
+            {" · "}
+            <Private
+              field={
+                KNOWN_PROVIDERS.has(provider) ? "AgentRunRecord.provider" : "Transcript.content"
+              }
+            >
+              {provider}
+            </Private>
+          </>
+        ) : null}
+        {record.cwd ? (
+          <>
+            {" · "}
+            <Private field="AgentProcess.cwd">{String(record.cwd)}</Private>
+          </>
+        ) : null}
       </p>
     );
   }
@@ -69,7 +90,9 @@ function TranscriptRecord({ record }: { record: Record<string, unknown> }) {
             : ""}
         </p>
         {typeof record.result === "string" ? (
-          <Markdown className="mt-1">{record.result}</Markdown>
+          <Markdown field="Transcript.content" className="mt-1">
+            {record.result}
+          </Markdown>
         ) : null}
       </div>
     );
@@ -81,10 +104,12 @@ function TranscriptRecord({ record }: { record: Record<string, unknown> }) {
           const key = `${type}-${index}`;
           if (part.type === "text" && part.text) {
             return type === "assistant" ? (
-              <Markdown key={key}>{part.text}</Markdown>
+              <Markdown key={key} field="Transcript.content">
+                {part.text}
+              </Markdown>
             ) : (
               <p key={key} className="rounded-sm bg-hover px-2 py-1 text-xs whitespace-pre-wrap">
-                {part.text}
+                <Private field="Transcript.content">{part.text}</Private>
               </p>
             );
           }
@@ -92,10 +117,14 @@ function TranscriptRecord({ record }: { record: Record<string, unknown> }) {
             return (
               <details key={key} className="rounded-sm border border-rule">
                 <summary className="cursor-pointer px-2 py-0.5 font-mono text-2xs text-info-ink">
-                  {part.name}
+                  <Private field="Transcript.content" fallback="Tool call">
+                    {part.name}
+                  </Private>
                 </summary>
                 <pre className="max-h-60 overflow-auto px-2 py-1 font-mono text-2xs">
-                  {JSON.stringify(part.input, null, 2)}
+                  <Private field="Transcript.content" block>
+                    {JSON.stringify(part.input, null, 2)}
+                  </Private>
                 </pre>
               </details>
             );
@@ -118,7 +147,9 @@ function TranscriptRecord({ record }: { record: Record<string, unknown> }) {
                   {part.is_error ? "tool error" : "tool result"}
                 </summary>
                 <pre className="max-h-60 overflow-auto px-2 py-1 font-mono text-2xs whitespace-pre-wrap">
-                  {resultText(part.content)}
+                  <Private field="Transcript.content" block>
+                    {resultText(part.content)}
+                  </Private>
                 </pre>
               </details>
             );
@@ -129,7 +160,11 @@ function TranscriptRecord({ record }: { record: Record<string, unknown> }) {
     );
   }
   return (
-    <pre className="overflow-auto font-mono text-2xs text-ink-3">{JSON.stringify(record)}</pre>
+    <pre className="overflow-auto font-mono text-2xs text-ink-3">
+      <Private field="Transcript.content" block>
+        {JSON.stringify(record)}
+      </Private>
+    </pre>
   );
 }
 
@@ -150,7 +185,9 @@ function Transcript({ run }: { run: AgentRun }) {
                 The brief the agent was given
               </summary>
               <pre className="mt-1 max-h-72 overflow-auto rounded-sm bg-surface-sunk px-3 py-2 font-mono text-2xs whitespace-pre-wrap">
-                {data.prompt}
+                <Private field="Transcript.prompt" block>
+                  {data.prompt}
+                </Private>
               </pre>
             </details>
           ) : null}
@@ -205,7 +242,8 @@ export function AgentsTab({ project }: TabProps) {
                           {process.provider} running (pid {process.pid})
                         </StatusMark>{" "}
                         <span className="text-ink-3">
-                          since <RelativeTime at={process.started_at} /> in {process.cwd}
+                          since <RelativeTime at={process.started_at} /> in{" "}
+                          <Private field="AgentProcess.cwd">{process.cwd}</Private>
                         </span>
                       </li>
                     ))}
@@ -220,7 +258,13 @@ export function AgentsTab({ project }: TabProps) {
                       >
                         <span className="min-w-0">
                           <span className="block truncate text-sm">
-                            {session.first_prompt ?? "(no prompt recorded)"}
+                            {session.first_prompt ? (
+                              <Private field="ClaudeSession.first_prompt">
+                                {session.first_prompt}
+                              </Private>
+                            ) : (
+                              "(no prompt recorded)"
+                            )}
                           </span>
                           <span className="block text-2xs text-ink-3">
                             {session.provider} · {session.message_count} messages ·{" "}
@@ -258,7 +302,12 @@ export function AgentsTab({ project }: TabProps) {
                         <span className="min-w-0">
                           <span className="block truncate text-sm">{run.kind}</span>
                           <span className="block text-2xs text-ink-3">
-                            {run.provider} · {run.model ?? "default model"}
+                            {run.provider} ·{" "}
+                            {run.model ? (
+                              <Private field="AgentRunRecord.model">{run.model}</Private>
+                            ) : (
+                              "default model"
+                            )}
                             {run.turns !== null ? ` · ${run.turns} turns` : ""}
                             {run.cost_usd !== null ? ` · $${run.cost_usd.toFixed(3)}` : ""}
                             {run.duration_ms !== null

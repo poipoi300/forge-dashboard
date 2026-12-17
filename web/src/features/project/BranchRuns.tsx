@@ -7,6 +7,7 @@ import type { Schemas } from "@/api/client";
 import { useAction } from "@/api/query";
 import { DiffView } from "@/components/DiffView";
 import { RelativeTime } from "@/components/data";
+import { Private, usePrivacy } from "@/components/Privacy";
 import { QueryState } from "@/components/states";
 import { StatusMark } from "@/components/status";
 import { Button } from "@/components/ui/button";
@@ -53,8 +54,10 @@ function BranchDiff({ runId }: { runId: number }) {
 
 function RunCard({ run }: { run: BranchRun }) {
   const [showDiff, setShowDiff] = useState(false);
+  const privacy = usePrivacy();
   const context = { projectId: run.project_id };
   const tone = STATE_TONE[run.state] ?? "neutral";
+  const safePrUrl = run.pr_url ? privacy.href("BranchRun.pr_url", run.pr_url) : undefined;
   return (
     <li className="flex flex-col gap-2 px-3 py-2.5">
       <div className="flex flex-wrap items-center justify-between gap-2">
@@ -62,14 +65,19 @@ function RunCard({ run }: { run: BranchRun }) {
           <StatusMark tone={tone} strong={tone === "bad"}>
             {run.state}
           </StatusMark>
-          <span className="truncate text-sm font-medium">{run.title}</span>
+          <span className="truncate text-sm font-medium">
+            <Private field="BranchRun.title">{run.title}</Private>
+          </span>
         </span>
         <span className="text-2xs text-ink-3">
           {run.kind} · <RelativeTime at={run.updated_at} />
         </span>
       </div>
       <p className="font-mono text-2xs text-ink-3">
-        {run.branch} from {run.base_branch}@{run.base_sha.slice(0, 8)} · {run.files_changed} files
+        <Private field="BranchRun.branch">{run.branch}</Private> from{" "}
+        <Private field="BranchRun.base_branch">{run.base_branch}</Private>@
+        <Private field="BranchRun.base_sha">{run.base_sha.slice(0, 8)}</Private> ·{" "}
+        {run.files_changed} files
         {run.agent_attempts ? ` · agent ×${run.agent_attempts}` : ""}
       </p>
       {run.compliance_before && run.compliance_after ? (
@@ -79,12 +87,24 @@ function RunCard({ run }: { run: BranchRun }) {
             {run.compliance_after.passing}/{run.compliance_after.total}
           </span>
           {run.still_failing.length ? (
-            <span className="text-amber-ink"> · still failing: {run.still_failing.join(", ")}</span>
+            <span className="text-amber-ink">
+              {" "}
+              · still failing:{" "}
+              <Private field="BranchRun.still_failing">{run.still_failing.join(", ")}</Private>
+            </span>
           ) : null}
         </p>
       ) : null}
-      {run.summary ? <p className="text-xs text-ink-2">{run.summary}</p> : null}
-      {run.error ? <p className="text-xs text-signal-ink">{run.error}</p> : null}
+      {run.summary ? (
+        <p className="text-xs text-ink-2">
+          <Private field="BranchRun.summary">{run.summary}</Private>
+        </p>
+      ) : null}
+      {run.error ? (
+        <p className="text-xs text-signal-ink">
+          <Private field="BranchRun.error">{run.error}</Private>
+        </p>
+      ) : null}
       {run.checks.length ? (
         <div className="flex flex-wrap gap-2">
           {run.checks.map((check) => (
@@ -94,7 +114,7 @@ function RunCard({ run }: { run: BranchRun }) {
                 check.outcome === "passed" ? "good" : check.outcome === "never" ? "neutral" : "bad"
               }
             >
-              {check.label}
+              <Private field="CheckOutcomeBrief.label">{check.label}</Private>
             </StatusMark>
           ))}
         </div>
@@ -107,17 +127,25 @@ function RunCard({ run }: { run: BranchRun }) {
             </StatusMark>
             <code
               className="text-2xs text-ink-3"
-              title={`${run.review.base_sha} → ${run.review.head_sha}`}
+              title={privacy.attr(
+                "BranchReview.head_sha",
+                `${run.review.base_sha} → ${run.review.head_sha}`,
+              )}
             >
-              {run.review.base_sha.slice(0, 8)} → {run.review.head_sha.slice(0, 8)}
+              <Private field="BranchReview.base_sha">{run.review.base_sha.slice(0, 8)}</Private> →{" "}
+              <Private field="BranchReview.head_sha">{run.review.head_sha.slice(0, 8)}</Private>
             </code>
           </div>
           {run.review.verdict ? (
             <p className="whitespace-pre-wrap break-words text-xs text-ink-2">
-              {run.review.verdict}
+              <Private field="BranchReview.verdict">{run.review.verdict}</Private>
             </p>
           ) : null}
-          {run.review.error ? <p className="text-xs text-signal-ink">{run.review.error}</p> : null}
+          {run.review.error ? (
+            <p className="text-xs text-signal-ink">
+              <Private field="BranchReview.error">{run.review.error}</Private>
+            </p>
+          ) : null}
         </div>
       ) : null}
       <div className="flex flex-wrap gap-1.5">
@@ -169,7 +197,11 @@ function RunCard({ run }: { run: BranchRun }) {
         ) : null}
         {run.pr_url ? (
           <Button asChild variant="link" size="xs">
-            <a href={run.pr_url} target="_blank" rel="noreferrer">
+            <a
+              href={safePrUrl}
+              target={safePrUrl ? "_blank" : undefined}
+              rel={safePrUrl ? "noreferrer" : undefined}
+            >
               Pull request
             </a>
           </Button>

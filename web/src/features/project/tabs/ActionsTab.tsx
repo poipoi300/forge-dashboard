@@ -10,6 +10,7 @@ import { ApiError, call, type Schemas } from "@/api/client";
 import { useAction } from "@/api/query";
 import { useServiceState } from "@/api/stream";
 import { RelativeTime } from "@/components/data";
+import { Private, usePrivacy } from "@/components/Privacy";
 import { EmptyState, QueryState, Section } from "@/components/states";
 import { Chip } from "@/components/status";
 import { Button } from "@/components/ui/button";
@@ -33,6 +34,7 @@ import type { TabProps } from "../ProjectPage";
 type ActionInfo = Schemas["ActionInfo"];
 
 function CustomAction({ projectId, action }: { projectId: string; action: ActionInfo }) {
+  const privacy = usePrivacy();
   const schema = (action.params ?? null) as JsonSchema | null;
   const [open, setOpen] = useState(false);
   const [params, setParams] = useState<unknown>({});
@@ -53,14 +55,28 @@ function CustomAction({ projectId, action }: { projectId: string; action: Action
         params: schema ? (params as Record<string, unknown>) : {},
       });
       setOpen(false);
-      toast(`Started: ${job.title}`, {
-        action: { label: "View job", onClick: () => navigate(`/jobs/${job.job_id}`) },
-      });
+      toast(
+        <>
+          Started: <Private field="JobRef.title">{job.title}</Private>
+        </>,
+        {
+          action: { label: "View job", onClick: () => navigate(`/jobs/${job.job_id}`) },
+        },
+      );
       await queryClient.invalidateQueries();
     } catch (failure) {
       const message = failure instanceof ApiError ? failure.detail : String(failure);
       if (needsDialog) setError(message);
-      else toast.error(`${action.label} failed`, { description: message });
+      else
+        toast.error(
+          <>
+            <Private field="ActionInfo.label" fallback="Action">
+              {action.label}
+            </Private>{" "}
+            failed
+          </>,
+          { description: <Private field="Error.detail">{message}</Private> },
+        );
     } finally {
       setBusy(false);
     }
@@ -70,17 +86,21 @@ function CustomAction({ projectId, action }: { projectId: string; action: Action
     <li className="flex items-center justify-between gap-3 py-2">
       <div className="min-w-0">
         <p className="flex items-center gap-2 text-sm font-medium">
-          {action.label}
+          <Private field="ActionInfo.label">{action.label}</Private>
           {action.requires_service ? (
             <Chip title="Runs against this service, which must be running">
-              needs {action.requires_service}
+              needs <Private field="ActionInfo.requires_service">{action.requires_service}</Private>
             </Chip>
           ) : null}
           {action.danger ? (
             <Chip className="border-signal/40 text-signal-ink">destructive</Chip>
           ) : null}
         </p>
-        {action.description ? <p className="text-xs text-ink-3">{action.description}</p> : null}
+        {action.description ? (
+          <p className="text-xs text-ink-3">
+            <Private field="ActionInfo.description">{action.description}</Private>
+          </p>
+        ) : null}
       </div>
       <Button
         variant={action.danger ? "destructive" : "outline"}
@@ -110,30 +130,71 @@ function CustomAction({ projectId, action }: { projectId: string; action: Action
             }}
           >
             <DialogHeader>
-              <DialogTitle>{action.label}</DialogTitle>
+              {privacy.isIdentifying("ActionInfo.label") ? (
+                <>
+                  <DialogTitle className="sr-only">Run action</DialogTitle>
+                  <p className="text-lg leading-none font-semibold">
+                    <Private field="ActionInfo.label">{action.label}</Private>
+                  </p>
+                </>
+              ) : (
+                <DialogTitle>{action.label}</DialogTitle>
+              )}
               {action.description ? (
-                <DialogDescription>{action.description}</DialogDescription>
+                privacy.isIdentifying("ActionInfo.description") ? (
+                  <>
+                    <DialogDescription className="sr-only">Action parameters</DialogDescription>
+                    <p className="text-sm text-muted-foreground">
+                      <Private field="ActionInfo.description">{action.description}</Private>
+                    </p>
+                  </>
+                ) : (
+                  <DialogDescription>{action.description}</DialogDescription>
+                )
               ) : null}
             </DialogHeader>
             {schema ? (
               <SchemaForm schema={schema} root={schema} value={params} onChange={setParams} />
             ) : null}
             {action.danger ? (
-              <label className="flex flex-col gap-1.5 text-sm">
-                <span>
-                  Type{" "}
-                  <code className="rounded-sm bg-hover px-1 font-mono text-xs">{action.id}</code> to
-                  confirm.
-                </span>
-                <Input value={typed} onChange={(event) => setTyped(event.target.value)} autoFocus />
-              </label>
+              privacy.isIdentifying("Confirm.expected") ? (
+                <div className="flex flex-col gap-1.5 text-sm">
+                  <span>
+                    Type{" "}
+                    <code className="rounded-sm bg-hover px-1 font-mono text-xs">
+                      <Private field="Confirm.expected">{action.id}</Private>
+                    </code>{" "}
+                    to confirm.
+                  </span>
+                  <Input
+                    aria-label="Confirmation text"
+                    {...privacy.inputProps("Confirm.expected", typed)}
+                    value={typed}
+                    onChange={(event) => setTyped(event.target.value)}
+                    autoFocus
+                  />
+                </div>
+              ) : (
+                <label className="flex flex-col gap-1.5 text-sm">
+                  <span>
+                    Type{" "}
+                    <code className="rounded-sm bg-hover px-1 font-mono text-xs">{action.id}</code>{" "}
+                    to confirm.
+                  </span>
+                  <Input
+                    value={typed}
+                    onChange={(event) => setTyped(event.target.value)}
+                    autoFocus
+                  />
+                </label>
+              )
             ) : null}
             {error ? (
               <p
                 role="alert"
                 className="rounded-md border border-signal/40 bg-signal-wash px-3 py-2 text-sm text-signal-ink"
               >
-                {error}
+                <Private field="Error.detail">{error}</Private>
               </p>
             ) : null}
             <DialogFooter>
@@ -146,7 +207,10 @@ function CustomAction({ projectId, action }: { projectId: string; action: Action
                 disabled={busy || (action.danger && typed !== action.id)}
               >
                 {busy ? <Loader2 className="animate-spin" /> : null}
-                Run {action.label}
+                Run{" "}
+                <Private field="ActionInfo.label" fallback="action">
+                  {action.label}
+                </Private>
               </Button>
             </DialogFooter>
           </form>
@@ -157,6 +221,7 @@ function CustomAction({ projectId, action }: { projectId: string; action: Action
 }
 
 function Artifacts({ projectId, isGit }: { projectId: string; isGit: boolean }) {
+  const privacy = usePrivacy();
   // Without git nothing says which folders are disposable, so the user opts in explicitly.
   const [allowWithoutGit, setAllowWithoutGit] = useState(false);
   const sizes = useAction(
@@ -188,6 +253,9 @@ function Artifacts({ projectId, isGit }: { projectId: string; isGit: boolean }) 
                 <li key={artifact.path} className="flex items-center gap-2 py-1">
                   <Checkbox
                     id={`artifact-${artifact.path}`}
+                    aria-label={
+                      privacy.isIdentifying("Artifact.path") ? "Select build output" : undefined
+                    }
                     checked={chosen.includes(artifact.path)}
                     onCheckedChange={(checked) =>
                       setChosen(
@@ -201,7 +269,9 @@ function Artifacts({ projectId, isGit }: { projectId: string; isGit: boolean }) 
                     htmlFor={`artifact-${artifact.path}`}
                     className="flex min-w-0 flex-1 justify-between gap-2"
                   >
-                    <span className="truncate font-mono text-xs">{artifact.path}</span>
+                    <span className="truncate font-mono text-xs">
+                      <Private field="Artifact.path">{artifact.path}</Private>
+                    </span>
                     <span className="figures shrink-0 text-xs">
                       {bytes(artifact.size_bytes)}{" "}
                       <span className="text-ink-3">{artifact.kind}</span>
@@ -314,9 +384,19 @@ export function ActionsTab({ project, detail }: TabProps) {
                       className="grid grid-cols-[minmax(0,1fr)_auto] items-center gap-3 py-1.5 hover:bg-hover"
                     >
                       <span className="min-w-0">
-                        <span className="block truncate text-sm">{job.title}</span>
+                        <span className="block truncate text-sm">
+                          <Private field="JobSummary.title" fallback="Job">
+                            {job.title}
+                          </Private>
+                        </span>
                         <span className="block truncate text-2xs text-ink-3">
-                          {job.summary ?? job.error ?? job.kind}
+                          {job.summary ? (
+                            <Private field="JobSummary.summary">{job.summary}</Private>
+                          ) : job.error ? (
+                            <Private field="JobSummary.error">{job.error}</Private>
+                          ) : (
+                            job.kind
+                          )}
                         </span>
                       </span>
                       <span className="flex items-center gap-2 text-2xs text-ink-3">

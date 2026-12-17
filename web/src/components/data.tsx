@@ -1,7 +1,9 @@
 // Small data primitives shared by the schema renderer and bespoke views.
 import { Check, Copy } from "lucide-react";
 import { useState } from "react";
+import { Private, usePrivacy } from "@/components/Privacy";
 import { homeRelative, plural } from "@/lib/format";
+import type { PrivacyField } from "@/lib/privacy";
 import { absolute, relative, useNow } from "@/lib/time";
 import { cn } from "@/lib/utils";
 import type { Tone } from "@/schema/schema";
@@ -105,7 +107,16 @@ export function compactPath(path: string): string {
 }
 
 /** A filesystem path shown compactly, with a copy button that appears on hover or focus. */
-export function PathText({ path, className }: { path: string; className?: string }) {
+export function PathText({
+  path,
+  className,
+  field = "ProjectSummary.path",
+}: {
+  path: string;
+  className?: string;
+  field?: PrivacyField;
+}) {
+  const privacy = usePrivacy();
   const [copied, setCopied] = useState(false);
   const copy = async () => {
     await navigator.clipboard.writeText(path);
@@ -114,8 +125,8 @@ export function PathText({ path, className }: { path: string; className?: string
   };
   return (
     <span className={cn("group relative inline-flex min-w-0 items-center", className)}>
-      <span className="truncate font-mono text-2xs text-ink-3" title={path}>
-        {compactPath(path)}
+      <span className="truncate font-mono text-2xs text-ink-3" title={privacy.attr(field, path)}>
+        <Private field={field}>{compactPath(path)}</Private>
       </span>
       <button
         type="button"
@@ -133,14 +144,18 @@ export function PathText({ path, className }: { path: string; className?: string
 export function Sparkline({
   values,
   label,
+  labelField,
   width = 72,
   height = 18,
 }: {
   values: number[];
   label: string;
+  labelField?: PrivacyField;
   width?: number;
   height?: number;
 }) {
+  const privacy = usePrivacy();
+  const safeLabel = labelField ? privacy.label(labelField, label, "Metric") : label;
   const points = values.slice(-24);
   if (points.length < 2) return null;
   const min = Math.min(...points);
@@ -161,10 +176,10 @@ export function Sparkline({
       height={height}
       viewBox={`0 0 ${width} ${height}`}
       role="img"
-      aria-label={`${label}: ${plural(points.length, "reading")}, latest ${points[points.length - 1]}`}
+      aria-label={`${safeLabel}: ${plural(points.length, "reading")}, latest ${points[points.length - 1]}`}
       className="shrink-0 overflow-visible"
     >
-      <title>{`${label}: ${points.join(", ")}`}</title>
+      <title>{`${safeLabel}: ${points.join(", ")}`}</title>
       <path
         d={path}
         fill="none"

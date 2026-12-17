@@ -6,6 +6,7 @@ import { ApiError, call } from "@/api/client";
 import { useAction } from "@/api/query";
 import { RelativeTime } from "@/components/data";
 import { Markdown } from "@/components/Markdown";
+import { Private, usePrivacy } from "@/components/Privacy";
 import { QueryState } from "@/components/states";
 import { Button } from "@/components/ui/button";
 import { Textarea } from "@/components/ui/textarea";
@@ -20,6 +21,7 @@ function Editor({
   saved: string;
   updatedAt: number | null | undefined;
 }) {
+  const privacy = usePrivacy();
   const [draft, setDraft] = useState(saved);
   const [busy, setBusy] = useState(false);
   const queryClient = useQueryClient();
@@ -36,7 +38,11 @@ function Editor({
       toast("Notes saved");
     } catch (failure) {
       toast.error("Notes were not saved", {
-        description: failure instanceof ApiError ? failure.detail : String(failure),
+        description: (
+          <Private field="Error.detail">
+            {failure instanceof ApiError ? failure.detail : String(failure)}
+          </Private>
+        ),
       });
     } finally {
       setBusy(false);
@@ -58,7 +64,7 @@ function Editor({
               if (dirty) void save();
             }
           }}
-          className="min-h-80 font-mono text-xs"
+          {...privacy.inputProps("Markdown.content", draft, "min-h-80 font-mono text-xs")}
           placeholder="Decisions, next steps, links. Ctrl+S saves."
         />
         <div className="flex items-center justify-between">

@@ -8,6 +8,7 @@ import { useServiceState } from "@/api/stream";
 import { RelativeTime } from "@/components/data";
 import { LogView } from "@/components/LogView";
 import { Markdown } from "@/components/Markdown";
+import { Private, usePrivacy } from "@/components/Privacy";
 import { EmptyState, QueryState, Section } from "@/components/states";
 import { InfoNote, StatusMark } from "@/components/status";
 import { Button } from "@/components/ui/button";
@@ -51,6 +52,8 @@ function ServiceLog({
     <LogView
       lines={log.lines}
       label={`${label} log`}
+      labelField="ProjectServiceStatus.label"
+      accessibleLabel="Service log"
       live
       className="h-80"
       emptyText="The service has not written anything yet."
@@ -66,6 +69,7 @@ const GUIDE_SOURCE: Record<string, string> = {
 };
 
 export function LaunchTab({ project, detail }: TabProps) {
+  const privacy = usePrivacy();
   const guide = useAction(
     "/api/services/projects/actions/launch-guide",
     { project_id: project.id },
@@ -101,12 +105,24 @@ export function LaunchTab({ project, detail }: TabProps) {
                 />
                 {primary ? (
                   primary.url && (primary.state === "running" || primary.state === "external") ? (
-                    <Button asChild size="sm">
-                      <a href={primary.url} target="_blank" rel="noreferrer">
-                        <ExternalLink />
-                        Open {primary.label}
-                      </a>
-                    </Button>
+                    (() => {
+                      const safePrimaryUrl = privacy.href("ProjectServiceStatus.url", primary.url);
+                      return (
+                        <Button asChild size="sm">
+                          <a
+                            href={safePrimaryUrl}
+                            target={safePrimaryUrl ? "_blank" : undefined}
+                            rel={safePrimaryUrl ? "noreferrer" : undefined}
+                          >
+                            <ExternalLink />
+                            Open{" "}
+                            <Private field="ProjectServiceStatus.label" fallback="service">
+                              {primary.label}
+                            </Private>
+                          </a>
+                        </Button>
+                      );
+                    })()
                   ) : (
                     <ActionButton
                       service="services"
@@ -114,7 +130,14 @@ export function LaunchTab({ project, detail }: TabProps) {
                       context={context}
                       variant="default"
                       icon={<Play />}
-                      label={`Launch ${primary.label}`}
+                      label={
+                        <>
+                          Launch{" "}
+                          <Private field="ProjectServiceStatus.label" fallback="service">
+                            {primary.label}
+                          </Private>
+                        </>
+                      }
                       title="Start its dependencies, wait until it is ready, then open it"
                     />
                   )
@@ -156,14 +179,23 @@ export function LaunchTab({ project, detail }: TabProps) {
                             className="text-left font-medium hover:underline"
                             onClick={() => setLogFor(service.service_id)}
                           >
-                            {service.label}
+                            <Private field="ProjectServiceStatus.label" fallback="Service">
+                              {service.label}
+                            </Private>
                           </button>
                           {service.detail ? (
-                            <p className="text-2xs text-ink-3">{service.detail}</p>
+                            <p className="text-2xs text-ink-3">
+                              <Private field="ProjectServiceStatus.detail">
+                                {service.detail}
+                              </Private>
+                            </p>
                           ) : null}
                           {service.blocked_by ? (
                             <p className="text-2xs text-signal-ink">
-                              port held by {service.blocked_by}
+                              port held by{" "}
+                              <Private field="ProjectServiceStatus.blocked_by">
+                                {service.blocked_by}
+                              </Private>
                             </p>
                           ) : null}
                         </td>
@@ -179,22 +211,35 @@ export function LaunchTab({ project, detail }: TabProps) {
                         </td>
                         <td className="px-2 py-1.5">
                           {service.url ? (
-                            <a
-                              href={service.url}
-                              target="_blank"
-                              rel="noreferrer"
-                              className="font-mono text-xs text-info-ink hover:underline"
-                            >
-                              {service.host}:{service.port}
-                            </a>
+                            (() => {
+                              const safeUrl = privacy.href("ProjectServiceStatus.url", service.url);
+                              return (
+                                <a
+                                  href={safeUrl}
+                                  target={safeUrl ? "_blank" : undefined}
+                                  rel={safeUrl ? "noreferrer" : undefined}
+                                  className="font-mono text-xs text-info-ink hover:underline"
+                                >
+                                  <Private field="ProjectServiceStatus.host" fallback="Service">
+                                    {service.host}
+                                  </Private>
+                                  :{service.port}
+                                </a>
+                              );
+                            })()
                           ) : service.port ? (
                             <code className="font-mono text-xs">
-                              {service.host}:{service.port}
+                              <Private field="ProjectServiceStatus.host">{service.host}</Private>:
+                              {service.port}
                             </code>
                           ) : (
                             <span className="text-ink-3">—</span>
                           )}
-                          <p className="text-2xs text-ink-3">{service.machine}</p>
+                          <p className="text-2xs text-ink-3">
+                            <Private field="ProjectServiceStatus.machine">
+                              {service.machine}
+                            </Private>
+                          </p>
                         </td>
                         <td className="px-2 py-1.5 text-right">
                           <Uptime
@@ -214,7 +259,11 @@ export function LaunchTab({ project, detail }: TabProps) {
                                   size="icon-xs"
                                   icon={<RotateCw />}
                                   label={<span className="sr-only">Restart</span>}
-                                  title={`Restart ${service.label}`}
+                                  title={privacy.label(
+                                    "ProjectServiceStatus.label",
+                                    `Restart ${service.label}`,
+                                    "Restart service",
+                                  )}
                                 />
                                 <ActionButton
                                   service="services"
@@ -224,7 +273,11 @@ export function LaunchTab({ project, detail }: TabProps) {
                                   size="icon-xs"
                                   icon={<Square />}
                                   label={<span className="sr-only">Stop</span>}
-                                  title={`Stop ${service.label}`}
+                                  title={privacy.label(
+                                    "ProjectServiceStatus.label",
+                                    `Stop ${service.label}`,
+                                    "Stop service",
+                                  )}
                                 />
                               </>
                             ) : (
@@ -236,7 +289,11 @@ export function LaunchTab({ project, detail }: TabProps) {
                                 size="icon-xs"
                                 icon={<Play />}
                                 label={<span className="sr-only">Start</span>}
-                                title={`Start ${service.label}`}
+                                title={privacy.label(
+                                  "ProjectServiceStatus.label",
+                                  `Start ${service.label}`,
+                                  "Start service",
+                                )}
                               />
                             )}
                             {service.state === "blocked" ? (
@@ -299,7 +356,7 @@ export function LaunchTab({ project, detail }: TabProps) {
                     className="border-b border-rule last:border-b-0"
                   >
                     <td className="px-2 py-1.5 font-medium">
-                      {deployment.label}
+                      <Private field="DeploymentStatus.label">{deployment.label}</Private>
                       <span className="ml-1.5 text-2xs text-ink-3">{deployment.environment}</span>
                     </td>
                     <td className="px-2 py-1.5">
@@ -312,23 +369,39 @@ export function LaunchTab({ project, detail }: TabProps) {
                               : "neutral"
                         }
                         strong={deployment.health === "down"}
-                        title={deployment.error ?? undefined}
+                        title={privacy.attr(
+                          "DeploymentStatus.error",
+                          deployment.error ?? undefined,
+                        )}
                       >
                         {deployment.health}
                         {deployment.status_code ? ` (${deployment.status_code})` : ""}
                       </StatusMark>
                     </td>
                     <td className="px-2 py-1.5">
-                      <a
-                        href={deployment.url}
-                        target="_blank"
-                        rel="noreferrer"
-                        className="text-xs text-info-ink hover:underline"
-                      >
-                        {deployment.url.replace(/^https?:\/\//, "")}
-                      </a>
+                      {(() => {
+                        const safeDepUrl = privacy.href("DeploymentStatus.url", deployment.url);
+                        return (
+                          <a
+                            href={safeDepUrl}
+                            target={safeDepUrl ? "_blank" : undefined}
+                            rel={safeDepUrl ? "noreferrer" : undefined}
+                            className="text-xs text-info-ink hover:underline"
+                          >
+                            <Private field="DeploymentStatus.url" fallback="Deployment link">
+                              {deployment.url.replace(/^https?:\/\//, "")}
+                            </Private>
+                          </a>
+                        );
+                      })()}
                     </td>
-                    <td className="px-2 py-1.5 text-xs text-ink-3">{deployment.machine ?? ""}</td>
+                    <td className="px-2 py-1.5 text-xs text-ink-3">
+                      {deployment.machine ? (
+                        <Private field="DeploymentStatus.machine">{deployment.machine}</Private>
+                      ) : (
+                        ""
+                      )}
+                    </td>
                     <td className="px-2 py-1.5 text-right text-xs text-ink-3">
                       checked <RelativeTime at={deployment.checked_at} />
                     </td>
@@ -365,13 +438,19 @@ export function LaunchTab({ project, detail }: TabProps) {
                           : "From the manifest"}
                     </InfoNote>
                     <div className="rounded-md border border-rule bg-surface px-4 py-3">
-                      <Markdown>{data.markdown}</Markdown>
+                      <Markdown field="LaunchGuide.markdown">{data.markdown}</Markdown>
                     </div>
                   </div>
                 ) : (
                   <EmptyState title="No launch instructions">
-                    {data.problem ? `${data.problem}. ` : ""}Add{" "}
-                    <code className="font-mono text-xs">[launch].instructions</code> to
+                    {data.problem ? (
+                      <>
+                        <Private field="LaunchGuide.problem">{data.problem}</Private>.{" "}
+                      </>
+                    ) : (
+                      ""
+                    )}
+                    Add <code className="font-mono text-xs">[launch].instructions</code> to
                     forge.project.toml, or a Setup or Run section to the README.
                   </EmptyState>
                 )

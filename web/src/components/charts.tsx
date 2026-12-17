@@ -4,7 +4,9 @@
 // hairline grid, one y-axis, a crosshair that snaps to the nearest reading,
 // and a table view carrying every value without hover.
 import { useEffect, useId, useMemo, useRef, useState } from "react";
+import { Private, usePrivacy } from "@/components/Privacy";
 import { plural } from "@/lib/format";
+import type { PrivacyField } from "@/lib/privacy";
 import { absolute } from "@/lib/time";
 import { cn } from "@/lib/utils";
 
@@ -58,6 +60,8 @@ const PAD = { top: 10, right: 14, bottom: 22, left: 44 };
 
 export function TrendChart({
   title,
+  titleField,
+  accessibleTitle,
   points,
   format,
   height = 160,
@@ -65,12 +69,17 @@ export function TrendChart({
   className,
 }: {
   title: string;
+  titleField?: PrivacyField;
+  accessibleTitle?: string;
   points: TrendPoint[];
   format: (value: number) => string;
   height?: number;
   zeroBased?: boolean;
   className?: string;
 }) {
+  const privacy = usePrivacy();
+  const redactTitle = Boolean(titleField && privacy.isIdentifying(titleField));
+  const safeTitle = redactTitle ? (accessibleTitle ?? "Trend over time") : title;
   const [frame, width] = useWidth<HTMLDivElement>();
   const [hover, setHover] = useState<number | null>(null);
   const [showTable, setShowTable] = useState(false);
@@ -126,10 +135,14 @@ export function TrendChart({
     : "";
 
   return (
-    <figure className={cn("flex min-w-0 flex-col gap-1", className)} aria-labelledby={titleId}>
+    <figure
+      className={cn("flex min-w-0 flex-col gap-1", className)}
+      aria-labelledby={redactTitle ? undefined : titleId}
+      aria-label={redactTitle ? safeTitle : undefined}
+    >
       <figcaption className="flex items-baseline justify-between gap-2">
         <span id={titleId} className="text-xs font-medium text-ink-2">
-          {title}
+          {titleField ? <Private field={titleField}>{title}</Private> : title}
         </span>
         <button
           type="button"
@@ -175,7 +188,7 @@ export function TrendChart({
               width={width}
               height={height}
               role="img"
-              aria-label={`${title}: ${plural(sorted.length, "reading")}, latest ${lastPoint ? format(lastPoint.value) : ""}`}
+              aria-label={`${safeTitle}: ${plural(sorted.length, "reading")}, latest ${lastPoint ? format(lastPoint.value) : ""}`}
               className="block touch-none"
               onPointerMove={(event) => nearest(event.clientX, event.currentTarget)}
               onPointerLeave={() => setHover(null)}
@@ -299,10 +312,13 @@ export function TrendChart({
 export function RunStrip({
   runs,
   label,
+  noteField = "HistoryPoint.sha",
 }: {
   runs: { at: number; passed: boolean; note?: string }[];
   label: string;
+  noteField?: PrivacyField;
 }) {
+  const privacy = usePrivacy();
   const sorted = [...runs].sort((a, b) => a.at - b.at).slice(-60);
   const passed = sorted.filter((run) => run.passed).length;
   return (
@@ -312,13 +328,19 @@ export function RunStrip({
         role="img"
         aria-label={`${label}: ${passed} of ${sorted.length} runs passed`}
       >
-        {sorted.map((run) => (
-          <span
-            key={run.at}
-            title={`${run.passed ? "passed" : "failed"} · ${absolute(run.at)}${run.note ? ` · ${run.note}` : ""}`}
-            className={cn("w-1.5 rounded-t-[2px]", run.passed ? "h-2.5 bg-clear" : "h-6 bg-signal")}
-          />
-        ))}
+        {sorted.map((run) => {
+          const safeNote = privacy.attr(noteField, run.note);
+          return (
+            <span
+              key={run.at}
+              title={`${run.passed ? "passed" : "failed"} · ${absolute(run.at)}${safeNote ? ` · ${safeNote}` : ""}`}
+              className={cn(
+                "w-1.5 rounded-t-[2px]",
+                run.passed ? "h-2.5 bg-clear" : "h-6 bg-signal",
+              )}
+            />
+          );
+        })}
       </div>
       <span className="figures text-2xs text-ink-3">
         {passed} of {sorted.length} passed

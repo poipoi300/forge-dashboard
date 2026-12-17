@@ -7,6 +7,7 @@ import type { components } from "@/api/schema";
 import { useServiceState } from "@/api/stream";
 import { usePageTitle } from "@/app/title";
 import { PathText, RelativeTime } from "@/components/data";
+import { Private } from "@/components/Privacy";
 import { EmptyState, QueryState, Section } from "@/components/states";
 import { StatusMark } from "@/components/status";
 import { ToggleGroup, ToggleGroupItem } from "@/components/ui/toggle-group";
@@ -50,7 +51,9 @@ function StepOutput({ step }: { step: StepSelection }) {
   return (
     <div className="flex flex-col gap-2">
       <div className="flex items-center justify-between gap-2">
-        <span className="min-w-0 wrap-anywhere text-sm font-medium">{step.title}</span>
+        <span className="min-w-0 wrap-anywhere text-sm font-medium">
+          <Private field="ForgeRun.name">{step.title}</Private>
+        </span>
         <ToggleGroup
           type="single"
           size="sm"
@@ -69,7 +72,13 @@ function StepOutput({ step }: { step: StepSelection }) {
       <QueryState query={output} rows={8}>
         {(data) => (
           <pre className="max-h-[32rem] overflow-auto rounded-md bg-board px-3 py-2 font-mono text-2xs whitespace-pre-wrap text-board-ink">
-            {data.lines.length ? data.lines.join("\n") : `No ${which}.`}
+            {data.lines.length ? (
+              <Private field="Log.line" block>
+                {data.lines.join("\n")}
+              </Private>
+            ) : (
+              `No ${which}.`
+            )}
             {data.total_lines > data.lines.length
               ? `\n… ${data.total_lines - data.lines.length} more lines`
               : ""}
@@ -91,10 +100,11 @@ export function RunsPage() {
       <Section
         title="Forge runs"
         description={
-          state?.notice ??
-          (state?.roots.length
-            ? `${state.roots.filter((root) => root.exists).length} run roots`
-            : undefined)
+          state?.notice ? (
+            <Private field="ForgeRunsState.notice">{state.notice}</Private>
+          ) : state?.roots.length ? (
+            `${state.roots.filter((root) => root.exists).length} run roots`
+          ) : undefined
         }
         actions={
           <ActionButton
@@ -123,10 +133,12 @@ export function RunsPage() {
                 >
                   <header className="flex flex-wrap items-baseline justify-between gap-2 border-b border-rule px-3 py-1.5">
                     <div className="flex min-w-0 flex-col">
-                      <span className="font-medium wrap-anywhere">{run.name}</span>
+                      <span className="font-medium wrap-anywhere">
+                        <Private field="ForgeRun.name">{run.name}</Private>
+                      </span>
                       {run.run_id ? (
                         <code className="font-mono wrap-anywhere text-2xs text-ink-3">
-                          {run.run_id}
+                          <Private field="ForgeRun.run_id">{run.run_id}</Private>
                         </code>
                       ) : (
                         <span className="text-2xs text-ink-3">Legacy run</span>
@@ -178,9 +190,13 @@ export function RunsPage() {
                           >
                             <span className="figures text-2xs text-ink-3">{step.index}</span>
                             <span className="min-w-0">
-                              <span className="block truncate text-sm">{step.name}</span>
+                              <span className="block truncate text-sm">
+                                <Private field="StepSummary.name" fallback="Step">
+                                  {step.name}
+                                </Private>
+                              </span>
                               <span className="block truncate text-2xs text-ink-3">
-                                {step.harness}
+                                <Private field="StepSummary.harness">{step.harness}</Private>
                               </span>
                             </span>
                             <StatusMark
@@ -199,17 +215,22 @@ export function RunsPage() {
                   </ol>
                   {run.run_manifest_problem && (
                     <p className="border-t border-rule px-3 py-1 text-2xs text-amber-ink">
-                      Run outcome could not be read. {run.run_manifest_problem}
+                      Run outcome could not be read.{" "}
+                      <Private field="ForgeRun.run_manifest_problem">
+                        {run.run_manifest_problem}
+                      </Private>
                     </p>
                   )}
                   {run.unreadable.length ? (
                     <p className="border-t border-rule px-3 py-1 text-2xs text-amber-ink">
                       {run.unreadable.length} step records could not be read:{" "}
-                      {run.unreadable.map((item) => item.problem).join("; ")}
+                      <Private field="UnreadableStep.problem">
+                        {run.unreadable.map((item) => item.problem).join("; ")}
+                      </Private>
                     </p>
                   ) : null}
                   <footer className="border-t border-rule px-3 py-1">
-                    <PathText path={run.root} />
+                    <PathText path={run.root} field="ForgeRun.root" />
                   </footer>
                 </li>
               );
@@ -218,7 +239,14 @@ export function RunsPage() {
         ) : (
           <EmptyState title="No forge runs found">
             forge writes step-isolated runs under the roots in its forge.toml. Run roots:{" "}
-            {state?.roots.map((root) => root.path).join(", ") || "none known"}.{" "}
+            {state?.roots.length ? (
+              <Private field="RunRoot.path">
+                {state.roots.map((root) => root.path).join(", ")}
+              </Private>
+            ) : (
+              "none known"
+            )}
+            .{" "}
             <Link href="/settings" className="text-info-ink hover:underline">
               Add a root
             </Link>

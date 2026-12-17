@@ -6,6 +6,7 @@ import { ChevronDown, Plus, Trash2 } from "lucide-react";
 import { useId, useState } from "react";
 import { Button } from "@/components/ui/button";
 import { ToggleGroup, ToggleGroupItem } from "@/components/ui/toggle-group";
+import { fieldKeyFor, type PrivacyField } from "@/lib/privacy";
 import { cn } from "@/lib/utils";
 import {
   defaultValue,
@@ -29,6 +30,8 @@ export interface FormProps {
   onChange: (value: unknown) => void;
   /** Fields not to render (bound from page context, or owned by the surrounding UI). */
   omit?: string[];
+  /** Canonical model/field prefix for screenshot-mode redaction. */
+  fieldPrefix?: PrivacyField;
 }
 
 function asRecord(value: unknown): Record_ {
@@ -44,11 +47,13 @@ function UnionField({
   root,
   value,
   onChange,
+  fieldKey,
 }: {
   field: Field;
   root: JsonSchema;
   value: unknown;
   onChange: (v: unknown) => void;
+  fieldKey: PrivacyField;
 }) {
   const union = variants(field.schema, root);
   if (!union) return null;
@@ -85,6 +90,7 @@ function UnionField({
           value={current}
           onChange={(next) => onChange({ ...asRecord(next), [union.property]: variant.tag })}
           omit={[union.property]}
+          fieldPrefix={variant.schema.title ?? fieldKey}
           nested
         />
       ) : null}
@@ -97,11 +103,13 @@ function ObjectListField({
   root,
   value,
   onChange,
+  fieldKey,
 }: {
   field: Field;
   root: JsonSchema;
   value: unknown;
   onChange: (v: unknown) => void;
+  fieldKey: PrivacyField;
 }) {
   const items = field.schema.items ? resolve(field.schema.items, root).schema : {};
   const rows = Array.isArray(value) ? value : [];
@@ -115,6 +123,7 @@ function ObjectListField({
               schema={items}
               root={root}
               value={row}
+              fieldPrefix={items.title ?? fieldKey}
               nested
               onChange={(next) =>
                 onChange(rows.map((item, position) => (position === index ? next : item)))
@@ -152,6 +161,7 @@ export function FieldInput({
   value,
   onChange,
   id: givenId,
+  fieldKey: givenKey,
 }: {
   field: Field;
   root: JsonSchema;
@@ -159,30 +169,65 @@ export function FieldInput({
   onChange: (v: unknown) => void;
   /** The control's id, so a surrounding <label htmlFor> names it. */
   id?: string;
+  fieldKey?: PrivacyField;
 }) {
   const ownId = useId();
   const id = givenId ?? ownId;
+  const fieldKey = givenKey ?? field.name;
   const kind = kindOf(field.schema, root);
   if (kind === "union")
-    return <UnionField field={field} root={root} value={value} onChange={onChange} />;
+    return (
+      <UnionField field={field} root={root} value={value} onChange={onChange} fieldKey={fieldKey} />
+    );
   if (kind === "object") {
     return (
-      <ObjectFields schema={field.schema} root={root} value={value} onChange={onChange} nested />
+      <ObjectFields
+        schema={field.schema}
+        root={root}
+        value={value}
+        onChange={onChange}
+        fieldPrefix={field.schema.title ?? fieldKey}
+        nested
+      />
     );
   }
   if (kind === "array") {
     const items = field.schema.items ? resolve(field.schema.items, root).schema : {};
     if (kindOf(items, root) === "object") {
-      return <ObjectListField field={field} root={root} value={value} onChange={onChange} />;
+      return (
+        <ObjectListField
+          field={field}
+          root={root}
+          value={value}
+          onChange={onChange}
+          fieldKey={fieldKey}
+        />
+      );
     }
   }
   const widget = inferWidget(field, root);
   if (widget === "path-dir-list" || widget === "path-file-list") {
-    return <PathListWidget field={field} root={root} value={value} onChange={onChange} id={id} />;
+    return (
+      <PathListWidget
+        field={field}
+        root={root}
+        value={value}
+        onChange={onChange}
+        id={id}
+        fieldKey={fieldKey}
+      />
+    );
   }
   const Widget = WIDGETS[widget] ?? WIDGETS.text;
   return Widget ? (
-    <Widget field={field} root={root} value={value} onChange={onChange} id={id} />
+    <Widget
+      field={field}
+      root={root}
+      value={value}
+      onChange={onChange}
+      id={id}
+      fieldKey={fieldKey}
+    />
   ) : null;
 }
 
@@ -191,11 +236,13 @@ function FieldRow({
   root,
   value,
   onChange,
+  fieldKey,
 }: {
   field: Field;
   root: JsonSchema;
   value: unknown;
   onChange: (v: unknown) => void;
+  fieldKey: PrivacyField;
 }) {
   const kind = kindOf(field.schema, root);
   const block = kind === "object" || kind === "union" || (kind === "array" && field.ui.columns);
@@ -212,7 +259,14 @@ function FieldRow({
           </label>
           <Help text={help} />
         </div>
-        <FieldInput field={field} root={root} value={value} onChange={onChange} id={id} />
+        <FieldInput
+          field={field}
+          root={root}
+          value={value}
+          onChange={onChange}
+          id={id}
+          fieldKey={fieldKey}
+        />
       </div>
     );
   }
@@ -230,7 +284,14 @@ function FieldRow({
   return block ? (
     <fieldset className="m-0 flex min-w-0 flex-col gap-2 border-0 p-0" data-field={field.name}>
       <legend className="mb-2 p-0 text-sm font-medium">{caption}</legend>
-      <FieldInput field={field} root={root} value={value} onChange={onChange} id={id} />
+      <FieldInput
+        field={field}
+        root={root}
+        value={value}
+        onChange={onChange}
+        id={id}
+        fieldKey={fieldKey}
+      />
       <Help text={help} />
     </fieldset>
   ) : (
@@ -238,7 +299,14 @@ function FieldRow({
       <label htmlFor={id} className="text-sm font-medium">
         {caption}
       </label>
-      <FieldInput field={field} root={root} value={value} onChange={onChange} id={id} />
+      <FieldInput
+        field={field}
+        root={root}
+        value={value}
+        onChange={onChange}
+        id={id}
+        fieldKey={fieldKey}
+      />
       <Help text={help} />
     </div>
   );
@@ -250,6 +318,7 @@ function ObjectFields({
   value,
   onChange,
   omit = [],
+  fieldPrefix,
   nested = false,
 }: FormProps & { nested?: boolean }) {
   const record = asRecord(value);
@@ -273,6 +342,7 @@ function ObjectFields({
         field={field}
         root={root}
         value={record[field.name]}
+        fieldKey={fieldKeyFor(schema, field.name, fieldPrefix)}
         onChange={(next) => setField(field.name, next)}
       />
     ));

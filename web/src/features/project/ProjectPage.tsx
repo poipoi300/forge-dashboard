@@ -9,10 +9,12 @@ import { useServiceState } from "@/api/stream";
 import { usePageTitle } from "@/app/title";
 import { Meter, PathText, RelativeTime } from "@/components/data";
 import { GithubMark } from "@/components/icons";
+import { Private, usePrivacy } from "@/components/Privacy";
 import { EmptyState, ErrorState, LoadingRows } from "@/components/states";
 import { StatusMark } from "@/components/status";
 import { Button } from "@/components/ui/button";
 import { Tabs, TabsList, TabsTrigger } from "@/components/ui/tabs";
+import { fieldKeyFor } from "@/lib/privacy";
 import { useActionRunner } from "@/schema/ActionButton";
 import { SchemaView } from "@/schema/SchemaView";
 import { labelOf, type Tone } from "@/schema/schema";
@@ -92,6 +94,7 @@ const LIFECYCLE = [
 
 function StatusEditor({ project }: { project: ProjectSummary }) {
   const run = useActionRunner();
+  const privacy = usePrivacy();
   const layout = useSummarySchema();
   const field = layout?.fields.find((item) => item.name === "status");
   return (
@@ -107,17 +110,31 @@ function StatusEditor({ project }: { project: ProjectSummary }) {
         })
       }
       title={
-        project.status_note ? `${project.status}: ${project.status_note}` : "Set the status marker"
+        project.status_note
+          ? privacy.label(
+              "ProjectSummary.status_note",
+              `${project.status}: ${project.status_note}`,
+              project.status,
+            )
+          : "Set the status marker"
       }
       className="inline-flex items-center gap-1.5 rounded-sm border border-rule px-1.5 py-0.5 hover:border-rule-strong hover:bg-hover"
     >
       {field && layout ? (
-        <SchemaView schema={field.schema} root={layout.root} value={project.status} dense />
+        <SchemaView
+          schema={field.schema}
+          root={layout.root}
+          value={project.status}
+          dense
+          fieldKey="ProjectSummary.status"
+        />
       ) : (
         project.status
       )}
       {project.status_note ? (
-        <span className="max-w-[16rem] truncate text-2xs text-ink-3">{project.status_note}</span>
+        <span className="max-w-[16rem] truncate text-2xs text-ink-3">
+          <Private field="ProjectSummary.status_note">{project.status_note}</Private>
+        </span>
       ) : null}
       <span className="sr-only">(change; one of {LIFECYCLE.join(", ")})</span>
     </button>
@@ -134,10 +151,18 @@ function HealthLine({ project }: { project: ProjectSummary }) {
   );
   return (
     <span className="inline-flex min-w-0 items-baseline gap-1.5">
-      <SchemaView schema={field.schema} root={layout.root} value={project.health} dense />
+      <SchemaView
+        schema={field.schema}
+        root={layout.root}
+        value={project.health}
+        dense
+        fieldKey="ProjectSummary.health"
+      />
       {reasons.length ? (
         <span className="truncate text-xs text-ink-2">
-          {reasons.map((reason) => reason.message).join(" · ")}
+          <Private field="HealthReason.message">
+            {reasons.map((reason) => reason.message).join(" · ")}
+          </Private>
         </span>
       ) : null}
     </span>
@@ -174,14 +199,21 @@ function StateLine({ project }: { project: ProjectSummary }) {
             root={layout.root}
             value={fieldValue(project, field)}
             dense
+            fieldKey={fieldKeyFor(layout.summary, field.name, "ProjectSummary")}
           />
         </span>
       ))}
       {project.services.map((service) => (
         <span key={service.id} className="inline-flex items-baseline gap-1.5">
-          <span className="text-2xs text-ink-3">{service.label}</span>
+          <span className="text-2xs text-ink-3">
+            <Private field="ServiceBrief.label">{service.label}</Private>
+          </span>
           <StatusMark tone={SERVICE_TONE[service.state] ?? "neutral"}>{service.state}</StatusMark>
-          {service.address ? <code className="font-mono text-2xs">{service.address}</code> : null}
+          {service.address ? (
+            <code className="font-mono text-2xs">
+              <Private field="ServiceBrief.address">{service.address}</Private>
+            </code>
+          ) : null}
         </span>
       ))}
     </div>
@@ -200,6 +232,7 @@ const SERVICE_TONE: Record<string, Tone> = {
 };
 
 function Header({ project, detail }: TabProps) {
+  const privacy = usePrivacy();
   const links = [
     detail.links.github ? { href: detail.links.github, label: "GitHub", icon: GithubMark } : null,
     detail.links.homepage ? { href: detail.links.homepage, label: "Homepage", icon: House } : null,
@@ -212,24 +245,34 @@ function Header({ project, detail }: TabProps) {
           Overview
         </Link>
         <span aria-hidden> / </span>
-        <span>{project.name}</span>
+        <span>
+          <Private field="ProjectSummary.name">{project.name}</Private>
+        </span>
       </nav>
       <div className="flex flex-wrap items-start justify-between gap-3">
         <div className="flex min-w-0 flex-col gap-1">
           <div className="flex flex-wrap items-center gap-x-3 gap-y-1">
-            <h1 className="text-xl font-semibold tracking-tight text-ink">{project.name}</h1>
+            <h1 className="text-xl font-semibold tracking-tight text-ink">
+              <Private field="ProjectSummary.name" fallback="Project">
+                {project.name}
+              </Private>
+            </h1>
             <code className="font-mono text-xs text-ink-3" title="Project id">
-              {project.id}
+              <Private field="ProjectSummary.id">{project.id}</Private>
             </code>
             <HealthLine project={project} />
             <StatusEditor project={project} />
           </div>
           {project.summary ? (
-            <p className="max-w-3xl text-sm text-ink-2">{project.summary}</p>
+            <p className="max-w-3xl text-sm text-ink-2">
+              <Private field="ProjectSummary.summary">{project.summary}</Private>
+            </p>
           ) : null}
           <div className="flex flex-wrap items-center gap-x-4 gap-y-1 text-xs text-ink-3">
-            <PathText path={project.path} />
-            <span>on {project.machine}</span>
+            <PathText path={project.path} field="ProjectSummary.path" />
+            <span>
+              on <Private field="ProjectSummary.machine">{project.machine}</Private>
+            </span>
             <span>
               changed <RelativeTime at={project.last_change.at} />
               {project.last_change.source === "working-tree" ? " (uncommitted edits)" : ""}
@@ -237,19 +280,22 @@ function Header({ project, detail }: TabProps) {
             {project.role === "unmanifested" ? (
               <StatusMark tone="warn">no manifest</StatusMark>
             ) : null}
-            {links.map((link) => (
-              <a
-                key={link.href}
-                href={link.href}
-                target="_blank"
-                rel="noreferrer"
-                className="inline-flex items-center gap-1 text-info-ink hover:underline"
-              >
-                <link.icon className="size-3" />
-                {link.label}
-                <ExternalLink aria-hidden className="size-2.5" />
-              </a>
-            ))}
+            {links.map((link) => {
+              const safeHref = privacy.href("ProjectDetail.links", link.href);
+              return (
+                <a
+                  key={link.href}
+                  href={safeHref}
+                  target={safeHref ? "_blank" : undefined}
+                  rel={safeHref ? "noreferrer" : undefined}
+                  className="inline-flex items-center gap-1 text-info-ink hover:underline"
+                >
+                  <link.icon className="size-3" />
+                  {link.label}
+                  <ExternalLink aria-hidden className="size-2.5" />
+                </a>
+              );
+            })}
           </div>
         </div>
         <QuickActions project={project} size="sm" />
@@ -262,13 +308,15 @@ function Header({ project, detail }: TabProps) {
         >
           forge.project.toml has {detail.manifest_issues.length} problem
           {detail.manifest_issues.length === 1 ? "" : "s"}:{" "}
-          {detail.manifest_issues
-            .slice(0, 3)
-            .map(
-              (issue) =>
-                `${issue.location || "file"}${issue.line ? ` (line ${issue.line})` : ""}: ${issue.message}`,
-            )
-            .join("; ")}
+          <Private field="ManifestIssue.message">
+            {detail.manifest_issues
+              .slice(0, 3)
+              .map(
+                (issue) =>
+                  `${issue.location || "file"}${issue.line ? ` (line ${issue.line})` : ""}: ${issue.message}`,
+              )
+              .join("; ")}
+          </Private>
         </div>
       ) : null}
     </header>
@@ -279,7 +327,10 @@ export function ProjectPage({ projectId, tab }: { projectId: string; tab: string
   const [, navigate] = useLocation();
   const projects = useServiceState("projects");
   const project = projects?.projects.find((item) => item.id === projectId);
-  usePageTitle(project ? project.name : projectId);
+  usePageTitle(project ? project.name : projectId, {
+    field: "ProjectSummary.name",
+    fallback: "Project",
+  });
   const detail = useAction(
     "/api/services/projects/actions/detail",
     { project_id: projectId },
@@ -291,7 +342,15 @@ export function ProjectPage({ projectId, tab }: { projectId: string; tab: string
     return (
       <div className="p-5">
         <EmptyState
-          title={`No project "${projectId}"`}
+          title={
+            <>
+              No project "
+              <Private field="ProjectSummary.id" fallback="hidden">
+                {projectId}
+              </Private>
+              "
+            </>
+          }
           action={
             <Button asChild variant="outline" size="sm">
               <Link href="/">Back to the overview</Link>

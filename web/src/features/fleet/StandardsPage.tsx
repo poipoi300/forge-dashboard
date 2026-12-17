@@ -5,6 +5,7 @@ import { Link } from "wouter";
 import { useServiceState } from "@/api/stream";
 import { usePageTitle } from "@/app/title";
 import { Meter, RelativeTime } from "@/components/data";
+import { Private, usePrivacy } from "@/components/Privacy";
 import { EmptyState, Section } from "@/components/states";
 import { StatusMark } from "@/components/status";
 import { ActionButton } from "@/schema/ActionButton";
@@ -12,6 +13,7 @@ import { useProjectLabel } from "../project/names";
 
 export function StandardsPage() {
   usePageTitle("Standards");
+  const privacy = usePrivacy();
   const standards = useServiceState("standards");
   const projects = useServiceState("projects")?.projects ?? [];
   const nameOf = useProjectLabel();
@@ -33,9 +35,20 @@ export function StandardsPage() {
       <Section
         title="Standards"
         description={
-          standards?.forge_repo
-            ? `Measured against forge at ${standards.forge_head?.slice(0, 8) ?? "?"}: ${standards.forge_head_subject ?? ""}`
-            : "The forge repo was not found; set it in Settings, under Discovery."
+          standards?.forge_repo ? (
+            <>
+              Measured against forge at{" "}
+              <Private field="StandardsState.forge_head">
+                {standards.forge_head?.slice(0, 8) ?? "?"}
+              </Private>
+              :{" "}
+              <Private field="StandardsState.forge_head_subject">
+                {standards.forge_head_subject ?? ""}
+              </Private>
+            </>
+          ) : (
+            "The forge repo was not found; set it in Settings, under Discovery."
+          )
         }
       >
         {rows.length ? (
@@ -68,7 +81,9 @@ export function StandardsPage() {
                           href={`/p/${project.id}/standards`}
                           className="font-medium hover:underline"
                         >
-                          {nameOf(project.id)}
+                          <Private field="ProjectSummary.name" fallback="Project">
+                            {nameOf(project.id)}
+                          </Private>
                         </Link>
                         {project.role === "unmanifested" ? (
                           <span className="block text-2xs text-amber-ink">no manifest</span>
@@ -83,11 +98,17 @@ export function StandardsPage() {
                             <Meter
                               value={report.total ? report.passing / report.total : 0}
                               tone={report.passing === report.total ? "good" : "warn"}
-                              label={`${project.name} compliance`}
+                              label={privacy.label(
+                                "ProjectSummary.name",
+                                `${project.name} compliance`,
+                                "Project compliance",
+                              )}
                             />
                           </span>
                         ) : entry.error ? (
-                          <StatusMark tone="bad">{entry.error}</StatusMark>
+                          <StatusMark tone="bad">
+                            <Private field="ProjectStandards.error">{entry.error}</Private>
+                          </StatusMark>
                         ) : (
                           <span className="text-ink-3">not checked</span>
                         )}
