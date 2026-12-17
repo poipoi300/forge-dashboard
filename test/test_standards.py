@@ -1,11 +1,14 @@
 """Standards: compliance against a live (fixture) forge, bring-up, adopt, and the template revision."""
 
+import ctypes
+import errno
 import os
 import shutil
 import sys
 import textwrap
 import tomllib
-from collections.abc import AsyncIterator, Callable
+from collections.abc import AsyncIterator, Callable, Iterator
+from contextlib import contextmanager
 from datetime import UTC, datetime
 from pathlib import Path
 from typing import Any
@@ -541,16 +544,93 @@ def test_rule_checks_fail_when_forges_own_agents_md_cannot_be_read(forge_repo: P
     assert _evaluate(project, forge_repo)["agents-sections"] == "forge's AGENTS.md cannot be read"
 
 
+@contextmanager
+def _deny_open(path: Path, monkeypatch: pytest.MonkeyPatch) -> Iterator[None]:
+    """Intercept `os.open` for `path` and raise `PermissionError` within the block."""
+    real_open = os.open
+
+    def deny(opened: str | Path, flags: int, mode: int = 0o777) -> int:
+        if Path(opened) == path:
+            raise PermissionError(errno.EACCES, "Permission denied", str(opened))
+        return real_open(opened, flags, mode)
+
+    with monkeypatch.context() as scoped:
+        scoped.setattr(os, "open", deny)
+        yield
+
+
+@contextmanager
+def _unreadable_file(path: Path, monkeypatch: pytest.MonkeyPatch) -> Iterator[None]:
+    """Make `path` fail to open with `PermissionError` using the platform's native mechanism."""
+    if sys.platform == "win32":
+        # Windows `chmod(0)` only toggles the read-only attribute; an exclusive handle blocks reads with WinError 32.
+        generic_read = 0x80000000
+        share_exclusive = 0
+        open_existing = 3
+        file_attribute_normal = 0x00000080
+        invalid_handle_value = ctypes.c_void_p(-1).value
+        kernel32 = ctypes.WinDLL("kernel32", use_last_error=True)
+        kernel32.CreateFileW.argtypes = (
+            ctypes.c_wchar_p,
+            ctypes.c_uint32,
+            ctypes.c_uint32,
+            ctypes.c_void_p,
+            ctypes.c_uint32,
+            ctypes.c_uint32,
+            ctypes.c_void_p,
+        )
+        kernel32.CreateFileW.restype = ctypes.c_void_p
+        kernel32.CloseHandle.argtypes = (ctypes.c_void_p,)
+        kernel32.CloseHandle.restype = ctypes.c_int
+        handle = kernel32.CreateFileW(
+            os.fspath(path), generic_read, share_exclusive, None, open_existing, file_attribute_normal, None
+        )
+        if handle is None or handle == invalid_handle_value:
+            raise ctypes.WinError(ctypes.get_last_error())
+        try:
+            yield
+        finally:
+            kernel32.CloseHandle(handle)
+        return
+
+    path.chmod(0)
+    try:
+        try:
+            with path.open("rb"):
+                pass
+        except PermissionError:
+            yield
+            return
+        # Privileged POSIX runs (e.g. root) bypass mode 0; simulate EACCES at os.open instead.
+        with _deny_open(path, monkeypatch):
+            yield
+    finally:
+        path.chmod(0o644)
+
+
 @pytest.mark.parametrize("which", ["forge", "project"])
-def test_an_unreadable_agents_md_is_reported_not_raised(forge_repo: Path, tmp_path: Path, git: Git, which: str) -> None:
+def test_an_unreadable_agents_md_is_reported_not_raised(
+    forge_repo: Path, tmp_path: Path, git: Git, monkeypatch: pytest.MonkeyPatch, which: str
+) -> None:
     head = git(forge_repo, "rev-parse", "HEAD")
     project = _referencing_project(tmp_path, git, hooks_rev=head, ci_rev=head)
     path = (forge_repo if which == "forge" else project) / "AGENTS.md"
-    path.chmod(0)
-    try:
+    with _unreadable_file(path, monkeypatch):
         failing = _evaluate(project, forge_repo)
-    finally:
-        path.chmod(0o644)
+    expected = "forge's AGENTS.md cannot be read" if which == "forge" else "no AGENTS.md"
+    assert failing["agents-sections"] == expected
+
+
+@pytest.mark.parametrize("which", ["forge", "project"])
+def test_an_unreadable_agents_md_without_o_nofollow_is_reported_not_raised(
+    forge_repo: Path, tmp_path: Path, git: Git, monkeypatch: pytest.MonkeyPatch, which: str
+) -> None:
+    head = git(forge_repo, "rev-parse", "HEAD")
+    project = _referencing_project(tmp_path, git, hooks_rev=head, ci_rev=head)
+    path = (forge_repo if which == "forge" else project) / "AGENTS.md"
+    monkeypatch.setattr(safefs, "NOFOLLOW", 0)
+    with _deny_open(path, monkeypatch):
+        failing = _evaluate(project, forge_repo)
     expected = "forge's AGENTS.md cannot be read" if which == "forge" else "no AGENTS.md"
     assert failing["agents-sections"] == expected
 
