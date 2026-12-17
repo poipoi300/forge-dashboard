@@ -121,7 +121,10 @@ async def test_first_launch_scans_and_detects_the_forge_repo(
     await runtime.db.kv_put("config", "discovery", {"roots": [str(tmp_path)], "max_depth": 4})
     await runtime.start()
     try:
-        await wait_for(lambda: discovery.state.scanned_at is not None)
+        # Wait for the scan job, not `scanned_at`: state is published before the cache write commits, and
+        # stopping the runtime in between cancels the write, so the relaunch below would find no cache (#70).
+        (scan,) = [job for job in jobs.state.jobs if job.kind == "discovery.scan"]
+        await jobs.wait(scan.id)
         kinds = {Path(c.path): c.kind for c in discovery.state.candidates}
         assert kinds == {forge_repo: "standards-source", alpha: "managed"}
         assert discovery.state.forge_repo == str(forge_repo)
