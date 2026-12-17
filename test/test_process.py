@@ -11,6 +11,7 @@ from typing import cast
 
 import psutil
 import pytest
+from testing_support import wait_for
 
 from forge_dashboard.process import ports, tree
 
@@ -261,10 +262,7 @@ async def test_a_process_tree_snapshot_keeps_the_identity_of_every_member(
     launcher = f"import subprocess, sys; sys.exit(subprocess.call([sys.executable, '-c', {sleeper!r}]))"
     owned = await tree.spawn([PY, "-c", launcher if behind_launcher else sleeper], tmp_path)
     try:
-        for _ in range(200):
-            if ready.exists() and ready.read_text():
-                break
-            await asyncio.sleep(0.05)
+        await wait_for(lambda: ready.exists() and bool(ready.read_text()))
         snapshot = owned._tree_processes()
         assert int(ready.read_text()) in snapshot
         assert {pid: member.create_time() for pid, member in snapshot.items()} == {

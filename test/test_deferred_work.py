@@ -31,7 +31,7 @@ def checkout(tmp_path: Path, git: Git) -> Path:
     (repo / "tracks.ts").write_text(
         f"const count = 0; /* {FIX}: first line\nsecond line */ const limit = 2;\n",
         encoding="utf-8",
-        newline="\n",
+        newline="\r\n",
     )
     (repo / f"{MARKER}.md").write_text("- First task\n- Second task\n", encoding="utf-8", newline="\n")
     (repo / "data.py").write_text(f'record = """\n# {FIX}: this is data\n"""\n', encoding="utf-8", newline="\n")
@@ -153,9 +153,9 @@ def test_verified_review_exports_exact_source_replacement_and_replays(
         + b"\r\nanswer = 42"
     )
     assert source.read_bytes() == expected_source
-    expected_ts = f"const count = 0; /* See {LINK}.\n*/ const limit = 2;\n"
+    expected_ts = f"const count = 0; /* See {LINK}.\r\n*/ const limit = 2;\r\n".encode()
     if selected == 3:
-        assert (checkout / "tracks.ts").read_text(encoding="utf-8") == expected_ts
+        assert (checkout / "tracks.ts").read_bytes() == expected_ts
     else:
         assert git(checkout, "diff", "--", "tracks.ts") == ""
     git.commit_all(checkout, "Install the reviewed link")
