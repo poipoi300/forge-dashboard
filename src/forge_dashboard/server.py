@@ -7,17 +7,10 @@ event loop rather than through `uvicorn.run`, so the loop is the platform
 default (Proactor on Windows), which is the only one that supports the
 subprocesses every job needs.
 
-The API runs code on this machine, so it listens on loopback and answers only
-to loopback `Host` and `Origin` values. To reach it from another computer, bind
-a non-loopback `--host` and name every host name clients will type with
-`--allow-host`:
-
-uv run -m forge_dashboard.server --port 8760 --host 0.0.0.0 --allow-host dashboard.lan
-
-Anyone who can reach that address controls this machine; put it behind a
-network you trust. To expose only read-only fleet inventory over a LAN while
-keeping the interactive API bound to loopback, configure `[snapshot]` in
-`<data_dir>/host.toml` with bearer authentication.
+The interactive API runs code on this machine, so it listens only on loopback.
+It accepts loopback `Host` and `Origin` values plus names passed to
+`--allow-host`. For read-only fleet inventory, configure the separate
+`[snapshot]` listener in `<data_dir>/host.toml` with bearer authentication.
 """
 
 from __future__ import annotations
@@ -55,6 +48,7 @@ from forge_dashboard.core.runtime import Runtime
 REPO_ROOT = Path(__file__).resolve().parents[2]
 DEFAULT_STATIC = REPO_ROOT / "web" / "dist"
 WILDCARD_HOSTS = frozenset({"", "0.0.0.0", "::"})
+_INTERACTIVE_BIND_ERROR = "The interactive API must bind to loopback. Configure [snapshot] for remote fleet inventory."
 # Exceeds Supervisor.stop_all(timeout_s=20.0) so normal main-server lifespan teardown is never truncated.
 _MAIN_SHUTDOWN_GRACE_S = 30.0
 _SNAPSHOT_SHUTDOWN_GRACE_S = 5.0
@@ -177,6 +171,11 @@ async def _serve_dual(main_server: uvicorn.Server, snapshot_server: uvicorn.Serv
 
 
 async def serve(host: str, port: int, static_dir: Path | None, allow_hosts: Iterable[str] = ()) -> None:
+    if not is_loopback_host(host):
+        raise HostConfigError(_INTERACTIVE_BIND_ERROR)
+    bind_host = parse_host_name(host)
+    if bind_host == "localhost":
+        bind_host = "127.0.0.1"
     paths = DataPaths.default()
     host_config = load_host_config(paths)
     snapshot_config = (
@@ -194,7 +193,7 @@ async def serve(host: str, port: int, static_dir: Path | None, allow_hosts: Iter
     for env_name in SNAPSHOT_SECRET_ENV_VARS:
         os.environ.pop(env_name, None)
 
-    url, allowed_hosts = server_endpoint(host, port, allow_hosts)
+    url, allowed_hosts = server_endpoint(bind_host, port, allow_hosts)
     ready_event = asyncio.Event()
     runtime, app = build_app(
         paths,
@@ -204,7 +203,7 @@ async def serve(host: str, port: int, static_dir: Path | None, allow_hosts: Iter
         host_config=host_config,
         ready_event=ready_event,
     )
-    main_config = uvicorn.Config(app, host=host, port=port, log_level="info", ws="websockets", lifespan="on")
+    main_config = uvicorn.Config(app, host=bind_host, port=port, log_level="info", ws="websockets", lifespan="on")
     try:
         if snapshot_config is not None and snapshot_secret is not None:
             snapshot_app = create_snapshot_app(
@@ -245,7 +244,7 @@ def _host_name(text: str) -> str:
 
 def main(argv: Sequence[str] | None = None) -> int:
     parser = argparse.ArgumentParser(prog="forge_dashboard.server", description=__doc__)
-    parser.add_argument("--host", default="127.0.0.1", help="address to bind; anything but loopback needs --allow-host")
+    parser.add_argument("--host", default="127.0.0.1", help="loopback address for the interactive API")
     parser.add_argument("--port", type=int, required=True)
     parser.add_argument(
         "--allow-host",
@@ -253,16 +252,13 @@ def main(argv: Sequence[str] | None = None) -> int:
         default=[],
         type=_host_name,
         metavar="NAME",
-        help="host name or IP address clients reach the API by (repeatable); loopback names are always served",
+        help="additional accepted Host and Origin name (repeatable)",
     )
     parser.add_argument("--static", type=Path, default=DEFAULT_STATIC, help="built UI directory")
     parser.add_argument("--no-static", action="store_true", help="serve only the API (the dev server serves the UI)")
     args = parser.parse_args(argv)
-    if not is_loopback_host(args.host) and not args.allow_host:
-        parser.error(
-            f"--host {args.host!r} exposes the API, which runs code on this machine, beyond this computer; "
-            "name every host name clients will use with --allow-host to confirm"
-        )
+    if not is_loopback_host(args.host):
+        parser.error(_INTERACTIVE_BIND_ERROR)
     static = None if args.no_static or not args.static.is_dir() else args.static
     try:
         asyncio.run(serve(args.host, args.port, static, args.allow_host))

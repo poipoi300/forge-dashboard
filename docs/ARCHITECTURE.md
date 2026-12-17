@@ -341,8 +341,9 @@ to their section.
   the attacker's name) and refuses any request or WebSocket whose `Origin` is
   present and not loopback (a cross-site page). No `Origin` (the CLI, curl,
   the runner's probe) passes, and the Bun dev server on another loopback port
-  keeps working. Binding another address requires naming it with
-  `--allow-host`. `server.json` carries only the URL the CLI needs.
+  keeps working. The interactive listener binds only to loopback.
+  `--allow-host` adds accepted host and origin names at that listener.
+  `server.json` carries only the URL the CLI needs.
 - **Remote fleet inventory uses a separate read-only, authenticated listener.**
   Opt-in `[snapshot]` settings in `<data_dir>/host.toml` (disabled by default;
   raw `token` keys forbidden with `hide_input_in_errors=True`) run a dedicated

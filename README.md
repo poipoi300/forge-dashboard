@@ -47,12 +47,9 @@ versions. The launcher's `--check` uses an already initialized dashboard
 environment and installs no tools. Project health refreshes every five
 minutes and when you refresh a project.
 
-The API answers only on this computer: it refuses requests whose `Host` or
-`Origin` is not a loopback address, so no web page you visit can drive it.
-To serve it to another machine, run the server with a non-loopback `--host`
-and name each address clients use with `--allow-host` (see
-`uv run -m forge_dashboard.server --help`); anyone who can reach it controls
-this machine.
+The interactive API binds only to loopback and checks the request's `Host`
+and browser `Origin`. For remote fleet inventory, configure the separate,
+read-only `[snapshot]` listener with bearer authentication.
 
 In the TUI: `s` start, `x` stop, `r` restart, `o` open the WebUI, `l` write
 the log to `logs/`, `a`/`z` start or stop all, `?` every key, `q` quit (stops

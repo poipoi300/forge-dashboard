@@ -8,10 +8,13 @@ from pathlib import Path
 
 import httpx
 import pytest
+import uvicorn
 from test_cli import seed_discovery
 
 from forge_dashboard import server
 from forge_dashboard.core.paths import DataPaths
+from forge_dashboard.github.auth import AuthSource, GitHubAuth
+from forge_dashboard.services import github
 
 
 @pytest.mark.parametrize(
@@ -51,25 +54,37 @@ def serve_calls(monkeypatch: pytest.MonkeyPatch) -> list[tuple[str, int, Sequenc
 
 
 @pytest.mark.parametrize("host", ["0.0.0.0", "::", "192.168.1.5", "dashboard.lan"])
-def test_binding_beyond_loopback_is_refused_without_an_allowed_host(
-    host: str, serve_calls: list[tuple[str, int, Sequence[str]]], capsys: pytest.CaptureFixture[str]
+@pytest.mark.parametrize("allow_host", [[], ["--allow-host", "dashboard.lan"]])
+def test_binding_beyond_loopback_is_refused_even_with_an_allowed_host(
+    host: str,
+    allow_host: list[str],
+    serve_calls: list[tuple[str, int, Sequence[str]]],
+    capsys: pytest.CaptureFixture[str],
 ) -> None:
     with pytest.raises(SystemExit) as refused:
-        server.main(["--port", "8760", "--host", host])
+        server.main(["--port", "8760", "--host", host, *allow_host])
 
     assert refused.value.code == 2
-    assert "--allow-host" in capsys.readouterr().err
+    assert "must bind to loopback" in capsys.readouterr().err
     assert serve_calls == []
 
 
-def test_binding_beyond_loopback_is_served_once_hosts_are_allowed(
-    serve_calls: list[tuple[str, int, Sequence[str]]],
-) -> None:
-    args = ["--port", "8760", "--host", "0.0.0.0", "--allow-host", "Dashboard.LAN", "--allow-host", "10.0.0.5"]
+def test_loopback_can_serve_additional_host_names(serve_calls: list[tuple[str, int, Sequence[str]]]) -> None:
+    args = ["--port", "8760", "--host", "127.0.0.1", "--allow-host", "Dashboard.LAN", "--allow-host", "10.0.0.5"]
 
     assert server.main(args) == 0
+    assert serve_calls == [("127.0.0.1", 8760, ["dashboard.lan", "10.0.0.5"])]
 
-    assert serve_calls == [("0.0.0.0", 8760, ["dashboard.lan", "10.0.0.5"])]
+
+async def test_serve_refuses_non_loopback_before_loading_host_config(monkeypatch: pytest.MonkeyPatch) -> None:
+    from forge_dashboard.core.host_config import HostConfigError
+
+    def unexpected_load(_paths: DataPaths) -> None:
+        pytest.fail("non-loopback bind reached service setup")
+
+    monkeypatch.setattr(server, "load_host_config", unexpected_load)
+    with pytest.raises(HostConfigError, match="must bind to loopback"):
+        await server.serve("0.0.0.0", 8760, None, ["dashboard.lan"])
 
 
 @pytest.mark.parametrize("host", ["127.0.0.1", "localhost", "::1"])
@@ -92,10 +107,34 @@ def test_an_allowed_host_must_be_one_plain_name(
 
 
 @pytest.fixture
-def paths_without_projects(tmp_path: Path) -> DataPaths:
+def paths_without_projects(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> DataPaths:
+    async def anonymous_auth() -> GitHubAuth:
+        return GitHubAuth(AuthSource.NONE, None)
+
+    monkeypatch.setattr(github, "resolve_auth", anonymous_auth)
     paths = DataPaths.default()
     seed_discovery(paths, tmp_path / "no-projects")
     return paths
+
+
+@pytest.mark.parametrize(
+    ("host", "bind_host"), [("localhost", "127.0.0.1"), ("127.0.0.2", "127.0.0.2"), ("::1", "::1")]
+)
+async def test_serve_passes_numeric_loopback_addresses_to_uvicorn(
+    host: str, bind_host: str, paths_without_projects: DataPaths, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    binds: list[str] = []
+
+    class RecordingServer:
+        def __init__(self, config: uvicorn.Config) -> None:
+            binds.append(config.host)
+
+        async def serve(self) -> None:
+            pass
+
+    monkeypatch.setattr(uvicorn, "Server", RecordingServer)
+    await server.serve(host, 8760, None)
+    assert binds == [bind_host]
 
 
 async def test_serving_tells_the_cli_only_where_to_reach_it_and_forgets_it_on_exit(
