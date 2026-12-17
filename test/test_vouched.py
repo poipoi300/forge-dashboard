@@ -5,6 +5,7 @@ import contextlib
 import json
 import shlex
 from collections.abc import AsyncIterator, Callable
+from contextlib import asynccontextmanager
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
 from typing import Any
@@ -481,15 +482,10 @@ def _isolated_fake_harness() -> HarnessConfig:
     return HarnessConfig(command=["/usr/bin/python3", "-c", FAKE_HARNESS.read_text(encoding="utf-8")])
 
 
-@pytest.fixture
-async def vouched_env(
+@asynccontextmanager
+async def _open_vouched_env(
     data_paths: DataPaths, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> AsyncIterator[VouchedEnv]:
-    try:
-        await sandbox_mod.Sandbox.require()
-    except ActionError as error:
-        pytest.skip(error.message)
-
     async def fake_resolve() -> GitHubAuth:
         return GitHubAuth(AuthSource.ENVIRONMENT, TOKEN)
 
@@ -542,6 +538,29 @@ async def vouched_env(
         yield VouchedEnv(runtime, projects, discovery, jobs, github, automation, agents, vouched)
     finally:
         await runtime.stop()
+
+
+@pytest.fixture
+async def vouched_service_env(
+    data_paths: DataPaths, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> AsyncIterator[VouchedEnv]:
+    """Vouched service stack without `Sandbox.require()`, for tests that never spawn a sandboxed agent."""
+    async with _open_vouched_env(data_paths, tmp_path, monkeypatch) as env:
+        yield env
+
+
+@pytest.fixture
+async def vouched_env(
+    data_paths: DataPaths, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> AsyncIterator[VouchedEnv]:
+    """Vouched service stack gated on a working Bubblewrap sandbox."""
+    try:
+        await sandbox_mod.Sandbox.require()
+    except ActionError as error:
+        pytest.skip(error.message)
+
+    async with _open_vouched_env(data_paths, tmp_path, monkeypatch) as env:
+        yield env
 
 
 def _gql_actor(login: str, *, database_id: int = 100, bot: bool = False) -> dict[str, object]:
@@ -889,8 +908,10 @@ async def test_pickup_receipt_cannot_recreate_an_early_released_vouch(vouched_en
 
 @respx.mock
 async def test_route_mismatch_live_origin_drift_and_disabled_policy(
-    vouched_env: VouchedEnv, make_project: Callable[..., Path], git: Git, respx_mock: respx.MockRouter
+    vouched_service_env: VouchedEnv, make_project: Callable[..., Path], git: Git, respx_mock: respx.MockRouter
 ) -> None:
+    # Stop background GitHub polling so `add_project` does not race a snapshot refresh against explicit `scan()`.
+    await vouched_service_env.github.stop()
     repo = make_project("Widget")
     git(repo, "remote", "add", "origin", f"{REPO_URL}.git")
     issue = _issue_rest_payload(9, "Sneaky issue", labels=["vouched"])
@@ -904,15 +925,15 @@ async def test_route_mismatch_live_origin_drift_and_disabled_policy(
         ),
     )
 
-    await vouched_env.discovery.add_project(PathInput(path=str(repo)))
+    await vouched_service_env.discovery.add_project(PathInput(path=str(repo)))
     with pytest.raises(ActionError, match="no automation policy"):
-        await vouched_env.vouched.scan(ProjectRef(project_id="widget"))
+        await vouched_service_env.vouched.scan(ProjectRef(project_id="widget"))
 
-    await vouched_env.automation.update_config(AutomationConfig(repositories=(make_policy(enabled=False),)))
+    await vouched_service_env.automation.update_config(AutomationConfig(repositories=(make_policy(enabled=False),)))
     with pytest.raises(ActionError, match="vouched auto-pickup is disabled"):
-        await vouched_env.vouched.scan(ProjectRef(project_id="widget"))
+        await vouched_service_env.vouched.scan(ProjectRef(project_id="widget"))
 
-    checked = await vouched_env.vouched.check_issue(IssueRef(project_id="widget", number=9))
+    checked = await vouched_service_env.vouched.check_issue(IssueRef(project_id="widget", number=9))
     assert not checked.policy_enabled and checked.verdict.reason == "untrusted-edit-after-vouch"
 
     # Provider route mismatch skips cleanly without marking the vouch key as dispatched (R12).
@@ -921,20 +942,113 @@ async def test_route_mismatch_live_origin_drift_and_disabled_policy(
         listed_issues=[issue],
         subject_for=lambda number, _is_pr: _vouch_gql_node(number, "Clean issue"),
     )
-    await vouched_env.automation.update_config(
+    await vouched_service_env.automation.update_config(
         AutomationConfig(repositories=(make_policy(enabled=True, provider_route="claude"),))
     )
-    mismatched = await vouched_env.vouched.scan(ProjectRef(project_id="widget"))
+    mismatched = await vouched_service_env.vouched.scan(ProjectRef(project_id="widget"))
     assert (mismatched.dispatched, mismatched.skipped) == (0, 1)
     assert mismatched.records[0].reason == "provider-route-mismatch"
-    assert (await vouched_env.agents.branch_runs(BranchRunsInput(project_id="widget"))).runs == []
-    assert len((await vouched_env.vouched.pickups(PickupsInput(project_id="widget"))).records) == 1
+    assert await vouched_service_env.runtime.db.kv_all(KV_DISPATCHED) == {}
+    assert (await vouched_service_env.agents.branch_runs(BranchRunsInput(project_id="widget"))).runs == []
+    assert len((await vouched_service_env.vouched.pickups(PickupsInput(project_id="widget"))).records) == 1
 
     # Switching origin to a different repo must fail verification instead of reusing the cached slug (R3).
-    await vouched_env.github.refresh("widget")
+    await vouched_service_env.github.refresh("widget")
     git(repo, "remote", "set-url", "origin", "https://github.com/other/repo.git")
     with pytest.raises(ActionError, match="origin is now 'other/repo'"):
-        await vouched_env.github.vouch_subject("widget", 9, expected_repo=SLUG, essential=True)
+        await vouched_service_env.github.vouch_subject("widget", 9, expected_repo=SLUG, essential=True)
+
+
+@respx.mock
+async def test_scan_during_in_flight_background_snapshot_reports_zero_skips_until_refresh_settles(
+    vouched_service_env: VouchedEnv,
+    make_project: Callable[..., Path],
+    git: Git,
+    respx_mock: respx.MockRouter,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Controlled ordering proving why an overlapping background snapshot makes explicit `scan()` report `(0, 0)`."""
+    repo = make_project("Widget")
+    git(repo, "remote", "add", "origin", f"{REPO_URL}.git")
+    issue = _issue_rest_payload(9, "Clean issue", labels=["vouched"])
+    _install_github_mocks(
+        respx_mock,
+        listed_issues=[issue],
+        subject_for=lambda number, _is_pr: _vouch_gql_node(number, "Clean issue"),
+    )
+
+    refresh_entered = asyncio.Event()
+    allow_refresh = asyncio.Event()
+    in_flight = asyncio.Event()
+    release_background = asyncio.Event()
+    refresh_done = asyncio.Event()
+
+    real_refresh = vouched_service_env.github.refresh
+    real_vouch_subject = vouched_service_env.github.vouch_subject
+
+    async def pause_initial_refresh(project_id: str) -> None:
+        if project_id == "widget" and not refresh_entered.is_set():
+            refresh_entered.set()
+            await allow_refresh.wait()
+            try:
+                await real_refresh(project_id)
+            finally:
+                refresh_done.set()
+            return
+        await real_refresh(project_id)
+
+    async def pause_background_vouch(
+        project_id: str,
+        number: int,
+        *,
+        expected_repo: str | None = None,
+        is_pull_request: bool = False,
+        essential: bool = False,
+    ) -> VouchSubject:
+        if not essential and not in_flight.is_set():
+            in_flight.set()
+            await release_background.wait()
+        return await real_vouch_subject(
+            project_id,
+            number,
+            expected_repo=expected_repo,
+            is_pull_request=is_pull_request,
+            essential=essential,
+        )
+
+    monkeypatch.setattr(vouched_service_env.github, "refresh", pause_initial_refresh)
+    monkeypatch.setattr(vouched_service_env.github, "vouch_subject", pause_background_vouch)
+
+    try:
+        await vouched_service_env.discovery.add_project(PathInput(path=str(repo)))
+        await asyncio.wait_for(refresh_entered.wait(), timeout=5)
+
+        # Policy becomes enabled before the `add_project`-triggered background refresh finishes.
+        await vouched_service_env.automation.update_config(
+            AutomationConfig(repositories=(make_policy(enabled=True, provider_route="claude"),))
+        )
+        allow_refresh.set()
+        await asyncio.wait_for(in_flight.wait(), timeout=5)
+
+        # While `_on_snapshot` holds issue #9 in `_in_flight`, explicit `scan()` deduplicates it instead of skipping.
+        overlapping = await vouched_service_env.vouched.scan(ProjectRef(project_id="widget"))
+        assert (overlapping.dispatched, overlapping.skipped, overlapping.already_dispatched) == (0, 0, 1)
+        assert overlapping.records == []
+
+        release_background.set()
+        await asyncio.wait_for(refresh_done.wait(), timeout=5)
+    finally:
+        await vouched_service_env.github.stop()
+
+    [record] = (await vouched_service_env.vouched.pickups(PickupsInput(project_id="widget"))).records
+    assert (record.status, record.reason) == ("skipped", "provider-route-mismatch")
+    assert await vouched_service_env.runtime.db.kv_all(KV_DISPATCHED) == {}
+    assert (await vouched_service_env.agents.branch_runs(BranchRunsInput(project_id="widget"))).runs == []
+
+    # Once the background refresh has settled, explicit `scan()` evaluates and reports the mismatch skip cleanly.
+    settled = await vouched_service_env.vouched.scan(ProjectRef(project_id="widget"))
+    assert (settled.dispatched, settled.skipped, settled.already_dispatched) == (0, 1, 0)
+    assert settled.records[0].reason == "provider-route-mismatch"
 
 
 @respx.mock
