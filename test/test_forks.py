@@ -2,6 +2,7 @@
 
 import asyncio
 import os
+import re
 import shlex
 import shutil
 import sys
@@ -18,7 +19,7 @@ from conftest import MANIFEST, Git, write_files, write_hook
 from pydantic import ValidationError
 from testing_support import fake_harness_config
 
-from forge_dashboard import worktrees
+from forge_dashboard import gitops, worktrees
 from forge_dashboard.core.paths import DataPaths
 from forge_dashboard.core.runtime import Runtime
 from forge_dashboard.core.service import ActionError, ProjectRef
@@ -579,6 +580,18 @@ async def test_a_rebase_continue_that_fails_reports_gits_output_as_a_failure_not
     repos = build_fork(tmp_path, git, conflict=False)
     await discovery.add_project(PathInput(path=str(repos.checkout)))
     worktree = await worktrees.create(repos.checkout, tmp_path / "not-mid-rebase", base="main", branch=None)
+    git_dir = worktree.path / git(worktree.path, "rev-parse", "--git-dir")
+    assert git_dir.is_dir()
+    assert not (git_dir / "rebase-merge").exists() and not (git_dir / "rebase-apply").exists()
+    head_before = git(worktree.path, "rev-parse", "HEAD")
+
+    direct = await gitops.run(
+        worktree.path, "rebase", "--continue", env=tree.minimal_env(gitops.NON_INTERACTIVE), check=False
+    )
+    assert not direct.ok and not direct.timed_out and direct.exit_code not in (0, None)
+    expected_diagnostic = gitops.failure_reason(direct)
+    assert expected_diagnostic and re.search(r"(?m)^fatal: [Nn]o rebase in progress\b", expected_diagnostic)
+
     sync = _Sync(
         record=projects.record("forked"), policy=ForkPolicy(strategy="rebase"), run=_stored_run(), worktree=worktree
     )
@@ -588,11 +601,13 @@ async def test_a_rebase_continue_that_fails_reports_gits_output_as_a_failure_not
         rounds.append(await forks._continue(context, sync))
         return JobOutcome()
 
-    await jobs.wait((await jobs.submit(kind="t", title="t", work=work)).job_id)
+    job = await jobs.wait((await jobs.submit(kind="t", title="t", work=work)).job_id)
 
+    assert job.status is JobStatus.SUCCEEDED
     [step] = rounds
-    assert step.conflicted == [] and step.failure is not None
-    assert step.failure.startswith("git rebase failed") and "no rebase in progress" in step.failure
+    assert step.conflicted == [] and step.failure == f"git rebase failed: {expected_diagnostic}"
+    assert git(worktree.path, "rev-parse", "HEAD") == head_before
+    assert not (git_dir / "rebase-merge").exists() and not (git_dir / "rebase-apply").exists()
 
 
 async def test_a_merge_whose_tree_equals_the_target_still_records_the_merge(
