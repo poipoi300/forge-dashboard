@@ -6,12 +6,14 @@ are fakes; the dashboard, its write broker, its quota admission, git, and the Bu
 
 Only the system's own triggers move the issue: the GitHub poll (`GitHubService.refresh`, the body of the poll
 loop), job completion, and the queued-issue dispatcher. The dispatcher is a timed background loop that this
-fixture does not start, so the script calls its body, `AgentsService._schedule_issue`, directly. No maintainer
-action (approve, delegate, review, apply a proposal) is ever called.
+fixture does not start, so the script calls its body, `AgentsService._schedule_issue`, directly. The automated
+script never calls a maintainer action; the tests that withhold a permission call one afterwards to show that
+the parked step was waiting for it.
 """
 
+import asyncio
 import json
-from collections.abc import AsyncIterator, Callable
+from collections.abc import AsyncIterator, Awaitable, Callable
 from contextlib import asynccontextmanager
 from dataclasses import dataclass, field, replace
 from pathlib import Path
@@ -24,10 +26,10 @@ from conftest import MANIFEST, Git
 from test_github_service import SLUG, issue_json, mock_repository
 from test_post_merge_review import OWNER, PROJECT, PUBLIC, ModelFixture, TrackerFixture, opened
 
-from forge_dashboard.branchwork import BranchRunState
+from forge_dashboard.branchwork import BranchRun, BranchRunState
 from forge_dashboard.core.paths import DataPaths
 from forge_dashboard.core.runtime import Runtime
-from forge_dashboard.core.service import ActionError
+from forge_dashboard.core.service import ActionError, NoInput
 from forge_dashboard.domain.admission import QuotaSnapshot
 from forge_dashboard.domain.issue_lifecycle import CouncilProposal, IssueStage
 from forge_dashboard.domain.providers import ProviderRoute
@@ -36,7 +38,7 @@ from forge_dashboard.github.models import IssueRef
 from forge_dashboard.manifest.loader import load_manifest
 from forge_dashboard.process import tree
 from forge_dashboard.process.sandbox import Sandbox
-from forge_dashboard.services.agents import AgentsService, BranchRunsInput
+from forge_dashboard.services.agents import AgentsService, BranchRunInput, BranchRunsInput, IssueGenerationInput
 from forge_dashboard.services.automation import AutomationConfig, AutomationService, ModelDispatch, RepoAutomationPolicy
 from forge_dashboard.services.github import GitHubService
 from forge_dashboard.services.issue_lifecycle import TrackedIssue
@@ -44,10 +46,12 @@ from forge_dashboard.services.jobs import JobsService
 from forge_dashboard.services.projects import ProjectsService
 
 ISSUE = 7
+FOLLOW_UP = 17
 REPO = SLUG.lower()
 FIX_FILE = "GREETING.md"
 HARNESS = "/fake-claude"
 APPROVE = '{"decision":"approve","findings":[]}'
+# Test modules are untyped to mypy, so the annotation keeps the fake's return type checked.
 FINDING: str = PUBLIC
 CHECK = '\n[[checks]]\nid = "fixture"\nlabel = "Fixture check"\nargv = ["true"]\n'
 TRIAGE = CouncilProposal(
@@ -84,7 +88,11 @@ STAGES = [
     IssueStage.IN_PROGRESS,
     IssueStage.DONE,
 ]
-MODEL_CALLS = ["council", "council", "composer", "issue_fix", "issue_fix", "review", "post_merge_review"]
+COUNCIL = ["council", "council", "composer"]
+FIX = ["issue_fix", "issue_fix", "review", "post_merge_review"]
+# The first issue's calls, then Council on the follow-up the post-merge review filed.
+MODEL_CALLS = [*COUNCIL, *FIX, *COUNCIL]
+# Five rounds reach the follow-up's Council proposal; the sixth shows nothing else moves.
 POLL_ROUNDS = 6
 
 
@@ -123,12 +131,15 @@ class Models:
         return FINDING
 
 
-@pytest.fixture
-async def models(monkeypatch: pytest.MonkeyPatch) -> Models:
+async def require_bubblewrap() -> None:
     try:
         await Sandbox.require()
     except ActionError as error:
         pytest.skip(error.message)
+
+
+@pytest.fixture
+def models(monkeypatch: pytest.MonkeyPatch) -> Models:
     fixture = Models()
     stream = tree.stream
 
@@ -168,6 +179,9 @@ class Tracker:
     issues: TrackerFixture = field(default_factory=TrackerFixture)
     comments: list[str] = field(default_factory=list)
 
+    def listing(self, _request: httpx.Request) -> httpx.Response:
+        return httpx.Response(200, json=self.issues.created)
+
     def comment(self, request: httpx.Request) -> httpx.Response:
         body = json.loads(request.content)["body"]
         self.comments.append(body)
@@ -185,12 +199,15 @@ class Tracker:
 @pytest.fixture
 def tracker(respx_mock: respx.MockRouter) -> Tracker:
     fixture = Tracker()
-    report = issue_json(ISSUE, "Greeting missing from the banner", body="The banner shows no greeting.")
-    fixture.issues.created.append(report)
-    mock_repository(respx_mock, issues=[report], pulls=[], workflows=[], runs=[])
+    fixture.issues.created.append(
+        issue_json(ISSUE, "Greeting missing from the banner", body="The banner shows no greeting.")
+    )
+    mock_repository(respx_mock, pulls=[], workflows=[], runs=[])
+    # One live issue list, whichever spelling of the slug the caller uses.
+    for slug in (SLUG, REPO):
+        respx_mock.get(f"/repos/{slug}/issues").mock(side_effect=fixture.listing)
     respx_mock.post("/graphql").mock(side_effect=fixture.issues.graphql)
     respx_mock.get("/user").respond(200, json={"id": 123})
-    respx_mock.get(f"/repos/{REPO}/issues").mock(side_effect=lambda _: httpx.Response(200, json=fixture.issues.created))
     respx_mock.post(f"/repos/{REPO}/issues").mock(side_effect=fixture.issues.post)
     respx_mock.post(f"/repos/{SLUG}/issues/{ISSUE}/comments").mock(side_effect=fixture.comment)
     return fixture
@@ -221,15 +238,20 @@ class Pipeline:
 
     async def run(self) -> None:
         """Alternate the GitHub poll and the queued-issue dispatcher, as their loops would, until nothing moves."""
-        for _ in range(POLL_ROUNDS):
-            await self.github.refresh(PROJECT)
-            await self.settle()
-            await self.agents._schedule_issue()
-            await self.settle()
+        async with asyncio.timeout(60):
+            for _ in range(POLL_ROUNDS):
+                await self.github.refresh(PROJECT)
+                await self.settle()
+                await self.agents._schedule_issue()
+                await self.settle()
 
     async def stage(self, number: int = ISSUE) -> IssueStage | None:
         tracked = await self.agents.issue_store.get(REPO, number)
         return tracked.lifecycle.stage if tracked is not None else None
+
+    async def branch(self) -> BranchRun:
+        [run] = (await self.agents.branch_runs(BranchRunsInput(project_id=PROJECT))).runs
+        return run
 
     async def writes(self) -> list[tuple[str, str, str]]:
         rows = await self.runtime.db.fetch_all("SELECT action, phase, approval FROM remote_write_audit ORDER BY id")
@@ -277,11 +299,16 @@ async def pipeline(
         yield Pipeline(runtime, github, jobs, agents, stages)
 
 
-def untouched(repo: Path, git: Git, head: str) -> None:
+def untouched(repo: Path, git: Git, head: str, *, issue_branch: str | None = None) -> None:
+    """The checkout's tree, HEAD, and refs are as the user left them, apart from the fix's source branch."""
     assert git(repo, "status", "--porcelain") == ""
     assert git(repo, "rev-parse", "HEAD") == head
     assert git(repo, "symbolic-ref", "-q", "HEAD", check=False) == ""
     assert not (repo / FIX_FILE).exists()
+    refs = set(git(repo, "for-each-ref", "--format=%(refname)").splitlines())
+    expected = {"refs/heads/main"} | ({f"refs/heads/{issue_branch}"} if issue_branch is not None else set())
+    assert refs == expected
+    assert issue_branch is None or issue_branch.startswith(f"forge-issue/{ISSUE}")
 
 
 async def test_full_automation_takes_a_maintainer_issue_from_intake_to_a_landed_fix(
@@ -292,12 +319,13 @@ async def test_full_automation_takes_a_maintainer_issue_from_intake_to_a_landed_
     tracker: Tracker,
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
+    await require_bubblewrap()
     base = git(widget, "rev-parse", "main")
     async with pipeline(data_paths, widget, models, FULL_AUTOMATION, monkeypatch) as flow:
         await flow.run()
 
         assert flow.stages == STAGES
-        [run] = (await flow.agents.branch_runs(BranchRunsInput(project_id=PROJECT))).runs
+        run = await flow.branch()
         assert run.state is BranchRunState.MERGED and run.checked_sha is not None
         assert git(widget, "rev-parse", "main") == run.checked_sha
         assert git(widget, "rev-list", "--parents", "-n", "1", "main").split() == [run.checked_sha, base]
@@ -318,6 +346,7 @@ async def test_full_automation_takes_a_maintainer_issue_from_intake_to_a_landed_
             ("agents.review-branch", "succeeded"),
             ("agents.review-post-merge", "succeeded"),
             ("agents.publish-post-merge-finding", "succeeded"),
+            ("agents.investigate-issue", "attention"),
         ]
 
         assert models.calls == MODEL_CALLS
@@ -329,27 +358,83 @@ async def test_full_automation_takes_a_maintainer_issue_from_intake_to_a_landed_
         [comment] = tracker.comments
         assert TRIAGE.comment is not None and TRIAGE.comment in comment
         follow_up = tracker.issues.created[-1]
-        assert follow_up["number"] == 17 and follow_up["title"] == "Missing fallback"
-        assert await flow.stage(17) is IssueStage.UNTRUSTED
-    untouched(widget, git, base)
+        assert follow_up["number"] == FOLLOW_UP and follow_up["title"] == "Missing fallback"
+        # The dashboard filed the follow-up, so Council's proposal for it waits for the maintainer.
+        assert await flow.stage(FOLLOW_UP) is IssueStage.PROPOSED
+    untouched(widget, git, base, issue_branch=run.branch)
+
+
+async def test_without_council_an_owner_issue_is_queued_and_landed_uninvestigated(
+    data_paths: DataPaths,
+    widget: Path,
+    git: Git,
+    models: Models,
+    tracker: Tracker,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Council is optional: with Investigate issues off, an owner-authored issue is queued directly."""
+    await require_bubblewrap()
+    actions = tuple(action for action in FULL_AUTOMATION.automatic_actions if action != "investigate-issue")
+    policy = FULL_AUTOMATION.model_copy(update={"automatic_actions": actions})
+    base = git(widget, "rev-parse", "main")
+    async with pipeline(data_paths, widget, models, policy, monkeypatch) as flow:
+        await flow.run()
+
+        assert flow.stages == STAGES
+        run = await flow.branch()
+        assert run.state is BranchRunState.MERGED and git(widget, "rev-parse", "main") == run.checked_sha
+        assert models.calls == FIX
+        assert not tracker.comments
+        assert await flow.writes() == [
+            (action, phase, "policy") for action in ("merge-branch", "create-issue") for phase in ("started", "done")
+        ]
+        assert await flow.stage(FOLLOW_UP) is IssueStage.UNTRUSTED
+    untouched(widget, git, base, issue_branch=run.branch)
+
+
+async def approve_proposal(flow: Pipeline) -> None:
+    tracked = await flow.agents.issue_store.get(REPO, ISSUE)
+    assert tracked is not None
+    await flow.agents.approve_issue_proposal(
+        IssueGenerationInput(project_id=PROJECT, issue_generation=tracked.lifecycle.ref)
+    )
+    assert await flow.writes() == [("comment", "started", "explicit"), ("comment", "done", "explicit")]
+
+
+async def delegate_next(flow: Pipeline) -> None:
+    await flow.agents.delegate_next_issue(NoInput())
+    await flow.settle()
+
+
+async def merge(flow: Pipeline) -> None:
+    await flow.agents.merge_branch(BranchRunInput(run_id=(await flow.branch()).id))
+
+
+MaintainerStep = Callable[[Pipeline], Awaitable[None]]
+# The one maintainer action each of these parked steps waits for, and the stage it moves the issue to.
+MAINTAINER_STEPS: dict[str, tuple[MaintainerStep, IssueStage]] = {
+    "apply-issue-triage": (approve_proposal, IssueStage.TRIAGED),
+    "dispatch-issue": (delegate_next, IssueStage.IN_PROGRESS),
+    "issue_batch_landing": (merge, IssueStage.DONE),
+}
 
 
 @pytest.mark.parametrize(
-    ("withheld", "parked_at", "model_calls", "written"),
+    ("withheld", "parked_at", "model_calls", "written", "keeps_branch"),
     [
-        ("enabled", None, 0, ()),
-        ("comment", IssueStage.PROPOSED, 3, ()),
-        ("apply-issue-triage", IssueStage.PROPOSED, 3, ()),
-        ("queue-issue", IssueStage.TRIAGED, 3, ("comment",)),
-        ("dispatch-issue", IssueStage.QUEUED, 3, ("comment",)),
-        ("review-branch", IssueStage.IN_PROGRESS, 5, ("comment",)),
-        ("issue_batch_landing", IssueStage.IN_PROGRESS, 6, ("comment",)),
-        ("merge-branch", IssueStage.IN_PROGRESS, 6, ("comment",)),
-        ("review-post-merge", IssueStage.DONE, 6, ("comment", "merge-branch")),
-        ("create-issue", IssueStage.DONE, 7, ("comment", "merge-branch")),
+        ("enabled", None, 0, (), False),
+        ("comment", IssueStage.PROPOSED, 3, (), False),
+        ("apply-issue-triage", IssueStage.PROPOSED, 3, (), False),
+        ("queue-issue", IssueStage.TRIAGED, 3, ("comment",), False),
+        ("dispatch-issue", IssueStage.QUEUED, 3, ("comment",), False),
+        ("review-branch", IssueStage.IN_PROGRESS, 5, ("comment",), True),
+        ("issue_batch_landing", IssueStage.IN_PROGRESS, 6, ("comment",), True),
+        ("merge-branch", IssueStage.IN_PROGRESS, 6, ("comment",), True),
+        ("review-post-merge", IssueStage.DONE, 6, ("comment", "merge-branch"), True),
+        ("create-issue", IssueStage.DONE, 7, ("comment", "merge-branch"), True),
     ],
 )
-async def test_without_full_automation_each_step_waits_for_the_maintainer(
+async def test_without_full_automation_each_later_step_waits_for_the_maintainer(
     data_paths: DataPaths,
     widget: Path,
     git: Git,
@@ -360,12 +445,15 @@ async def test_without_full_automation_each_step_waits_for_the_maintainer(
     parked_at: IssueStage | None,
     model_calls: int,
     written: tuple[str, ...],
+    keeps_branch: bool,
 ) -> None:
     if withheld in ("enabled", "issue_batch_landing"):
         policy = FULL_AUTOMATION.model_copy(update={withheld: False})
     else:
         actions = tuple(action for action in FULL_AUTOMATION.automatic_actions if action != withheld)
         policy = FULL_AUTOMATION.model_copy(update={"automatic_actions": actions})
+    if withheld != "enabled":
+        await require_bubblewrap()
     base = git(widget, "rev-parse", "main")
     async with pipeline(data_paths, widget, models, policy, monkeypatch) as flow:
         await flow.run()
@@ -375,10 +463,20 @@ async def test_without_full_automation_each_step_waits_for_the_maintainer(
         assert models.calls == MODEL_CALLS[:model_calls]
         assert await flow.writes() == [(action, phase, "policy") for action in written for phase in ("started", "done")]
         assert (git(widget, "rev-parse", "main") == base) is ("merge-branch" not in written)
+        assert len(tracker.issues.created) == 1
+        branch = (await flow.branch()).branch if keeps_branch else None
         if withheld == "enabled":
             assert models.observations == 0
             assert await flow.job_kinds() == []
             waiting = await flow.agents.issue_lifecycle(IssueRef(project_id=PROJECT, number=ISSUE))
             assert waiting.lifecycle is not None and waiting.lifecycle.stage is IssueStage.UNTRUSTED
-    assert len(tracker.issues.created) == 1
-    untouched(widget, git, base)
+        if withheld in MAINTAINER_STEPS:
+            step, next_stage = MAINTAINER_STEPS[withheld]
+            await step(flow)
+            assert await flow.stage() is next_stage
+            if next_stage is IssueStage.IN_PROGRESS:
+                branch = (await flow.branch()).branch
+            if next_stage is IssueStage.DONE:
+                assert git(widget, "show", f"main:{FIX_FILE}") == "hello"
+                branch = None  # the maintainer's merge removes the source branch
+    untouched(widget, git, base, issue_branch=branch)
