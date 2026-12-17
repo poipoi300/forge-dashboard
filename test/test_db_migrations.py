@@ -65,10 +65,11 @@ async def test_agent_runs_recorded_before_providers_existed_upgrade_as_claude_ru
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     path = tmp_path / "state.db"
-    *before, provider_migration = db.MIGRATIONS
-    assert "agent_runs ADD COLUMN provider" in provider_migration
+    provider_index = next(
+        index for index, migration in enumerate(db.MIGRATIONS) if "agent_runs ADD COLUMN provider" in migration
+    )
     with monkeypatch.context() as scoped:
-        scoped.setattr(db, "MIGRATIONS", tuple(before))
+        scoped.setattr(db, "MIGRATIONS", db.MIGRATIONS[:provider_index])
         older = await Database.open(path)
         await older.execute(
             "INSERT INTO agent_runs (id, job_id, kind, started_at, transcript_path) VALUES (?,?,?,?,?)",

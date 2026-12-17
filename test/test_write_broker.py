@@ -88,6 +88,66 @@ async def confirm_report() -> None:
     pass
 
 
+@pytest.mark.parametrize("wrong_repo", [False, True])
+async def test_approved_report_recovers_only_a_receipt_bound_to_its_draft(
+    data_paths: DataPaths, wrong_repo: bool
+) -> None:
+    path = "https://api.github.com/repos/o/r/issues"
+    report = AgentIssueReport(title="Reviewed task", body="Draft approved by the maintainer.")
+    recovered: dict[str, object] = {}
+    rejected: dict[str, object] = {}
+
+    def wrong_reply(request: httpx.Request) -> httpx.Response:
+        outgoing = json.loads(request.content)
+        recovered.update(
+            issue_json(17, report.title, body=outgoing["body"]),
+            html_url="https://github.com/o/r/issues/17",
+            created_at=datetime.now(UTC).isoformat(),
+        )
+        wrong = (
+            {"html_url": "https://github.com/o/other/issues/17"}
+            if wrong_repo
+            else {"body": outgoing["body"].replace(report.body, "An unrelated draft", 1)}
+        )
+        rejected.update(recovered, **wrong)
+        return httpx.Response(201, json=rejected)
+
+    async with opened(data_paths) as (runtime, _), github(runtime) as api:
+
+        async def submit(sha: str) -> int:
+            receipt = await runtime.writes.submit_agent_issue(
+                api,
+                "o/r",
+                report,
+                run_id="reviewed-entry",
+                sha=sha,
+                parent=None,
+                before_write=confirm_report,
+                approved=True,
+            )
+            return receipt.number
+
+        with respx.mock(assert_all_called=False) as router:
+            create = router.post(path).mock(side_effect=wrong_reply)
+            router.get("https://api.github.com/user").respond(200, json={"id": 123})
+            listing = router.route(method="GET", host="api.github.com", path="/repos/o/r/issues").respond(200, json=[])
+            unrelated = router.get(f"{path}/17").respond(200, json=issue_json(17, "Unrelated issue"))
+            with write_scope(None, automatic=True), pytest.raises(ActionError, match="cannot approve"):
+                await submit("1" * 40)
+            with pytest.raises(GitHubError, match="approved draft"):
+                await submit("1" * 40)
+            assert await phases(runtime) == [("explicit", "started"), ("explicit", "failed")]
+            listing.respond(200, json=[rejected])
+            with pytest.raises(ActionError, match="no confirmed GitHub receipt"):
+                await submit("2" * 40)
+            assert not unrelated.called
+            listing.respond(200, json=[recovered])
+            assert await submit("2" * 40) == 17
+            assert await runtime.writes.agent_issue_numbers("o/r") == {17}
+            assert await runtime.writes.other_approved_issue_receipts("o/r", "reviewed-", "another") == [17]
+            assert create.call_count == 1
+
+
 def source_issue(number: int, *, edited: bool = False) -> VouchSubject:
     now = datetime.now(UTC)
     return VouchSubject(

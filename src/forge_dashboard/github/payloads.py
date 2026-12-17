@@ -80,6 +80,14 @@ class IssuePayload(Payload):
     def is_pull_request(self) -> bool:
         return self.pull_request is not None
 
+    def matches_link(self, repo: str, number: int) -> bool:
+        return (
+            number > 0
+            and self.number == number
+            and not self.is_pull_request
+            and self.html_url.lower() == f"https://github.com/{repo.lower()}/issues/{number}"
+        )
+
     @property
     def label_names(self) -> list[str]:
         return [label if isinstance(label, str) else label.name for label in self.labels]

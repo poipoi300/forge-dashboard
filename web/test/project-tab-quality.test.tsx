@@ -1,6 +1,7 @@
 import { describe, expect, test } from "bun:test";
-import { screen, waitFor, within } from "@testing-library/react";
+import { act, screen, waitFor, within } from "@testing-library/react";
 import type { Schemas } from "@/api/client";
+import { usePreferences } from "@/app/preferences";
 import { QualityTab } from "@/features/project/tabs/QualityTab";
 import { NOW_SECONDS } from "./constants";
 import { makeProject, type ProjectSummary } from "./factories";
@@ -42,6 +43,8 @@ const RUN_GATE = "/api/services/checks/actions/run-gate" as const;
 const RUNS = "/api/services/github/actions/runs" as const;
 const RUN = "/api/services/github/actions/run" as const;
 const RERUN = "/api/services/github/actions/rerun-failed-jobs" as const;
+const FINDINGS = "/api/services/security-findings/actions/findings" as const;
+const PUBLISH_FINDING = "/api/services/security-findings/actions/approve-and-publish" as const;
 
 interface QualityData {
   history?: Record<string, Schemas["CheckHistory"]>;
@@ -53,6 +56,7 @@ interface QualityData {
 /** Route the per-check reads and the GitHub CI reads; unspecified checks answer empty. */
 function mockQuality(data: QualityData = {}): MockApi {
   return mockApi()
+    .action(FINDINGS, { inbox: null, findings: [] })
     .action(HISTORY, (input) => {
       const checkId = (input as { check_id: string }).check_id;
       return data.history?.[checkId] ?? makeCheckHistory(checkId, [], null);
@@ -69,6 +73,81 @@ function mockQuality(data: QualityData = {}): MockApi {
       return detail;
     });
 }
+
+test("reviews the redacted summary and destination before publishing", async () => {
+  let issueNumber: number | null = null;
+  const summary = {
+    title: "Review a potential secret exposure",
+    body: "Review the private report.",
+  };
+  const api = mockQuality()
+    .action(FINDINGS, () => ({
+      inbox: "reports/security/owner-acme/repo-alpha.json",
+      findings: [
+        {
+          id: "a".repeat(32),
+          repo: "acme/alpha",
+          kind: "secret",
+          ecosystem: null,
+          sha: "b".repeat(40),
+          summary,
+          approval: "c".repeat(64),
+          issue_number: issueNumber,
+        },
+      ],
+    }))
+    .action(PUBLISH_FINDING, () => {
+      issueNumber = 27;
+      return { issue_number: issueNumber };
+    });
+  const { user } = renderQuality();
+  const review = await screen.findByRole("button", { name: "Review summary" });
+  await user.click(review);
+  const confirmation = await screen.findByRole("dialog");
+  let dialog = within(confirmation);
+  const preview = dialog.getByRole("region", { name: "Issue summary" });
+  expect(within(preview).getByText(summary.title)).toBeTruthy();
+  expect(within(preview).getByText(summary.body)).toBeTruthy();
+  expect(preview.closest("dl")).toBeNull();
+  expect(dialog.queryByText("AgentIssueReport")).toBeNull();
+  expect(dialog.getByText("acme/alpha")).toBeTruthy();
+  expect(api.sent(PUBLISH_FINDING)).toEqual([]);
+  act(() => usePreferences.setState({ screenshotMode: true }));
+  const blurredFields = [...confirmation.querySelectorAll('[data-blurred="true"]')].map((element) =>
+    element.getAttribute("data-privacy-field"),
+  );
+  expect(blurredFields).toEqual(
+    expect.arrayContaining([
+      "AgentIssueReport.title",
+      "AgentIssueReport.body",
+      "SecurityFinding.repo",
+    ]),
+  );
+  act(() => usePreferences.setState({ screenshotMode: false }));
+  await user.click(dialog.getByRole("button", { name: "Cancel" }));
+  await waitFor(() => expect(screen.queryByRole("dialog")).toBeNull());
+  const gates = screen.getByRole("heading", { name: "Gates" }).closest("section");
+  const coverage = screen.getByRole("heading", { name: "Coverage" }).closest("section");
+  const findings = screen
+    .getByRole("heading", { name: "Private security findings" })
+    .closest("section");
+  expect(gates?.nextElementSibling === coverage).toBe(true);
+  expect(coverage?.parentElement?.contains(findings)).toBe(false);
+  expect(api.sent(PUBLISH_FINDING)).toEqual([]);
+  await user.click(review);
+  dialog = within(await screen.findByRole("dialog"));
+  await user.click(dialog.getByRole("button", { name: "Approve and publish summary" }));
+  expect((await screen.findByRole("link", { name: "Issue #27" })).getAttribute("href")).toBe(
+    "https://github.com/acme/alpha/issues/27",
+  );
+  expect(api.sent(PUBLISH_FINDING)).toEqual([
+    { project_id: "alpha", finding_id: "a".repeat(32), approval: "c".repeat(64) },
+  ]);
+  usePreferences.setState({ screenshotMode: true });
+  await waitFor(() =>
+    expect(document.querySelector('a[href="https://github.com/acme/alpha/issues/27"]')).toBeNull(),
+  );
+}, 10_000);
 
 function seedChecks(overrides: Partial<Schemas["ProjectChecks"]>): void {
   seedStream({ checks: makeChecksState("alpha", overrides) });
@@ -310,7 +389,7 @@ describe("QualityTab check detail", () => {
     seedChecks({ checks: [makeCheckRun("unit", { label: "Unit tests", outcome: "failed" })] });
     renderQuality();
     expect(screen.getByText("Unit tests")).toBeTruthy();
-    expect(screen.getAllByRole("status", { name: "Loading" })).toHaveLength(2);
+    expect(sectionOf("Checks").getAllByRole("status", { name: "Loading" })).toHaveLength(2);
     expect(await screen.findByText(/No runs recorded yet/)).toBeTruthy();
     expect(screen.queryByRole("status", { name: "Loading" })).toBeNull();
   });

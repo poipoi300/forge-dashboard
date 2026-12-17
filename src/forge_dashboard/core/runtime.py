@@ -187,5 +187,7 @@ class Runtime:
         try:
             request = bound.input_model.model_validate(payload)
         except ValidationError as error:
+            if bound.input_model.model_config.get("hide_input_in_errors"):
+                raise ActionError("Invalid action input", status=422) from None
             raise ActionError(f"invalid input for {service_id}.{action_id}: {error}", status=422) from error
         return await bound.call(request)

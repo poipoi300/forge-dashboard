@@ -60,14 +60,26 @@ export function CommandPalette() {
     return [...descriptors.values()].flatMap((descriptor) =>
       descriptor.actions
         .filter((action) => !action.query)
-        .map((action) => {
+        .flatMap((action) => {
           const schema = asSchema(action.input_schema);
-          return {
-            service: descriptor.id,
-            serviceTitle: descriptor.title,
-            descriptor: action,
-            needsProject: fields(schema, schema).some((field) => field.ui.bind === "project"),
-          };
+          const inputs = fields(schema, schema);
+          const needsSelection = inputs.some(
+            (field) =>
+              field.required &&
+              field.ui.hidden &&
+              !field.ui.bind &&
+              field.schema.default === undefined &&
+              field.schema.const === undefined,
+          );
+          if (needsSelection) return [];
+          return [
+            {
+              service: descriptor.id,
+              serviceTitle: descriptor.title,
+              descriptor: action,
+              needsProject: inputs.some((field) => field.ui.bind === "project"),
+            },
+          ];
         }),
     );
   }, [descriptors]);

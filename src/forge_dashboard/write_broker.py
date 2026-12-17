@@ -107,6 +107,13 @@ class _AgentIssueWrite(BaseModel, frozen=True):
     creator_id: int
 
 
+def _agent_provenance(origin: AgentIssueOrigin) -> str:
+    report = f"Reported by Forge Dashboard run `{origin.run_id}` at commit `{origin.sha}`."
+    if origin.parent_number is not None:
+        report += f" Found while working on #{origin.parent_number}."
+    return report + "\n\n"
+
+
 @dataclass(frozen=True)
 class _IssueRecovery:
     issue: IssuePayload | None
@@ -158,7 +165,23 @@ class WriteBroker:
         )
         return {int(row["receipt"]) for row in rows}
 
-    async def _agent_issue_origin(self, repo: str, number: int) -> AgentIssueOrigin | None:
+    async def other_approved_issue_receipts(self, repo: str, prefix: str, run_id: str) -> list[int | None]:
+        """Find earlier approved writes where a caller's source identity may have become ambiguous."""
+        rows = await self._runtime.db.fetch_all(
+            "SELECT evidence, receipt FROM remote_write_audit AS write "
+            "WHERE destination = ? AND action = 'create-issue' AND approval = 'explicit' "
+            "AND evidence IS NOT NULL AND (failure IS NULL OR failure != 'rejected') "
+            "AND id = (SELECT max(id) FROM remote_write_audit WHERE intent = write.intent AND approval != 'denied')",
+            (repo,),
+        )
+        return [
+            row["receipt"]
+            for row in rows
+            if (prior := _AgentIssueWrite.model_validate_json(row["evidence"]).origin.run_id).startswith(prefix)
+            and prior != run_id
+        ]
+
+    async def agent_issue_origin(self, repo: str, number: int) -> AgentIssueOrigin | None:
         row = await self._runtime.db.fetch_one(
             "SELECT evidence FROM remote_write_audit WHERE destination = ? AND action = 'create-issue' "
             "AND phase = 'done' AND receipt = ? ORDER BY id DESC LIMIT 1",
@@ -173,7 +196,7 @@ class WriteBroker:
     async def _pending_agent_writes(self, repo: str) -> list[Row]:
         return await self._runtime.db.fetch_all(
             "SELECT intent, fingerprint, target, ts, approval, evidence FROM remote_write_audit AS write "
-            "WHERE destination = ? AND action = 'create-issue' AND approval = 'policy' "
+            "WHERE destination = ? AND action = 'create-issue' AND approval IN ('explicit', 'policy') "
             "AND evidence IS NOT NULL "
             "AND (phase = 'started' OR (phase = 'failed' AND failure != 'rejected')) "
             "AND id = (SELECT max(id) FROM remote_write_audit "
@@ -212,7 +235,8 @@ class WriteBroker:
                 if result.issue is None:
                     pending.update(result.candidates)
                 else:
-                    await self._audit(intent, "policy", "done", evidence=row["evidence"], receipt=result.issue.number)
+                    approval: Approval = "explicit" if row["approval"] == "explicit" else "policy"
+                    await self._audit(intent, approval, "done", evidence=row["evidence"], receipt=result.issue.number)
             return pending
 
     async def submit_agent_issue(
@@ -225,27 +249,29 @@ class WriteBroker:
         sha: str,
         parent: VouchSubject | None,
         before_write: Callable[[], Awaitable[None]],
+        approved: bool = False,
     ) -> IssuePayload:
-        """Submit one report per run, using the same durable audit as other GitHub writes."""
+        """Submit one report per run, with policy or a maintainer's explicit approval."""
+        if approved and automatic_invocation.get():
+            raise ActionError("An automated call cannot approve its own issue report", 403)
         repo = repo.lower()
         path = f"/repos/{repo}/issues"
         parent_origin = None
         if parent is not None:
             await self.recover_agent_issues(api, repo, essential=True)
             unresolved = await self.may_be_pending_agent_issue(repo, parent)
-            parent_origin = await self._agent_issue_origin(repo, parent.number)
+            parent_origin = await self.agent_issue_origin(repo, parent.number)
             if parent_origin is None and unresolved:
                 raise ActionError("The parent issue's agent origin is still being reconciled", 409)
         depth = parent_origin.depth + 1 if parent_origin is not None else int(parent is not None)
         if depth > MAX_AGENT_ISSUE_DEPTH:
             raise ActionError("Agent issue lineage reached the depth limit", 409)
         origin = AgentIssueOrigin(run_id=run_id, sha=sha, parent_number=parent.number if parent else None, depth=depth)
-        provenance = f"Reported by Forge Dashboard run `{origin.run_id}` at commit `{origin.sha}`."
-        if origin.parent_number is not None:
-            provenance += f" Found while working on #{origin.parent_number}."
-        body: dict[str, JsonValue] = {"title": report.title, "body": f"{provenance}\n\n{report.body}"}
-        with write_scope(f"agent-report:{run_id}", automatic=True):
-            intent = _Intent.make("create-issue", repo, "/issues", body, repo)
+        draft: dict[str, JsonValue] = {"title": report.title, "body": report.body}
+        body = {**draft, "body": f"{_agent_provenance(origin)}{report.body}"}
+        with write_scope(f"agent-report:{run_id}", automatic=not approved):
+            # Re-reviewing an unchanged source entry can advance its SHA while approving the same issue draft.
+            intent = _Intent.make("create-issue", repo, "/issues", draft if approved else body, repo)
             credential = api.auth
 
             async def prepare() -> str:
@@ -262,7 +288,14 @@ class WriteBroker:
                     )
                     return match, None
                 if previous["receipt"] is not None:
-                    issue = await api.get_model(f"{path}/{previous['receipt']}", IssuePayload, essential=True)
+                    number = previous["receipt"]
+                    issue = await api.get_model(f"{path}/{number}", IssuePayload, essential=True)
+                    if (
+                        issue.number != number
+                        or issue.is_pull_request
+                        or (approved and not issue.matches_link(repo, number))
+                    ):
+                        raise ActionError("GitHub did not confirm the journaled issue receipt", 409)
                 else:
                     recovered = await _find_agent_issue(api, intent, previous, essential=True)
                     if recovered.issue is None:
@@ -283,17 +316,33 @@ class WriteBroker:
 
             async def confirm() -> None:
                 await before_write()
-                await self._authorize(intent, False)
+                await self._authorize(intent, approved)
                 if api.auth is not credential:
                     raise ActionError("The GitHub credential changed during issue submission", 409)
 
             async def dispatch(_evidence: str | None) -> tuple[IssuePayload, int]:
-                response = await api.post(path, {**body, "body": f"{body['body']}\n\n{intent.marker}"})
+                outgoing = {**body, "body": f"{body['body']}\n\n{intent.marker}"}
+                response = await api.post(path, outgoing)
                 issue = validate_payload(path, IssuePayload, response)
+                if approved and (
+                    not issue.matches_link(repo, issue.number)
+                    or not isinstance(response, dict)
+                    or response.get("body") != outgoing["body"]
+                    or response.get("title") != outgoing["title"]
+                ):
+                    raise UnexpectedResponseError(
+                        "GitHub did not confirm creation of the approved draft in its repository"
+                    )
                 return issue, issue.number
 
             return await self._execute(
-                intent, False, prepare, reconcile, dispatch, find_duplicate=duplicate, before_dispatch=confirm
+                intent,
+                approved,
+                prepare,
+                reconcile,
+                dispatch,
+                find_duplicate=None if approved else duplicate,
+                before_dispatch=confirm,
             )
 
     async def _authorize(self, intent: _Intent, approved: bool) -> Approval:
@@ -337,7 +386,7 @@ class WriteBroker:
 
     async def _previous(self, intent: _Intent) -> Row | None:
         previous = await self._runtime.db.fetch_one(
-            "SELECT fingerprint, phase, evidence, receipt, failure, ts FROM remote_write_audit "
+            "SELECT fingerprint, approval, phase, evidence, receipt, failure, ts FROM remote_write_audit "
             "WHERE intent = ? AND approval != 'denied' ORDER BY id DESC LIMIT 1",
             (intent.key,),
         )
@@ -750,7 +799,15 @@ async def _find_agent_issue(api: GitHubClient, intent: _Intent, row: Row, *, ess
             candidates.add(issue.number)
             if not isinstance(body, str) or not body.endswith(suffix):
                 continue
-            submitted = {"title": item.get("title"), "body": body.removesuffix(suffix)}
+            submitted_body = body.removesuffix(suffix)
+            if row["approval"] == "explicit":
+                if not issue.matches_link(intent.destination, issue.number):
+                    continue
+                provenance = _agent_provenance(write.origin)
+                if not submitted_body.startswith(provenance):
+                    continue
+                submitted_body = submitted_body.removeprefix(provenance)
+            submitted = {"title": item.get("title"), "body": submitted_body}
             if (
                 _Intent.make("create-issue", intent.destination, intent.target, submitted).fingerprint
                 != intent.fingerprint

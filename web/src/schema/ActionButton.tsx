@@ -42,6 +42,8 @@ export interface ActionRequest {
   defaults?: Record<string, unknown>;
   /** Always open the dialog, even when every field has a value. */
   prompt?: boolean;
+  /** Show the proposed change in the shared confirmation dialog. */
+  preview?: ReactNode;
   /** The text a danger action asks the user to type; defaults to the project id or "confirm". */
   confirmText?: string;
   onDone?: (output: unknown) => void;
@@ -83,7 +85,13 @@ function needsDialog(request: ActionRequest, descriptor: ActionDescriptor): bool
   const schema = asSchema(descriptor.input_schema);
   const given = request.input ?? {};
   const askable = inputFields(schema, schema).filter((field) => !(field.name in given));
-  return Boolean(request.prompt || askable.length > 0 || descriptor.confirm || descriptor.danger);
+  return Boolean(
+    request.prompt ||
+      request.preview ||
+      askable.length > 0 ||
+      descriptor.confirm ||
+      descriptor.danger,
+  );
 }
 
 function initialInput(
@@ -230,6 +238,7 @@ function ActionDialog({ pending }: { pending: Pending }) {
             <DialogDescription>{descriptor.description}</DialogDescription>
           ) : null}
         </DialogHeader>
+        {request.preview}
         {askable.length ? (
           <SchemaForm
             schema={schema}

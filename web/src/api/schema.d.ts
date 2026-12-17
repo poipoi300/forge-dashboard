@@ -3163,6 +3163,101 @@ export interface paths {
         patch?: never;
         trace?: never;
     };
+    "/api/services/security-findings/config": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /** Endpoint */
+        get: operations["security-findings_get_config"];
+        /** Endpoint */
+        put: operations["security-findings_put_config"];
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/services/security-findings/state": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /** Endpoint */
+        get: operations["security-findings_get_state"];
+        put?: never;
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/services/security-findings/actions/approve-and-publish": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        /**
+         * Approve and publish summary
+         * @description Create one GitHub issue using the redacted summary on the selected finding.
+         */
+        post: operations["security-findings_approve_and_publish"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/services/security-findings/actions/findings": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        /**
+         * Security findings
+         * @description Read only redacted findings for the project's current GitHub origin.
+         */
+        post: operations["security-findings_findings"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/services/security-findings/actions/import-reports": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        /**
+         * Import scanner reports
+         * @description Import Gitleaks, offline OSV-Scanner, and Semgrep results from the local inbox.
+         */
+        post: operations["security-findings_import_reports"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
     "/api/services/actions/config": {
         parameters: {
             query?: never;
@@ -3659,6 +3754,13 @@ export interface components {
              */
             session_count: number;
         };
+        /** AgentIssueReport */
+        AgentIssueReport: {
+            /** Title */
+            title: string;
+            /** Body */
+            body: string;
+        };
         /**
          * AgentProcess
          * @description Allowlisted metadata for a running coding-agent process (raw argv intentionally omitted).
@@ -3792,6 +3894,15 @@ export interface components {
             /** Rev */
             rev: number;
             state: components["schemas"]["AgentsState"];
+        };
+        /** ApproveFindingInput */
+        ApproveFindingInput: {
+            /** Project Id */
+            project_id: string;
+            /** Finding Id */
+            finding_id: string;
+            /** Approval */
+            approval: string;
         };
         /** Artifact */
         Artifact: {
@@ -7256,6 +7367,11 @@ export interface components {
             rev: number;
             state: components["schemas"]["ProjectsState"];
         };
+        /** PublishedFinding */
+        PublishedFinding: {
+            /** Issue Number */
+            issue_number: number;
+        };
         /** PullListInput */
         PullListInput: {
             /** Project Id */
@@ -7724,6 +7840,49 @@ export interface components {
             passing: number;
             /** Total */
             total: number;
+        };
+        /** SecurityFinding */
+        SecurityFinding: {
+            /** Id */
+            id: string;
+            /** Repo */
+            repo: string;
+            /**
+             * Kind
+             * @enum {string}
+             */
+            kind: "secret" | "dependency" | "static-analysis";
+            /** Ecosystem */
+            ecosystem: ("PyPI" | "npm" | "crates.io") | null;
+            /** Source commit */
+            sha: string;
+            summary: components["schemas"]["AgentIssueReport"];
+            /** Approval */
+            approval: string;
+            /** Issue Number */
+            issue_number: number | null;
+        };
+        /** SecurityFindingList */
+        SecurityFindingList: {
+            /** Inbox */
+            inbox: string | null;
+            /** Findings */
+            findings: components["schemas"]["SecurityFinding"][];
+        };
+        /** SecurityFindingsConfig */
+        SecurityFindingsConfig: Record<string, never>;
+        /** SecurityFindingsState */
+        SecurityFindingsState: Record<string, never>;
+        /** SecurityFindingsStateSnapshot */
+        SecurityFindingsStateSnapshot: {
+            /** Rev */
+            rev: number;
+            state: components["schemas"]["SecurityFindingsState"];
+        };
+        /** SecurityProjectRef */
+        SecurityProjectRef: {
+            /** Project Id */
+            project_id: string;
         };
         /**
          * Service
@@ -14100,6 +14259,178 @@ export interface operations {
                 };
                 content: {
                     "application/json": components["schemas"]["Restored"];
+                };
+            };
+            /** @description Validation Error */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["HTTPValidationError"];
+                };
+            };
+        };
+    };
+    "security-findings_get_config": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Successful Response */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["SecurityFindingsConfig"];
+                };
+            };
+        };
+    };
+    "security-findings_put_config": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["SecurityFindingsConfig"];
+            };
+        };
+        responses: {
+            /** @description Successful Response */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["SecurityFindingsConfig"];
+                };
+            };
+            /** @description Validation Error */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["HTTPValidationError"];
+                };
+            };
+        };
+    };
+    "security-findings_get_state": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Successful Response */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["SecurityFindingsStateSnapshot"];
+                };
+            };
+        };
+    };
+    "security-findings_approve_and_publish": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["ApproveFindingInput"];
+            };
+        };
+        responses: {
+            /** @description Successful Response */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["PublishedFinding"];
+                };
+            };
+            /** @description Validation Error */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["HTTPValidationError"];
+                };
+            };
+        };
+    };
+    "security-findings_findings": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["SecurityProjectRef"];
+            };
+        };
+        responses: {
+            /** @description Successful Response */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["SecurityFindingList"];
+                };
+            };
+            /** @description Validation Error */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["HTTPValidationError"];
+                };
+            };
+        };
+    };
+    "security-findings_import_reports": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["SecurityProjectRef"];
+            };
+        };
+        responses: {
+            /** @description Successful Response */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["Done"];
                 };
             };
             /** @description Validation Error */

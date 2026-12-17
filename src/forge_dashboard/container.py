@@ -25,6 +25,7 @@ from forge_dashboard.services.metrics import MetricsService
 from forge_dashboard.services.project_services import ProjectServicesService
 from forge_dashboard.services.projects import ProjectsService
 from forge_dashboard.services.scheduler import SchedulerService
+from forge_dashboard.services.security_findings import SecurityFindingsService
 from forge_dashboard.services.settings import SettingsService
 from forge_dashboard.services.standards import StandardsService
 from forge_dashboard.services.vouched import VouchedPickupService
@@ -78,6 +79,7 @@ def build_runtime(paths: DataPaths, *, host_config: HostConfig | None = None) ->
             automation,
             vouched,
             SettingsService(runtime, projects),
+            SecurityFindingsService(runtime, projects, github),
             ActionsService(runtime, projects, jobs, project_services.url_for),
             discovery,
         ]

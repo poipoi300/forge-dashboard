@@ -162,6 +162,19 @@ MIGRATIONS: tuple[str, ...] = (
     """,
     "ALTER TABLE branch_runs ADD COLUMN review TEXT;",
     "ALTER TABLE agent_runs ADD COLUMN provider TEXT NOT NULL DEFAULT 'claude';",
+    """
+    CREATE TABLE security_findings (
+        id TEXT PRIMARY KEY,
+        repo TEXT NOT NULL,
+        fingerprint TEXT NOT NULL,
+        aliases TEXT NOT NULL,
+        kind TEXT NOT NULL,
+        ecosystem TEXT,
+        sha TEXT NOT NULL,
+        issue_number INTEGER
+    );
+    CREATE INDEX security_findings_subject ON security_findings (repo, fingerprint);
+    """,
 )
 
 

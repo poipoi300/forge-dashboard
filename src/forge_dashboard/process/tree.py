@@ -439,6 +439,7 @@ async def run(
     stdin: bytes | None = None,
     output_limit: int | None = None,
     pass_fds: tuple[int, ...] = (),
+    stdout_errors: str = "replace",
 ) -> CompletedRun:
     """Run a command to completion with separate stdout and stderr.
 
@@ -473,7 +474,7 @@ async def run(
     return CompletedRun(
         argv=tuple(argv),
         exit_code=None if timed_out else code,
-        stdout=stdout.decode("utf-8", errors="replace"),
+        stdout=stdout.decode("utf-8", errors=stdout_errors),
         stderr=stderr.decode("utf-8", errors="replace"),
         timed_out=timed_out,
         duration_s=time.monotonic() - started,

@@ -20,15 +20,17 @@ from __future__ import annotations
 import asyncio
 import contextlib
 import inspect
-from collections.abc import AsyncIterator, Awaitable, Callable, Iterable, Iterator
+from collections.abc import AsyncIterator, Awaitable, Callable, Coroutine, Iterable, Iterator
 from contextlib import asynccontextmanager
 from pathlib import Path
-from typing import Any, Literal
+from typing import Any, Literal, override
 
 import anyio
 from fastapi import APIRouter, FastAPI, HTTPException, Request, WebSocket, WebSocketDisconnect
+from fastapi.exceptions import RequestValidationError
 from fastapi.openapi.utils import get_openapi
-from fastapi.responses import FileResponse, JSONResponse
+from fastapi.responses import FileResponse, JSONResponse, Response
+from fastapi.routing import APIRoute
 from fastapi.staticfiles import StaticFiles
 from pydantic import BaseModel, create_model
 from pydantic.json_schema import models_json_schema
@@ -175,6 +177,20 @@ def _mount_service(router: APIRouter, service: Service[Any, Any]) -> None:
         _mount_action(router, base, service.id, bound)
 
 
+class _PrivateInputRoute(APIRoute):
+    @override
+    def get_route_handler(self) -> Callable[[Request], Coroutine[Any, Any, Response]]:
+        handler = super().get_route_handler()
+
+        async def handle(request: Request) -> Response:
+            try:
+                return await handler(request)
+            except RequestValidationError:
+                raise ActionError("Invalid action input", 422) from None
+
+        return handle
+
+
 def _mount_action(router: APIRouter, base: str, service_id: str, bound: BoundAction) -> None:
     async def invoke(http_request: Request, request: BaseModel) -> BaseModel:
         key = http_request.headers.get("Idempotency-Key")
@@ -194,6 +210,7 @@ def _mount_action(router: APIRouter, base: str, service_id: str, bound: BoundAct
         summary=bound.meta.title,
         description=bound.meta.description or "",
         tags=[service_id],
+        route_class_override=_PrivateInputRoute if bound.input_model.model_config.get("hide_input_in_errors") else None,
     )
 
 

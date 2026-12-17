@@ -6750,6 +6750,213 @@
         }
       }
     },
+    "/api/services/security-findings/config": {
+      "get": {
+        "tags": [
+          "security-findings"
+        ],
+        "summary": "Endpoint",
+        "operationId": "security-findings_get_config",
+        "responses": {
+          "200": {
+            "description": "Successful Response",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/SecurityFindingsConfig"
+                }
+              }
+            }
+          }
+        }
+      },
+      "put": {
+        "tags": [
+          "security-findings"
+        ],
+        "summary": "Endpoint",
+        "operationId": "security-findings_put_config",
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/SecurityFindingsConfig"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "description": "Successful Response",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/SecurityFindingsConfig"
+                }
+              }
+            }
+          },
+          "422": {
+            "description": "Validation Error",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/api/services/security-findings/state": {
+      "get": {
+        "tags": [
+          "security-findings"
+        ],
+        "summary": "Endpoint",
+        "operationId": "security-findings_get_state",
+        "responses": {
+          "200": {
+            "description": "Successful Response",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/SecurityFindingsStateSnapshot"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/api/services/security-findings/actions/approve-and-publish": {
+      "post": {
+        "tags": [
+          "security-findings"
+        ],
+        "summary": "Approve and publish summary",
+        "description": "Create one GitHub issue using the redacted summary on the selected finding.",
+        "operationId": "security-findings_approve_and_publish",
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/ApproveFindingInput"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "description": "Successful Response",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/PublishedFinding"
+                }
+              }
+            }
+          },
+          "422": {
+            "description": "Validation Error",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/api/services/security-findings/actions/findings": {
+      "post": {
+        "tags": [
+          "security-findings"
+        ],
+        "summary": "Security findings",
+        "description": "Read only redacted findings for the project's current GitHub origin.",
+        "operationId": "security-findings_findings",
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/SecurityProjectRef"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "description": "Successful Response",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/SecurityFindingList"
+                }
+              }
+            }
+          },
+          "422": {
+            "description": "Validation Error",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/api/services/security-findings/actions/import-reports": {
+      "post": {
+        "tags": [
+          "security-findings"
+        ],
+        "summary": "Import scanner reports",
+        "description": "Import Gitleaks, offline OSV-Scanner, and Semgrep results from the local inbox.",
+        "operationId": "security-findings_import_reports",
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/SecurityProjectRef"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "description": "Successful Response",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Done"
+                }
+              }
+            }
+          },
+          "422": {
+            "description": "Validation Error",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
     "/api/services/actions/config": {
       "get": {
         "tags": [
@@ -7997,6 +8204,30 @@
           "session_count"
         ]
       },
+      "AgentIssueReport": {
+        "properties": {
+          "title": {
+            "type": "string",
+            "maxLength": 256,
+            "minLength": 1,
+            "pattern": "^[^\\r\\n]+$",
+            "title": "Title"
+          },
+          "body": {
+            "type": "string",
+            "maxLength": 10000,
+            "minLength": 1,
+            "title": "Body"
+          }
+        },
+        "additionalProperties": false,
+        "type": "object",
+        "required": [
+          "title",
+          "body"
+        ],
+        "title": "AgentIssueReport"
+      },
       "AgentProcess": {
         "properties": {
           "pid": {
@@ -8594,6 +8825,41 @@
           "state"
         ],
         "title": "AgentsStateSnapshot"
+      },
+      "ApproveFindingInput": {
+        "properties": {
+          "project_id": {
+            "type": "string",
+            "title": "Project Id",
+            "x-ui": {
+              "bind": "project",
+              "hidden": true
+            }
+          },
+          "finding_id": {
+            "type": "string",
+            "pattern": "^[0-9a-f]{32}$",
+            "title": "Finding Id",
+            "x-ui": {
+              "hidden": true
+            }
+          },
+          "approval": {
+            "type": "string",
+            "pattern": "^[0-9a-f]{64}$",
+            "title": "Approval",
+            "x-ui": {
+              "hidden": true
+            }
+          }
+        },
+        "type": "object",
+        "required": [
+          "project_id",
+          "finding_id",
+          "approval"
+        ],
+        "title": "ApproveFindingInput"
       },
       "Artifact": {
         "properties": {
@@ -20927,6 +21193,19 @@
         ],
         "title": "ProjectsStateSnapshot"
       },
+      "PublishedFinding": {
+        "properties": {
+          "issue_number": {
+            "type": "integer",
+            "title": "Issue Number"
+          }
+        },
+        "type": "object",
+        "required": [
+          "issue_number"
+        ],
+        "title": "PublishedFinding"
+      },
       "PullListInput": {
         "properties": {
           "project_id": {
@@ -22442,6 +22721,171 @@
         ],
         "title": "Score",
         "description": "Compliance checks passing out of applicable."
+      },
+      "SecurityFinding": {
+        "properties": {
+          "id": {
+            "type": "string",
+            "title": "Id",
+            "x-ui": {
+              "hidden": true
+            }
+          },
+          "repo": {
+            "type": "string",
+            "title": "Repo",
+            "x-ui": {
+              "format": "code"
+            }
+          },
+          "kind": {
+            "type": "string",
+            "enum": [
+              "secret",
+              "dependency",
+              "static-analysis"
+            ],
+            "title": "Kind",
+            "x-ui": {
+              "hidden": true
+            }
+          },
+          "ecosystem": {
+            "anyOf": [
+              {
+                "type": "string",
+                "enum": [
+                  "PyPI",
+                  "npm",
+                  "crates.io"
+                ]
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Ecosystem",
+            "x-ui": {
+              "hidden": true
+            }
+          },
+          "sha": {
+            "type": "string",
+            "title": "Source commit",
+            "x-ui": {
+              "format": "code"
+            }
+          },
+          "summary": {
+            "$ref": "#/components/schemas/AgentIssueReport"
+          },
+          "approval": {
+            "type": "string",
+            "title": "Approval",
+            "x-ui": {
+              "hidden": true
+            }
+          },
+          "issue_number": {
+            "anyOf": [
+              {
+                "type": "integer"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Issue Number",
+            "x-ui": {
+              "hidden": true
+            }
+          }
+        },
+        "type": "object",
+        "required": [
+          "id",
+          "repo",
+          "kind",
+          "ecosystem",
+          "sha",
+          "summary",
+          "approval",
+          "issue_number"
+        ],
+        "title": "SecurityFinding"
+      },
+      "SecurityFindingList": {
+        "properties": {
+          "inbox": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Inbox"
+          },
+          "findings": {
+            "items": {
+              "$ref": "#/components/schemas/SecurityFinding"
+            },
+            "type": "array",
+            "title": "Findings"
+          }
+        },
+        "type": "object",
+        "title": "SecurityFindingList",
+        "required": [
+          "inbox",
+          "findings"
+        ]
+      },
+      "SecurityFindingsConfig": {
+        "properties": {},
+        "type": "object",
+        "title": "SecurityFindingsConfig"
+      },
+      "SecurityFindingsState": {
+        "properties": {},
+        "type": "object",
+        "title": "SecurityFindingsState",
+        "required": []
+      },
+      "SecurityFindingsStateSnapshot": {
+        "properties": {
+          "rev": {
+            "type": "integer",
+            "title": "Rev"
+          },
+          "state": {
+            "$ref": "#/components/schemas/SecurityFindingsState"
+          }
+        },
+        "type": "object",
+        "required": [
+          "rev",
+          "state"
+        ],
+        "title": "SecurityFindingsStateSnapshot"
+      },
+      "SecurityProjectRef": {
+        "properties": {
+          "project_id": {
+            "type": "string",
+            "title": "Project Id",
+            "x-ui": {
+              "bind": "project",
+              "hidden": true
+            }
+          }
+        },
+        "type": "object",
+        "required": [
+          "project_id"
+        ],
+        "title": "SecurityProjectRef"
       },
       "Service": {
         "properties": {

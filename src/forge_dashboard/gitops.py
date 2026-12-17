@@ -50,6 +50,7 @@ async def run(
     env: Mapping[str, str] | None = None,
     stdin: bytes | None = None,
     check: bool = True,
+    stdout_errors: str = "replace",
 ) -> tree.CompletedRun:
     """Run `git -C repo <args>`; raise `GitError` on failure unless `check` is False.
 
@@ -61,7 +62,14 @@ async def run(
     if not repo.is_dir():
         raise GitError(f"{repo} is not a directory")
     git_env = {**(tree.child_env() if env is None else env), **NON_INTERACTIVE}
-    result = await tree.run(["git", "-C", str(repo), *CONFIG, *args], repo, git_env, timeout_s=timeout_s, stdin=stdin)
+    result = await tree.run(
+        ["git", "-C", str(repo), *CONFIG, *args],
+        repo,
+        git_env,
+        timeout_s=timeout_s,
+        stdin=stdin,
+        stdout_errors=stdout_errors,
+    )
     if check and not result.ok:
         raise GitError(f"git {args[0]} failed: {failure_reason(result)}")
     return result
@@ -122,8 +130,8 @@ async def status(repo: Path, *, env: Mapping[str, str] | None = None) -> gitpars
     return gitparse.parse_status_v2(result.stdout)
 
 
-async def head_sha(repo: Path) -> str | None:
-    result = await run(repo, "rev-parse", "--verify", "-q", "HEAD", check=False)
+async def head_sha(repo: Path, *, env: Mapping[str, str] | None = None) -> str | None:
+    result = await run(repo, "rev-parse", "--verify", "-q", "HEAD", check=False, env=env)
     return result.stdout.strip() or None
 
 
@@ -180,13 +188,15 @@ async def ref_exists(repo: Path, ref: str, *, env: Mapping[str, str] | None = No
     return (await run(repo, "rev-parse", "--verify", "-q", "--end-of-options", ref, env=env, check=False)).ok
 
 
-async def verified_commit(repo: Path, revision: str) -> str:
+async def verified_commit(repo: Path, revision: str, *, env: Mapping[str, str] | None = None) -> str:
     """The commit `revision` names, resolved by git, so callers pass the sha on instead of the text they were given.
 
     Raises:
         GitError: when `revision` is not a commit of this repository.
     """
-    result = await run(repo, "rev-parse", "--verify", "-q", "--end-of-options", f"{revision}^{{commit}}", check=False)
+    result = await run(
+        repo, "rev-parse", "--verify", "-q", "--end-of-options", f"{revision}^{{commit}}", check=False, env=env
+    )
     if not result.ok or not result.stdout.strip():
         raise GitError(f"{revision!r} is not a commit of this repository")
     return result.stdout.strip()
