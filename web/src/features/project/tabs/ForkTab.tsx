@@ -8,6 +8,7 @@ import { useAction } from "@/api/query";
 import { useServiceState } from "@/api/stream";
 import { DiffView } from "@/components/DiffView";
 import { compactPath, RelativeTime } from "@/components/data";
+import { Private, usePrivacy } from "@/components/Privacy";
 import { EmptyState, QueryState, Section } from "@/components/states";
 import { InfoNote, StatusMark } from "@/components/status";
 import { ToggleGroup, ToggleGroupItem } from "@/components/ui/toggle-group";
@@ -142,7 +143,8 @@ function RunRow({
         <span className="flex items-center gap-2">
           <ForkRunState state={run.state} />
           <span className="text-xs text-ink-2">
-            {run.strategy} {run.upstream_ref} into {run.target_branch}
+            {run.strategy} <Private field="ForkRun.upstream_ref">{run.upstream_ref}</Private> into{" "}
+            <Private field="ForkRun.target_branch">{run.target_branch}</Private>
           </span>
         </span>
         <span className="figures text-2xs text-ink-3">
@@ -153,10 +155,21 @@ function RunRow({
           {run.pushed ? " · pushed" : ""}
         </span>
       </button>
-      {runDetail(run) ? <p className="text-xs text-ink-2">{runDetail(run)}</p> : null}
+      {runDetail(run) ? (
+        <p className="text-xs text-ink-2">
+          {run.state === "conflict" && run.conflicted_files.length ? (
+            runDetail(run)
+          ) : (
+            <Private field="ForkRun.detail">{runDetail(run)}</Private>
+          )}
+        </p>
+      ) : null}
       {run.conflicted_files.length ? (
         <p className="text-2xs text-ink-3">
-          conflicts in <span className="font-mono">{run.conflicted_files.join(", ")}</span>
+          conflicts in{" "}
+          <span className="font-mono">
+            <Private field="ForkRun.conflicted_files">{run.conflicted_files.join(", ")}</Private>
+          </span>
         </p>
       ) : null}
       <ParkedRunActions run={run} projectId={projectId} />
@@ -165,6 +178,7 @@ function RunRow({
 }
 
 export function ForkTab({ project }: TabProps) {
+  const privacy = usePrivacy();
   const status = useServiceState("forks")?.forks.find((item) => item.project_id === project.id);
   // A pure read: fetching upstream is the explicit Fetch action, so following the forks
   // state never makes this query change the state it follows.
@@ -200,9 +214,18 @@ export function ForkTab({ project }: TabProps) {
           <div className="flex min-w-0 flex-col gap-0.5">
             <span className="flex items-center gap-2 text-sm font-medium">
               <ForkRunState state={parked.state} />
-              {parked.conflicted_files.length
-                ? `in ${parked.conflicted_files.join(", ")}`
-                : (parked.detail ?? "")}
+              {parked.conflicted_files.length ? (
+                <>
+                  in{" "}
+                  <Private field="ForkRun.conflicted_files">
+                    {parked.conflicted_files.join(", ")}
+                  </Private>
+                </>
+              ) : parked.detail ? (
+                <Private field="ForkRun.detail">{parked.detail}</Private>
+              ) : (
+                ""
+              )}
             </span>
             <span className="text-xs text-ink-2">
               The run is parked in its worktree. Apply it, give the agent another try, or abort it
@@ -216,13 +239,25 @@ export function ForkTab({ project }: TabProps) {
         <div className="flex flex-col gap-1">
           <p className="text-sm">
             upstream{" "}
-            <code className="font-mono text-xs" title={status.upstream_url ?? undefined}>
-              {status.upstream_url ? compactPath(status.upstream_url) : "not set"}
+            <code
+              className="font-mono text-xs"
+              title={privacy.attr("ForkStatus.upstream_url", status.upstream_url ?? undefined)}
+            >
+              {status.upstream_url ? (
+                <Private field="ForkStatus.upstream_url">
+                  {compactPath(status.upstream_url)}
+                </Private>
+              ) : (
+                "not set"
+              )}
             </code>
             {status.upstream_branch ? (
               <>
                 {" "}
-                at <code className="font-mono text-xs">{status.upstream_branch}</code>
+                at{" "}
+                <code className="font-mono text-xs">
+                  <Private field="ForkStatus.upstream_branch">{status.upstream_branch}</Private>
+                </code>
               </>
             ) : null}
             <span className="text-ink-3"> · found via {status.source}</span>
@@ -248,11 +283,17 @@ export function ForkTab({ project }: TabProps) {
               <StatusMark tone="warn">
                 expect conflicts in {status.prediction.conflicted_files.length} file
                 {status.prediction.conflicted_files.length === 1 ? "" : "s"}:{" "}
-                {status.prediction.conflicted_files.slice(0, 4).join(", ")}
+                <Private field="ConflictPrediction.conflicted_files">
+                  {status.prediction.conflicted_files.slice(0, 4).join(", ")}
+                </Private>
               </StatusMark>
             )
           ) : null}
-          {status.error ? <StatusMark tone="bad">{status.error}</StatusMark> : null}
+          {status.error ? (
+            <StatusMark tone="bad">
+              <Private field="ForkStatus.error">{status.error}</Private>
+            </StatusMark>
+          ) : null}
         </div>
         <div className="flex flex-wrap items-start gap-1.5">
           <ActionButton
@@ -322,11 +363,16 @@ export function ForkTab({ project }: TabProps) {
                         key={commit.short_sha}
                         className="grid grid-cols-[4.5rem_minmax(0,1fr)] gap-2 py-1"
                       >
-                        <code className="font-mono text-2xs text-ink-3">{commit.short_sha}</code>
+                        <code className="font-mono text-2xs text-ink-3">
+                          <Private field="UpstreamCommit.short_sha">{commit.short_sha}</Private>
+                        </code>
                         <span className="min-w-0">
-                          <span className="block truncate text-sm">{commit.subject}</span>
+                          <span className="block truncate text-sm">
+                            <Private field="UpstreamCommit.subject">{commit.subject}</Private>
+                          </span>
                           <span className="block text-2xs text-ink-3">
-                            {commit.author} · <RelativeTime at={commit.committed_at} />
+                            <Private field="UpstreamCommit.author">{commit.author}</Private> ·{" "}
+                            <RelativeTime at={commit.committed_at} />
                           </span>
                         </span>
                       </li>
@@ -340,7 +386,7 @@ export function ForkTab({ project }: TabProps) {
                       {data.files.map((file) => (
                         <li key={file.path} className="font-mono text-2xs">
                           <span className="inline-block w-5 text-ink-3">{file.status}</span>
-                          {file.path}
+                          <Private field="ChangedFile.path">{file.path}</Private>
                         </li>
                       ))}
                     </ul>
@@ -389,7 +435,18 @@ export function ForkTab({ project }: TabProps) {
       </div>
 
       {selectedRun?.branch ? (
-        <Section title={`Diff of ${selectedRun.branch}`}>
+        <Section
+          title={
+            <>
+              Diff of <Private field="ForkRun.branch">{selectedRun.branch}</Private>
+            </>
+          }
+          accessibleTitle={privacy.label(
+            "ForkRun.branch",
+            `Diff of ${selectedRun.branch}`,
+            "Run diff",
+          )}
+        >
           <RunDiff runId={selectedRun.id} />
         </Section>
       ) : null}

@@ -5,6 +5,7 @@ import { useAction } from "@/api/query";
 import { useServiceState } from "@/api/stream";
 import { usePageTitle } from "@/app/title";
 import { RelativeTime } from "@/components/data";
+import { Private } from "@/components/Privacy";
 import { QueryState, Section } from "@/components/states";
 import { StatusMark } from "@/components/status";
 import { cn } from "@/lib/utils";
@@ -30,9 +31,14 @@ function Notifications() {
     <Section
       title="Notifications"
       description={
-        events?.notification_failures
-          ? `${events.notification_failures} desktop notifications failed: ${events.last_notification_error ?? ""}`
-          : undefined
+        events?.notification_failures ? (
+          <>
+            {events.notification_failures} desktop notifications failed:{" "}
+            <Private field="EventsState.last_notification_error">
+              {events.last_notification_error ?? ""}
+            </Private>
+          </>
+        ) : undefined
       }
       actions={
         events?.unread ? (
@@ -64,7 +70,7 @@ function Notifications() {
                       tone={SEVERITY_TONE[item.severity] ?? "neutral"}
                       strong={!item.read}
                     >
-                      {item.title}
+                      <Private field="Notification.title">{item.title}</Private>
                     </StatusMark>
                     <span className="text-2xs text-ink-3">
                       {item.kind}
@@ -72,7 +78,9 @@ function Notifications() {
                         <>
                           {" · "}
                           <Link href={`/p/${item.project_id}`} className="hover:underline">
-                            {item.project_id}
+                            <Private field="Notification.project_id" fallback="Project">
+                              {item.project_id}
+                            </Private>
                           </Link>
                         </>
                       ) : null}{" "}

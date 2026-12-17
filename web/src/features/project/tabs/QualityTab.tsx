@@ -6,6 +6,7 @@ import { useAction } from "@/api/query";
 import { useServiceState } from "@/api/stream";
 import { RunStrip, TrendChart } from "@/components/charts";
 import { Meter, RelativeTime } from "@/components/data";
+import { Private, usePrivacy } from "@/components/Privacy";
 import { EmptyState, QueryState, Section } from "@/components/states";
 import { Chip, StatusMark } from "@/components/status";
 import { Input } from "@/components/ui/input";
@@ -54,6 +55,7 @@ function CheckDetail({
   checkId: string;
   label: string;
 }) {
+  const privacy = usePrivacy();
   const history = useAction(
     "/api/services/checks/actions/history",
     { project_id: projectId, check_id: checkId, limit: 100 },
@@ -67,10 +69,12 @@ function CheckDetail({
   const [open, setOpen] = useState<string | null>(null);
   return (
     <section
-      aria-label={`History of ${label}`}
+      aria-label={privacy.label("CheckRunSummary.label", `History of ${label}`, "Check history")}
       className="grid grid-cols-[minmax(0,1fr)] gap-4 rounded-md border border-rule bg-surface p-3 lg:grid-cols-2"
     >
-      <h3 className="text-xs font-medium text-ink-2 lg:col-span-2">History of {label}</h3>
+      <h3 className="text-xs font-medium text-ink-2 lg:col-span-2">
+        History of <Private field="CheckRunSummary.label">{label}</Private>
+      </h3>
       <QueryState query={history}>
         {(data) =>
           data.points.length === 0 ? (
@@ -140,16 +144,21 @@ function CheckDetail({
                             />
                             <span className="min-w-0">
                               <span className="block truncate font-mono text-xs text-signal-ink">
-                                {failure.name}
+                                <Private field="FailedCase.name" fallback="Failed test">
+                                  {failure.name}
+                                </Private>
                               </span>
                               <span className="block truncate text-2xs text-ink-3">
-                                {failure.suite} · {failure.message}
+                                <Private field="FailedCase.suite">{failure.suite}</Private> ·{" "}
+                                <Private field="FailedCase.message">{failure.message}</Private>
                               </span>
                             </span>
                           </button>
                           {open === key ? (
                             <pre className="max-h-72 overflow-auto bg-surface-sunk px-3 py-2 font-mono text-2xs whitespace-pre-wrap">
-                              {failure.detail || failure.message}
+                              <Private field="FailedCase.detail" block>
+                                {failure.detail || failure.message}
+                              </Private>
                             </pre>
                           ) : null}
                         </li>
@@ -169,7 +178,9 @@ function CheckDetail({
               <details>
                 <summary className="cursor-pointer text-xs text-ink-2">Last output lines</summary>
                 <pre className="mt-1 max-h-64 overflow-auto rounded-sm bg-board px-3 py-2 font-mono text-2xs text-board-ink">
-                  {data.log_tail.join("\n")}
+                  <Private field="Log.line" block>
+                    {data.log_tail.join("\n")}
+                  </Private>
                 </pre>
               </details>
             ) : null}
@@ -181,6 +192,7 @@ function CheckDetail({
 }
 
 function CiRuns({ projectId }: { projectId: string }) {
+  const privacy = usePrivacy();
   const [branch, setBranch] = useState("");
   const [selected, setSelected] = useState<number | null>(null);
   const runs = useAction(
@@ -201,7 +213,7 @@ function CiRuns({ projectId }: { projectId: string }) {
           value={branch}
           onChange={(event) => setBranch(event.target.value)}
           placeholder="all branches"
-          className="h-7 w-44 text-xs"
+          {...privacy.inputProps("GitHubRun.branch", branch, "h-7 w-44 text-xs")}
         />
       </label>
       <QueryState query={runs} errorTitle="GitHub runs could not be read">
@@ -230,15 +242,19 @@ function CiRuns({ projectId }: { projectId: string }) {
                         )}
                       >
                         <td className="max-w-[14rem] px-2 py-1">
-                          <span className="block truncate">{item.workflow}</span>
+                          <span className="block truncate">
+                            <Private field="GitHubRun.workflow">{item.workflow}</Private>
+                          </span>
                           <span className="block truncate text-2xs text-ink-3">
-                            #{item.number} {item.title}
+                            #{item.number} <Private field="GitHubRun.title">{item.title}</Private>
                           </span>
                         </td>
                         <td className="px-2 py-1">
                           <Outcome value={item.outcome} />
                         </td>
-                        <td className="px-2 py-1 font-mono text-2xs">{item.branch}</td>
+                        <td className="px-2 py-1 font-mono text-2xs">
+                          <Private field="GitHubRun.branch">{item.branch}</Private>
+                        </td>
                         <td className="figures px-2 py-1 text-right text-xs whitespace-nowrap">
                           {item.duration_s !== null ? duration(item.duration_s) : "—"}
                         </td>
@@ -255,77 +271,95 @@ function CiRuns({ projectId }: { projectId: string }) {
                   <p className="text-xs text-ink-3">Select a run for its jobs and steps.</p>
                 ) : (
                   <QueryState query={run}>
-                    {(detail) => (
-                      <div className="flex flex-col gap-2 rounded-md border border-rule bg-surface p-3">
-                        <div className="flex flex-wrap items-center justify-between gap-2">
-                          <a
-                            href={detail.run.html_url}
-                            target="_blank"
-                            rel="noreferrer"
-                            className="inline-flex items-center gap-1 text-sm font-medium hover:underline"
-                          >
-                            {detail.run.workflow} #{detail.run.number}
-                            <ExternalLink className="size-3" />
-                          </a>
-                          {OUTCOME_TONE[detail.run.outcome] === "bad" ? (
-                            <ActionButton
-                              service="github"
-                              action="rerun-failed-jobs"
-                              context={{ projectId }}
-                              input={{ run_id: detail.run.id }}
-                              size="xs"
-                              icon={<RotateCw />}
-                              label="Re-run failed jobs"
-                            />
-                          ) : null}
-                        </div>
-                        {detail.jobs.map((job) => (
-                          <div
-                            key={job.id}
-                            className="flex flex-col gap-0.5 border-t border-rule pt-1.5"
-                          >
-                            <div className="flex items-center justify-between gap-2">
-                              <span className="truncate text-xs font-medium">{job.name}</span>
-                              <span className="flex items-center gap-2">
-                                <Outcome value={job.outcome} />
-                                {job.logs_url ? (
-                                  <a
-                                    href={job.logs_url}
-                                    target="_blank"
-                                    rel="noreferrer"
-                                    className="text-2xs text-info-ink hover:underline"
-                                  >
-                                    logs
-                                  </a>
-                                ) : null}
-                              </span>
-                            </div>
-                            <ol className="flex flex-col">
-                              {job.steps.map((step) => (
-                                <li
-                                  key={step.number}
-                                  className="flex justify-between gap-2 pl-2 text-2xs text-ink-2"
-                                >
-                                  <span className="truncate">
-                                    {step.number}. {step.name}
-                                  </span>
-                                  <Outcome value={step.outcome} />
-                                </li>
-                              ))}
-                            </ol>
+                    {(detail) => {
+                      const safeRunUrl = privacy.href("GitHubRun.html_url", detail.run.html_url);
+                      return (
+                        <div className="flex flex-col gap-2 rounded-md border border-rule bg-surface p-3">
+                          <div className="flex flex-wrap items-center justify-between gap-2">
+                            <a
+                              href={safeRunUrl}
+                              target={safeRunUrl ? "_blank" : undefined}
+                              rel={safeRunUrl ? "noreferrer" : undefined}
+                              className="inline-flex items-center gap-1 text-sm font-medium hover:underline"
+                            >
+                              <Private field="GitHubRun.workflow" fallback="Workflow">
+                                {detail.run.workflow}
+                              </Private>{" "}
+                              #{detail.run.number}
+                              <ExternalLink className="size-3" />
+                            </a>
+                            {OUTCOME_TONE[detail.run.outcome] === "bad" ? (
+                              <ActionButton
+                                service="github"
+                                action="rerun-failed-jobs"
+                                context={{ projectId }}
+                                input={{ run_id: detail.run.id }}
+                                size="xs"
+                                icon={<RotateCw />}
+                                label="Re-run failed jobs"
+                              />
+                            ) : null}
                           </div>
-                        ))}
-                      </div>
-                    )}
+                          {detail.jobs.map((job) => {
+                            const safeLogsUrl = job.logs_url
+                              ? privacy.href("GitHubJob.logs_url", job.logs_url)
+                              : undefined;
+                            return (
+                              <div
+                                key={job.id}
+                                className="flex flex-col gap-0.5 border-t border-rule pt-1.5"
+                              >
+                                <div className="flex items-center justify-between gap-2">
+                                  <span className="truncate text-xs font-medium">
+                                    <Private field="GitHubJob.name">{job.name}</Private>
+                                  </span>
+                                  <span className="flex items-center gap-2">
+                                    <Outcome value={job.outcome} />
+                                    {job.logs_url ? (
+                                      <a
+                                        href={safeLogsUrl}
+                                        target={safeLogsUrl ? "_blank" : undefined}
+                                        rel={safeLogsUrl ? "noreferrer" : undefined}
+                                        className="text-2xs text-info-ink hover:underline"
+                                      >
+                                        logs
+                                      </a>
+                                    ) : null}
+                                  </span>
+                                </div>
+                                <ol className="flex flex-col">
+                                  {job.steps.map((step) => (
+                                    <li
+                                      key={step.number}
+                                      className="flex justify-between gap-2 pl-2 text-2xs text-ink-2"
+                                    >
+                                      <span className="truncate">
+                                        {step.number}.{" "}
+                                        <Private field="GitHubStep.name">{step.name}</Private>
+                                      </span>
+                                      <Outcome value={step.outcome} />
+                                    </li>
+                                  ))}
+                                </ol>
+                              </div>
+                            );
+                          })}
+                        </div>
+                      );
+                    }}
                   </QueryState>
                 )}
               </div>
             </div>
           ) : (
             <EmptyState title="No workflow runs">
-              {branch
-                ? `Nothing ran on ${branch}.`
-                : "GitHub Actions has no runs for this repository."}
+              {branch ? (
+                <>
+                  Nothing ran on <Private field="GitHubRun.branch">{branch}</Private>.
+                </>
+              ) : (
+                "GitHub Actions has no runs for this repository."
+              )}
             </EmptyState>
           )
         }
@@ -335,6 +369,7 @@ function CiRuns({ projectId }: { projectId: string }) {
 }
 
 export function QualityTab({ project }: TabProps) {
+  const privacy = usePrivacy();
   const checksState = useServiceState("checks");
   const entry = checksState?.projects.find((item) => item.project_id === project.id);
   const [selected, setSelected] = useState<string | null>(null);
@@ -395,7 +430,9 @@ export function QualityTab({ project }: TabProps) {
                       )}
                     >
                       <td className="px-2 py-1.5">
-                        <span className="font-medium">{check.label}</span>{" "}
+                        <span className="font-medium">
+                          <Private field="CheckRunSummary.label">{check.label}</Private>
+                        </span>{" "}
                         <Chip>{check.stage}</Chip>
                       </td>
                       <td className="px-2 py-1.5">
@@ -420,7 +457,11 @@ export function QualityTab({ project }: TabProps) {
                         {check.duration_s !== null ? duration(check.duration_s) : "—"}
                       </td>
                       <td className="px-2 py-1.5 font-mono text-2xs text-ink-2">
-                        {check.sha?.slice(0, 8) ?? "—"}
+                        {check.sha ? (
+                          <Private field="CheckRunSummary.sha">{check.sha.slice(0, 8)}</Private>
+                        ) : (
+                          "—"
+                        )}
                         {check.dirty ? <span className="text-amber-ink"> +edits</span> : null}
                       </td>
                       <td className="px-2 py-1.5 text-right text-xs">
@@ -435,8 +476,20 @@ export function QualityTab({ project }: TabProps) {
                           size="icon-xs"
                           variant="ghost"
                           icon={<Play />}
-                          label={<span className="sr-only">Run {check.label}</span>}
-                          title={`Run ${check.label}`}
+                          label={
+                            <span className="sr-only">
+                              {privacy.label(
+                                "CheckRunSummary.label",
+                                `Run ${check.label}`,
+                                "Run check",
+                              )}
+                            </span>
+                          }
+                          title={privacy.label(
+                            "CheckRunSummary.label",
+                            `Run ${check.label}`,
+                            "Run check",
+                          )}
                         />
                       </td>
                     </tr>
@@ -496,8 +549,12 @@ export function QualityTab({ project }: TabProps) {
                   className="flex flex-wrap items-center justify-between gap-x-2 gap-y-1 py-1"
                 >
                   <span className="flex min-w-0 flex-1 items-baseline gap-2">
-                    <code className="font-mono text-xs whitespace-nowrap">{gate.id}</code>
-                    <span className="truncate text-xs text-ink-3">{gate.name}</span>
+                    <code className="font-mono text-xs whitespace-nowrap">
+                      <Private field="Gate.id">{gate.id}</Private>
+                    </code>
+                    <span className="truncate text-xs text-ink-3">
+                      <Private field="Gate.name">{gate.name}</Private>
+                    </span>
                   </span>
                   <span className="flex shrink-0 items-center gap-1.5">
                     {gate.stages.map((stage) => (
@@ -511,8 +568,12 @@ export function QualityTab({ project }: TabProps) {
                       size="icon-xs"
                       variant="ghost"
                       icon={<Play />}
-                      label={<span className="sr-only">Run {gate.id}</span>}
-                      title={`Run ${gate.id}`}
+                      label={
+                        <span className="sr-only">
+                          {privacy.label("Gate.id", `Run ${gate.id}`, "Run gate")}
+                        </span>
+                      }
+                      title={privacy.label("Gate.id", `Run ${gate.id}`, "Run gate")}
                     />
                   </span>
                 </li>
@@ -534,7 +595,11 @@ export function QualityTab({ project }: TabProps) {
             <EmptyState
               title={entry?.gates_error ? "The gates could not be read" : "No pre-commit gates"}
             >
-              {entry?.gates_error ?? "This repository has no .pre-commit-config.yaml."}
+              {entry?.gates_error ? (
+                <Private field="Error.detail">{entry.gates_error}</Private>
+              ) : (
+                "This repository has no .pre-commit-config.yaml."
+              )}
             </EmptyState>
           )}
         </Section>
@@ -563,7 +628,8 @@ export function QualityTab({ project }: TabProps) {
                 label="Line coverage"
               />
               <p className="text-2xs text-ink-3">
-                measured <RelativeTime at={entry.coverage.measured_at} /> from {entry.coverage.path}
+                measured <RelativeTime at={entry.coverage.measured_at} /> from{" "}
+                <Private field="CoverageReport.path">{entry.coverage.path}</Private>
               </p>
             </div>
           ) : (

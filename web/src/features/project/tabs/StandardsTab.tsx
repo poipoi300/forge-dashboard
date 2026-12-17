@@ -5,6 +5,7 @@ import { ChevronRight, RefreshCw, Ruler } from "lucide-react";
 import { useState } from "react";
 import { useServiceState } from "@/api/stream";
 import { Meter, RelativeTime } from "@/components/data";
+import { Private } from "@/components/Privacy";
 import { EmptyState, Section } from "@/components/states";
 import { Chip, StatusMark } from "@/components/status";
 import { cn } from "@/lib/utils";
@@ -25,9 +26,20 @@ export function StandardsTab({ project }: TabProps) {
       <Section
         title="Compliance with forge"
         description={
-          standards?.forge_head
-            ? `forge at ${standards.forge_head.slice(0, 8)}: ${standards.forge_head_subject ?? ""}`
-            : "forge repo not found"
+          standards?.forge_head ? (
+            <>
+              forge at{" "}
+              <Private field="StandardsState.forge_head">
+                {standards.forge_head.slice(0, 8)}
+              </Private>
+              :{" "}
+              <Private field="StandardsState.forge_head_subject">
+                {standards.forge_head_subject ?? ""}
+              </Private>
+            </>
+          ) : (
+            "forge repo not found"
+          )
         }
         actions={
           <>
@@ -64,7 +76,11 @@ export function StandardsTab({ project }: TabProps) {
           </>
         }
       >
-        {entry?.error ? <StatusMark tone="bad">{entry.error}</StatusMark> : null}
+        {entry?.error ? (
+          <StatusMark tone="bad">
+            <Private field="ProjectStandards.error">{entry.error}</Private>
+          </StatusMark>
+        ) : null}
         {report ? (
           <div className="flex flex-col gap-3">
             <div className="flex items-center gap-3">
@@ -128,11 +144,15 @@ export function StandardsTab({ project }: TabProps) {
                       {open === check.id ? (
                         <div className="flex flex-col gap-2 border-t border-rule bg-surface-sunk px-3 py-2">
                           {check.detail ? (
-                            <p className="text-xs text-ink-2">{check.detail}</p>
+                            <p className="text-xs text-ink-2">
+                              <Private field="ComplianceCheck.detail">{check.detail}</Private>
+                            </p>
                           ) : null}
                           {check.diff ? (
                             <pre className="max-h-80 overflow-auto rounded-sm border border-rule bg-surface px-3 py-2 font-mono text-2xs">
-                              {check.diff}
+                              <Private field="ComplianceCheck.diff" block>
+                                {check.diff}
+                              </Private>
                             </pre>
                           ) : null}
                         </div>
@@ -153,9 +173,16 @@ export function StandardsTab({ project }: TabProps) {
         <Section
           title="forge changes since alignment"
           description={
-            report?.template_revision
-              ? `aligned to ${report.template_revision.slice(0, 8)}`
-              : "never aligned"
+            report?.template_revision ? (
+              <>
+                aligned to{" "}
+                <Private field="ComplianceReport.template_revision">
+                  {report.template_revision.slice(0, 8)}
+                </Private>
+              </>
+            ) : (
+              "never aligned"
+            )
           }
         >
           {entry?.forge_commits_since.length ? (
@@ -165,8 +192,12 @@ export function StandardsTab({ project }: TabProps) {
                   key={commit.short_sha}
                   className="grid grid-cols-[4.5rem_minmax(0,1fr)_auto] gap-2 py-1 text-sm"
                 >
-                  <code className="font-mono text-2xs text-ink-3">{commit.short_sha}</code>
-                  <span className="truncate">{commit.subject}</span>
+                  <code className="font-mono text-2xs text-ink-3">
+                    <Private field="ForgeCommit.short_sha">{commit.short_sha}</Private>
+                  </code>
+                  <span className="truncate">
+                    <Private field="ForgeCommit.subject">{commit.subject}</Private>
+                  </span>
                   <span className="text-2xs text-ink-3">
                     <RelativeTime at={commit.committed_at} />
                   </span>

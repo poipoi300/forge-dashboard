@@ -6,6 +6,7 @@ import { useAction } from "@/api/query";
 import { useServiceState } from "@/api/stream";
 import { TrendChart } from "@/components/charts";
 import { RelativeTime } from "@/components/data";
+import { Private, usePrivacy } from "@/components/Privacy";
 import { QueryState } from "@/components/states";
 import { Chip } from "@/components/status";
 import { ActionButton } from "@/schema/ActionButton";
@@ -19,9 +20,15 @@ export function ReadingError({ error }: { error: string }) {
   const first = error.split(/\r?\n/, 1)[0] ?? error;
   return (
     <details className="text-signal-ink">
-      <summary className="cursor-pointer truncate">{first}</summary>
+      <summary className="cursor-pointer truncate">
+        <Private field="LatestReading.error" fallback="Reading error">
+          {first}
+        </Private>
+      </summary>
       <pre className="mt-1 max-h-60 overflow-auto rounded-sm bg-surface-sunk px-2 py-1 font-mono text-2xs whitespace-pre-wrap text-ink-2">
-        {error}
+        <Private field="LatestReading.error" block>
+          {error}
+        </Private>
       </pre>
     </details>
   );
@@ -40,11 +47,13 @@ function MetricHistory({
   unit: string | null;
   label: string;
 }) {
+  const privacy = usePrivacy();
   const history = useAction(
     "/api/services/metrics/actions/history",
     { project_id: projectId, metric_id: metricId, limit: 200 },
     { follow: ["metrics"] },
   );
+  const chartUnit = privacy.isIdentifying("Metric.unit") ? null : unit;
   return (
     <QueryState query={history}>
       {(data) => {
@@ -60,7 +69,7 @@ function MetricHistory({
                     {point.error ? (
                       <ReadingError error={point.error} />
                     ) : (
-                      formatMetric({ display, unit, value: point.value })
+                      <MetricValue metric={{ display, unit, value: point.value }} />
                     )}
                   </span>
                   <span className="text-2xs text-ink-3">
@@ -76,12 +85,14 @@ function MetricHistory({
         return (
           <TrendChart
             title={`${label} over time`}
+            titleField="Metric.label"
+            accessibleTitle="Metric over time"
             points={numeric.map((point) => ({
               at: point.read_at,
               value: point.value as number,
               bad: point.status === "fail",
             }))}
-            format={(value) => formatMetric({ display, unit, value })}
+            format={(value) => formatMetric({ display, unit: chartUnit, value })}
             zeroBased={display !== "duration"}
           />
         );
@@ -91,6 +102,7 @@ function MetricHistory({
 }
 
 export function MetricsTab({ project, detail }: TabProps) {
+  const privacy = usePrivacy();
   const latest =
     useServiceState("metrics")?.projects.find((item) => item.project_id === project.id)?.metrics ??
     [];
@@ -137,11 +149,13 @@ export function MetricsTab({ project, detail }: TabProps) {
               <header className="flex items-start justify-between gap-2">
                 <div className="min-w-0">
                   <h3 className="flex items-center gap-2 text-sm font-semibold">
-                    {definition.label}
+                    <Private field="Metric.label">{definition.label}</Private>
                     {definition.pinned ? <Chip>pinned</Chip> : null}
                   </h3>
                   {definition.description ? (
-                    <p className="text-xs text-ink-3">{definition.description}</p>
+                    <p className="text-xs text-ink-3">
+                      <Private field="Metric.description">{definition.description}</Private>
+                    </p>
                   ) : null}
                 </div>
                 <ActionButton
@@ -152,8 +166,20 @@ export function MetricsTab({ project, detail }: TabProps) {
                   size="icon-xs"
                   variant="ghost"
                   icon={<RefreshCw />}
-                  label={<span className="sr-only">Refresh {definition.label}</span>}
-                  title={`Read ${definition.label} now`}
+                  label={
+                    <span className="sr-only">
+                      {privacy.label(
+                        "Metric.label",
+                        `Refresh ${definition.label}`,
+                        "Refresh metric",
+                      )}
+                    </span>
+                  }
+                  title={privacy.label(
+                    "Metric.label",
+                    `Read ${definition.label} now`,
+                    "Read metric now",
+                  )}
                 />
               </header>
               <div className="flex items-baseline justify-between gap-2">
@@ -175,7 +201,11 @@ export function MetricsTab({ project, detail }: TabProps) {
                   )}
                 </span>
               </div>
-              {reading?.detail ? <p className="text-xs text-ink-2">{reading.detail}</p> : null}
+              {reading?.detail ? (
+                <p className="text-xs text-ink-2">
+                  <Private field="LatestReading.detail">{reading.detail}</Private>
+                </p>
+              ) : null}
               {bounds.length ? (
                 <p className="text-2xs text-ink-3">thresholds: {bounds.join(" · ")}</p>
               ) : null}

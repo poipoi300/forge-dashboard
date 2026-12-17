@@ -3,6 +3,8 @@
 import { Star } from "lucide-react";
 import { Link } from "wouter";
 import type { Schemas } from "@/api/client";
+import { Private } from "@/components/Privacy";
+import { fieldKeyFor } from "@/lib/privacy";
 import { cn } from "@/lib/utils";
 import { SchemaView } from "@/schema/SchemaView";
 import { labelOf } from "@/schema/schema";
@@ -19,6 +21,7 @@ export function ProjectTable({
   selectedId,
   onSelect,
   registerRow,
+  isRootGroup = false,
 }: {
   groups: Group[];
   layout: SummarySchema;
@@ -26,6 +29,7 @@ export function ProjectTable({
   selectedId: string | null;
   onSelect: (id: string) => void;
   registerRow: (id: string, element: HTMLElement | null) => void;
+  isRootGroup?: boolean;
 }) {
   const chosen = columns.flatMap((name) =>
     layout.fields.filter((field) => field.name === name && name !== "name"),
@@ -62,7 +66,7 @@ export function ProjectTable({
                   scope="colgroup"
                   className="px-3 py-1 text-left text-2xs font-semibold text-ink-2"
                 >
-                  {group.label}{" "}
+                  {isRootGroup ? <Private field="Group.root">{group.label}</Private> : group.label}{" "}
                   <span className="figures font-normal text-ink-3">{group.projects.length}</span>
                 </th>
               </tr>
@@ -92,12 +96,18 @@ export function ProjectTable({
                       href={`/p/${project.id}`}
                       className="truncate font-semibold text-ink hover:underline"
                     >
-                      {project.name}
+                      <Private field="ProjectSummary.name" fallback="Open project">
+                        {project.name}
+                      </Private>
                     </Link>
-                    <code className="shrink-0 font-mono text-2xs text-ink-3">{project.id}</code>
+                    <code className="shrink-0 font-mono text-2xs text-ink-3">
+                      <Private field="ProjectSummary.id">{project.id}</Private>
+                    </code>
                   </div>
                   {project.summary ? (
-                    <p className="truncate text-2xs text-ink-3 compact:hidden">{project.summary}</p>
+                    <p className="truncate text-2xs text-ink-3 compact:hidden">
+                      <Private field="ProjectSummary.summary">{project.summary}</Private>
+                    </p>
                   ) : null}
                 </td>
                 {chosen.map((field) => (
@@ -110,6 +120,7 @@ export function ProjectTable({
                       root={layout.root}
                       value={(project as unknown as Record<string, unknown>)[field.name]}
                       dense
+                      fieldKey={fieldKeyFor(layout.summary, field.name, "ProjectSummary")}
                     />
                   </td>
                 ))}

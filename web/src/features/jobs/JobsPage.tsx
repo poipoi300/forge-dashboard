@@ -9,6 +9,7 @@ import { useServiceState } from "@/api/stream";
 import { usePageTitle } from "@/app/title";
 import { Meter, RelativeTime } from "@/components/data";
 import { LogView } from "@/components/LogView";
+import { Private, usePrivacy } from "@/components/Privacy";
 import { EmptyState, ErrorState, QueryState, Section } from "@/components/states";
 import { Button } from "@/components/ui/button";
 import { duration, useNow } from "@/lib/time";
@@ -26,6 +27,7 @@ function Elapsed({ job }: { job: Job }) {
 }
 
 function JobRow({ job, selected }: { job: Job; selected?: boolean }) {
+  const privacy = usePrivacy();
   return (
     <li>
       <Link
@@ -37,12 +39,31 @@ function JobRow({ job, selected }: { job: Job; selected?: boolean }) {
         )}
       >
         <span className="min-w-0">
-          <span className="block truncate text-sm">{job.title}</span>
+          <span className="block truncate text-sm">
+            <Private field="JobSummary.title" fallback="Job">
+              {job.title}
+            </Private>
+          </span>
           <span className="block truncate text-2xs text-ink-3">
-            {job.project_id ?? "dashboard"} ·{" "}
-            {job.waiting_for
-              ? `waiting for ${job.waiting_for}`
-              : (job.progress_label ?? job.summary ?? job.error ?? job.kind)}
+            {job.project_id ? (
+              <Private field="JobSummary.project_id">{job.project_id}</Private>
+            ) : (
+              "dashboard"
+            )}{" "}
+            ·{" "}
+            {job.waiting_for ? (
+              <>
+                waiting for <Private field="JobSummary.waiting_for">{job.waiting_for}</Private>
+              </>
+            ) : job.progress_label ? (
+              <Private field="JobSummary.progress_label">{job.progress_label}</Private>
+            ) : job.summary ? (
+              <Private field="JobSummary.summary">{job.summary}</Private>
+            ) : job.error ? (
+              <Private field="JobSummary.error">{job.error}</Private>
+            ) : (
+              job.kind
+            )}
           </span>
         </span>
         {/* One line under the title on a phone; three grid cells from sm up. */}
@@ -59,7 +80,7 @@ function JobRow({ job, selected }: { job: Job; selected?: boolean }) {
       {job.status === "running" && job.progress !== null ? (
         <Meter
           value={job.progress}
-          label={`${job.title} progress`}
+          label={privacy.label("JobSummary.title", `${job.title} progress`, "Job progress")}
           className="h-0.5 rounded-none"
         />
       ) : null}
@@ -96,7 +117,11 @@ function JobDetail({ jobId }: { jobId: string }) {
       {job ? (
         <header className="flex flex-wrap items-start justify-between gap-2">
           <div className="min-w-0">
-            <h2 className="text-base font-semibold">{job.title}</h2>
+            <h2 className="text-base font-semibold">
+              <Private field="JobSummary.title" fallback="Job">
+                {job.title}
+              </Private>
+            </h2>
             <p className="flex flex-wrap items-center gap-x-3 text-xs text-ink-3">
               <JobStatusMark status={job.status} />
               <span>
@@ -108,7 +133,9 @@ function JobDetail({ jobId }: { jobId: string }) {
                       href={jobPagePath(job) ?? `/p/${job.project_id}`}
                       className="hover:underline"
                     >
-                      {job.project_id}
+                      <Private field="JobSummary.project_id" fallback="Project">
+                        {job.project_id}
+                      </Private>
                     </Link>
                   </>
                 ) : null}
@@ -117,8 +144,16 @@ function JobDetail({ jobId }: { jobId: string }) {
                 <Elapsed job={job} />
               </span>
             </p>
-            {job.summary ? <p className="mt-1 text-sm">{job.summary}</p> : null}
-            {job.error ? <p className="mt-1 text-sm text-signal-ink">{job.error}</p> : null}
+            {job.summary ? (
+              <p className="mt-1 text-sm">
+                <Private field="JobSummary.summary">{job.summary}</Private>
+              </p>
+            ) : null}
+            {job.error ? (
+              <p className="mt-1 text-sm text-signal-ink">
+                <Private field="JobSummary.error">{job.error}</Private>
+              </p>
+            ) : null}
           </div>
           {job.status === "attention" && jobPagePath(job) ? (
             <Button asChild size="xs" variant="default">
@@ -151,7 +186,9 @@ function JobDetail({ jobId }: { jobId: string }) {
         <details>
           <summary className="cursor-pointer text-xs text-ink-2">Result</summary>
           <pre className="mt-1 max-h-72 overflow-auto rounded-sm bg-surface-sunk px-3 py-2 font-mono text-2xs">
-            {JSON.stringify(detail.data.result, null, 2)}
+            <Private field="JobDetail.result" block>
+              {JSON.stringify(detail.data.result, null, 2)}
+            </Private>
           </pre>
         </details>
       ) : null}

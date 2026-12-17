@@ -1,4 +1,5 @@
 // A custom metric's latest value rendered by its manifest display kind.
+import { Private, usePrivacy } from "@/components/Privacy";
 import { StatusMark } from "@/components/status";
 import { bytes, count, percent } from "@/lib/format";
 import { duration } from "@/lib/time";
@@ -35,21 +36,35 @@ export function formatMetric(metric: MetricLike): string {
 }
 
 export function MetricValue({ metric }: { metric: MetricLike }) {
+  const privacy = usePrivacy();
   if (metric.error) {
     return (
-      <StatusMark tone="bad" title={metric.error}>
+      <StatusMark tone="bad" title={privacy.attr("PinnedMetric.error", metric.error)}>
         error
       </StatusMark>
     );
   }
-  const text = formatMetric(metric);
+  const isStringValue = typeof metric.value === "string";
+  const hasNumericUnit =
+    typeof metric.value === "number" &&
+    Boolean(metric.unit) &&
+    (metric.display === "number" || metric.display === "status" || metric.display === "text");
+  const content = isStringValue ? (
+    <Private field="PinnedMetric.value">{formatMetric(metric)}</Private>
+  ) : hasNumericUnit ? (
+    <>
+      {count(metric.value as number)} <Private field="PinnedMetric.unit">{metric.unit}</Private>
+    </>
+  ) : (
+    formatMetric(metric)
+  );
   if (metric.status) {
     const tone = STATUS_TONE[metric.status] ?? "neutral";
     return (
       <StatusMark tone={tone} strong={tone === "bad"} title={`status: ${metric.status}`}>
-        <span className="figures">{text}</span>
+        <span className="figures">{content}</span>
       </StatusMark>
     );
   }
-  return <span className="figures text-xs font-medium">{text}</span>;
+  return <span className="figures text-xs font-medium">{content}</span>;
 }

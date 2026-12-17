@@ -6,6 +6,7 @@ import { Link } from "wouter";
 import { useServiceState } from "@/api/stream";
 import { usePageTitle } from "@/app/title";
 import { compactPath, RelativeTime } from "@/components/data";
+import { Private, usePrivacy } from "@/components/Privacy";
 import { EmptyState, Section } from "@/components/states";
 import { StatusMark } from "@/components/status";
 import { plural } from "@/lib/format";
@@ -16,6 +17,7 @@ import { ForkRunState, ParkedRunActions, runDetail } from "../project/tabs/ForkT
 
 export function ForksPage() {
   usePageTitle("Forks");
+  const privacy = usePrivacy();
   const forks = useServiceState("forks")?.forks ?? [];
   const scheduler = useServiceState("scheduler");
   const nameOf = useProjectLabel();
@@ -46,10 +48,19 @@ export function ForksPage() {
                       href={`/p/${fork.project_id}/fork`}
                       className="font-medium hover:underline"
                     >
-                      {nameOf(fork.project_id)}
+                      <Private field="ProjectSummary.name" fallback="Fork">
+                        {nameOf(fork.project_id)}
+                      </Private>
                     </Link>
                     <ForkRunState state={fork.last_run.state} />
-                    <span className="truncate text-xs text-ink-2">{runDetail(fork.last_run)}</span>
+                    <span className="truncate text-xs text-ink-2">
+                      {fork.last_run.state === "conflict" &&
+                      fork.last_run.conflicted_files.length ? (
+                        runDetail(fork.last_run)
+                      ) : (
+                        <Private field="ForkRun.detail">{runDetail(fork.last_run)}</Private>
+                      )}
+                    </span>
                   </span>
                   <ParkedRunActions run={fork.last_run} projectId={fork.project_id} />
                 </li>
@@ -110,22 +121,37 @@ export function ForksPage() {
                         href={`/p/${fork.project_id}/fork`}
                         className="font-medium hover:underline"
                       >
-                        {nameOf(fork.project_id)}
+                        <Private field="ProjectSummary.name" fallback="Fork">
+                          {nameOf(fork.project_id)}
+                        </Private>
                       </Link>
                       <span className="block font-mono text-2xs text-ink-3">
-                        {fork.target_branch}
+                        <Private field="ForkStatus.target_branch">{fork.target_branch}</Private>
                       </span>
                     </td>
                     <td
                       className="max-w-[16rem] truncate px-2 py-1.5 font-mono text-2xs"
-                      title={fork.upstream_url ?? ""}
+                      title={privacy.attr("ForkStatus.upstream_url", fork.upstream_url ?? "")}
                     >
-                      {fork.upstream_url
-                        ? compactPath(
+                      {fork.upstream_url ? (
+                        <Private field="ForkStatus.upstream_url">
+                          {compactPath(
                             fork.upstream_url.replace(/^https?:\/\/(www\.)?github\.com\//, ""),
-                          )
-                        : "—"}
-                      {fork.upstream_branch ? `@${fork.upstream_branch}` : ""}
+                          )}
+                        </Private>
+                      ) : (
+                        "—"
+                      )}
+                      {fork.upstream_branch ? (
+                        <>
+                          @
+                          <Private field="ForkStatus.upstream_branch">
+                            {fork.upstream_branch}
+                          </Private>
+                        </>
+                      ) : (
+                        ""
+                      )}
                     </td>
                     <td
                       className={cn(
@@ -143,7 +169,10 @@ export function ForksPage() {
                         ) : (
                           <StatusMark
                             tone="warn"
-                            title={fork.prediction.conflicted_files.join(", ")}
+                            title={privacy.attr(
+                              "ConflictPrediction.conflicted_files",
+                              fork.prediction.conflicted_files.join(", "),
+                            )}
                           >
                             {plural(fork.prediction.conflicted_files.length, "conflict")}
                           </StatusMark>

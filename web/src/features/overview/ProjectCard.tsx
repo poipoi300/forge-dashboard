@@ -6,7 +6,9 @@ import { forwardRef } from "react";
 import { Link } from "wouter";
 import type { Schemas } from "@/api/client";
 import { Sparkline } from "@/components/data";
+import { Private, usePrivacy } from "@/components/Privacy";
 import { Chip } from "@/components/status";
+import { fieldKeyFor } from "@/lib/privacy";
 import { cn } from "@/lib/utils";
 import { useActionRunner } from "@/schema/ActionButton";
 import { SchemaView } from "@/schema/SchemaView";
@@ -50,7 +52,14 @@ function Meta({ project, layout }: { project: ProjectSummary; layout: SummarySch
     <div className="flex flex-wrap gap-1">
       {items.map(({ key, field, item }) => (
         <Chip key={key} title={labelOf(field.name, field.schema)}>
-          {field.ui.enum_labels?.[String(item)] ?? String(item)}
+          <Private
+            field={fieldKeyFor(layout.summary, field.name, "ProjectSummary")}
+            schema={field.schema}
+            root={layout.root}
+            value={item}
+          >
+            {field.ui.enum_labels?.[String(item)] ?? String(item)}
+          </Private>
         </Chip>
       ))}
     </div>
@@ -89,12 +98,15 @@ function BodyList({
         >
           {isMetric ? (
             <>
-              <span className="truncate text-xs">{String(item.label)}</span>
+              <span className="truncate text-xs">
+                <Private field="PinnedMetric.label">{String(item.label)}</Private>
+              </span>
               <span className="flex items-center gap-2">
                 {varies((item.history as number[] | undefined) ?? []) ? (
                   <Sparkline
                     values={(item.history as number[] | undefined) ?? []}
                     label={String(item.label)}
+                    labelField="PinnedMetric.label"
                     width={56}
                     height={14}
                   />
@@ -111,6 +123,7 @@ function BodyList({
                     root={root}
                     value={item[columns[0].name]}
                     dense
+                    fieldKey={fieldKeyFor(itemSchema, columns[0].name, field.name)}
                   />
                 ) : null}
               </span>
@@ -122,6 +135,7 @@ function BodyList({
                       root={root}
                       value={item[column.name]}
                       dense
+                      fieldKey={fieldKeyFor(itemSchema, column.name, field.name)}
                     />
                   </span>
                 ))}
@@ -142,7 +156,9 @@ export const ProjectCard = forwardRef<
   { project: ProjectSummary; layout: SummarySchema; selected: boolean; onFocus: () => void }
 >(function ProjectCard({ project, layout, selected, onFocus }, ref) {
   const run = useActionRunner();
+  const privacy = usePrivacy();
   const { root } = layout;
+  const fieldKey = (name: string) => fieldKeyFor(layout.summary, name, "ProjectSummary");
   const slot = (name: string) => (layout.slots.get(name) ?? []).filter((field) => !field.ui.hidden);
   const subtitle = slot("subtitle")[0];
   const subtitleText = subtitle ? fieldValue(project, subtitle) : null;
@@ -154,7 +170,7 @@ export const ProjectCard = forwardRef<
       ref={ref}
       tabIndex={-1}
       onFocus={onFocus}
-      aria-label={project.name}
+      aria-label={privacy.label("ProjectSummary.name", project.name, "Project")}
       data-selected={selected || undefined}
       className={cn(
         "group/card relative flex min-w-0 flex-col gap-2.5 rounded-md border border-rule bg-surface p-3.5 compact:gap-1.5 compact:p-2.5",
@@ -175,9 +191,11 @@ export const ProjectCard = forwardRef<
               })
             }
             aria-pressed={project.favorite}
-            aria-label={
-              project.favorite ? `Unpin ${project.name}` : `Pin ${project.name} to the top`
-            }
+            aria-label={privacy.label(
+              "ProjectSummary.name",
+              project.favorite ? `Unpin ${project.name}` : `Pin ${project.name} to the top`,
+              project.favorite ? "Unpin project" : "Pin project to the top",
+            )}
             className={cn(
               "relative z-10 -my-0.5 -ml-1.5 flex size-6 shrink-0 items-center justify-center rounded-sm text-ink-3 hover:text-ink",
               project.favorite
@@ -192,10 +210,12 @@ export const ProjectCard = forwardRef<
               href={`/p/${project.id}`}
               className="min-w-0 truncate text-base font-semibold tracking-tight text-ink after:absolute after:inset-0 after:content-[''] hover:underline"
             >
-              {project.name}
+              <Private field="ProjectSummary.name" fallback="Open project">
+                {project.name}
+              </Private>
             </Link>
             <code className="shrink-0 font-mono text-2xs text-ink-3" title="Project id">
-              {project.id}
+              <Private field="ProjectSummary.id">{project.id}</Private>
             </code>
           </span>
           {lead ? (
@@ -205,13 +225,17 @@ export const ProjectCard = forwardRef<
                 root={root}
                 value={fieldValue(project, lead)}
                 dense
+                fieldKey={fieldKey(lead.name)}
               />
             </span>
           ) : null}
         </div>
         {typeof subtitleText === "string" ? (
-          <p className="line-clamp-2 text-xs text-ink-2 compact:line-clamp-1" title={subtitleText}>
-            {subtitleText}
+          <p
+            className="line-clamp-2 text-xs text-ink-2 compact:line-clamp-1"
+            title={privacy.attr("ProjectSummary.summary", subtitleText)}
+          >
+            <Private field="ProjectSummary.summary">{subtitleText}</Private>
           </p>
         ) : null}
         <div className="flex flex-wrap items-baseline gap-x-3 gap-y-0.5">
@@ -230,6 +254,7 @@ export const ProjectCard = forwardRef<
                 root={root}
                 value={fieldValue(project, field)}
                 dense
+                fieldKey={fieldKey(field.name)}
               />
             </span>
           ))}
@@ -245,7 +270,13 @@ export const ProjectCard = forwardRef<
         return present(value) ? (
           <div key={field.name} className="flex flex-col gap-0.5">
             <span className="text-2xs text-ink-3">{labelOf(field.name, field.schema, true)}</span>
-            <SchemaView schema={field.schema} root={root} value={value} dense />
+            <SchemaView
+              schema={field.schema}
+              root={root}
+              value={value}
+              dense
+              fieldKey={fieldKey(field.name)}
+            />
           </div>
         ) : null;
       })}
@@ -262,7 +293,13 @@ export const ProjectCard = forwardRef<
               {labelOf(field.name, field.schema, true)}
             </dt>,
             <dd key={field.name} className="min-w-0 truncate text-xs">
-              <SchemaView schema={field.schema} root={root} value={value} dense />
+              <SchemaView
+                schema={field.schema}
+                root={root}
+                value={value}
+                dense
+                fieldKey={fieldKey(field.name)}
+              />
             </dd>,
           ];
         })}
@@ -291,7 +328,7 @@ export const ProjectCard = forwardRef<
                 item.level === "bad" ? "text-signal-ink" : "text-amber-ink",
               )}
             >
-              {item.message}
+              <Private field="AttentionItem.message">{item.message}</Private>
             </li>
           ))}
         </ul>
@@ -308,6 +345,7 @@ export const ProjectCard = forwardRef<
                 root={root}
                 value={fieldValue(project, field)}
                 dense
+                fieldKey={fieldKey(field.name)}
               />
             </span>
           ))}
@@ -324,6 +362,7 @@ export const ProjectCard = forwardRef<
                   root={root}
                   value={fieldValue(project, field)}
                   dense
+                  fieldKey={fieldKey(field.name)}
                 />
               </span>
             ))}

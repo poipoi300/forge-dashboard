@@ -1,10 +1,34 @@
 // The departures board: the live clock, the fleet's headline counts, the next
 // scheduled jobs, and the jobs boarding now. It sits on the board ground in
 // both themes and is the dashboard's signature.
+import { EyeOff } from "lucide-react";
 import { Link } from "wouter";
 import { useServiceState, useStream } from "@/api/stream";
+import { Private } from "@/components/Privacy";
+import type { PrivacyField } from "@/lib/privacy";
 import { clockTime, relative, useNow } from "@/lib/time";
 import { cn } from "@/lib/utils";
+import { useScreenshotMode } from "./preferences";
+
+/** Board-styled badge shown whenever screenshot mode is active; clicking turns it off. */
+export function ScreenshotBadge({ className }: { className?: string }) {
+  const { active, setActive } = useScreenshotMode();
+  if (!active) return null;
+  return (
+    <button
+      type="button"
+      onClick={() => setActive(false)}
+      aria-label="Screenshot mode active — turn off"
+      className={cn(
+        "inline-flex shrink-0 items-center gap-1.5 rounded-sm border border-board-amber/50 bg-board-2 px-2 py-0.5 text-2xs font-medium text-board-amber hover:bg-board-3 focus-visible:outline-2 focus-visible:outline-info",
+        className,
+      )}
+    >
+      <EyeOff aria-hidden className="size-3 shrink-0" />
+      Screenshot mode
+    </button>
+  );
+}
 
 /** A station clock face whose red second disc steps on the shared tick; hollow when the stream is down. */
 export function StationClock({ live }: { live: boolean }) {
@@ -108,13 +132,17 @@ export function lateMinutes(dueAt: number | null | undefined, nowMs: number): nu
 function BoardRow({
   time,
   title,
+  titleField,
   detail,
+  detailField,
   href,
   late,
 }: {
   time: string;
   title: string;
+  titleField: PrivacyField;
   detail?: string | null;
+  detailField?: PrivacyField;
   href: string;
   late?: number | null;
 }) {
@@ -133,8 +161,15 @@ function BoardRow({
             +{late}
           </span>
         ) : null}
-        {title}
-        {detail ? <span className="text-board-ink-2"> · {detail}</span> : null}
+        <Private field={titleField} fallback="Scheduled item">
+          {title}
+        </Private>
+        {detail ? (
+          <span className="text-board-ink-2">
+            {" · "}
+            {detailField ? <Private field={detailField}>{detail}</Private> : detail}
+          </span>
+        ) : null}
       </span>
     </Link>
   );
@@ -149,6 +184,7 @@ const ARRIVED: Record<string, string> = {
 
 export function Departures({ compact = false }: { compact?: boolean }) {
   const now = useNow();
+  const { active: screenshotActive } = useScreenshotMode();
   const connection = useStream((stream) => stream.connection);
   const projects = useServiceState("projects");
   const scheduler = useServiceState("scheduler");
@@ -202,9 +238,10 @@ export function Departures({ compact = false }: { compact?: boolean }) {
             <span className="figures font-semibold text-board-ink">
               {next[0].next_run_at ? clockTime(next[0].next_run_at * 1000) : ""}
             </span>{" "}
-            {next[0].title}
+            <Private field="ScheduleEntry.title">{next[0].title}</Private>
           </span>
         ) : null}
+        <ScreenshotBadge className="ml-auto hidden md:inline-flex" />
       </div>
     );
   }
@@ -212,7 +249,12 @@ export function Departures({ compact = false }: { compact?: boolean }) {
   return (
     <section
       aria-label="Departures"
-      className="grid grid-cols-[auto_minmax(0,1fr)] gap-x-6 gap-y-3 border-b border-board-rule bg-board px-5 py-3 text-board-ink lg:grid-cols-[auto_auto_minmax(0,1fr)_minmax(0,1fr)]"
+      className={cn(
+        "grid grid-cols-[auto_minmax(0,1fr)] gap-x-6 gap-y-3 border-b border-board-rule bg-board px-5 py-3 text-board-ink",
+        screenshotActive
+          ? "md:grid-cols-[auto_minmax(0,1fr)_auto] lg:grid-cols-[auto_auto_minmax(0,1fr)_minmax(0,1fr)_auto]"
+          : "lg:grid-cols-[auto_auto_minmax(0,1fr)_minmax(0,1fr)]",
+      )}
     >
       <div className="flex items-center gap-3">
         <StationClock live={live} />
@@ -242,7 +284,9 @@ export function Departures({ compact = false }: { compact?: boolean }) {
               key={entry.id}
               time={entry.next_run_at ? clockTime(entry.next_run_at * 1000) : "manual"}
               title={entry.title}
+              titleField="ScheduleEntry.title"
               detail={entry.project_id}
+              detailField="ScheduleEntry.project_id"
               href={entry.project_id ? `/p/${entry.project_id}` : "/jobs"}
               late={lateMinutes(entry.next_run_at, now)}
             />
@@ -270,7 +314,11 @@ export function Departures({ compact = false }: { compact?: boolean }) {
                       : "…"
                 }
                 title={job.title}
+                titleField="JobSummary.title"
                 detail={job.progress_label ?? job.project_id}
+                detailField={
+                  job.progress_label ? "JobSummary.progress_label" : "JobSummary.project_id"
+                }
                 href={`/jobs/${job.id}`}
               />
             ))
@@ -280,6 +328,7 @@ export function Departures({ compact = false }: { compact?: boolean }) {
               key={job.id}
               time={job.ended_at ? clockTime(job.ended_at * 1000) : ""}
               title={job.title}
+              titleField="JobSummary.title"
               detail={ARRIVED[job.status]}
               href={`/jobs/${job.id}`}
             />
@@ -288,6 +337,11 @@ export function Departures({ compact = false }: { compact?: boolean }) {
           <p className="px-1 text-xs text-board-ink-2">No jobs yet.</p>
         )}
       </div>
+      {screenshotActive ? (
+        <div className="hidden items-start justify-end md:flex">
+          <ScreenshotBadge />
+        </div>
+      ) : null}
     </section>
   );
 }

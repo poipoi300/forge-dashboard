@@ -3,6 +3,7 @@
 import { CircleSlash, OctagonAlert, RotateCw } from "lucide-react";
 import type { ReactNode } from "react";
 import { ApiError } from "@/api/client";
+import { Private } from "@/components/Privacy";
 import { Button } from "@/components/ui/button";
 import { Skeleton } from "@/components/ui/skeleton";
 import { cn } from "@/lib/utils";
@@ -13,7 +14,7 @@ export function EmptyState({
   action,
   className,
 }: {
-  title: string;
+  title: ReactNode;
   children?: ReactNode;
   action?: ReactNode;
   className?: string;
@@ -80,7 +81,9 @@ export function ErrorState({
         <OctagonAlert aria-hidden className="size-4" />
         {title}
       </p>
-      <p className="max-w-prose break-words text-sm text-ink-2">{errorText(error)}</p>
+      <p className="max-w-prose break-words text-sm text-ink-2">
+        <Private field="Error.detail">{errorText(error)}</Private>
+      </p>
       {onRetry ? (
         <Button variant="outline" size="sm" onClick={onRetry}>
           <RotateCw />
@@ -114,13 +117,15 @@ export function QueryState<T>({
 /** A titled section of a page; the heading is the anchor other views link to. */
 export function Section({
   title,
+  accessibleTitle,
   id,
   actions,
   children,
   className,
   description,
 }: {
-  title: string;
+  title: ReactNode;
+  accessibleTitle?: string;
   id?: string;
   actions?: ReactNode;
   children: ReactNode;
@@ -130,7 +135,8 @@ export function Section({
   return (
     <section
       id={id}
-      aria-labelledby={id ? `${id}-title` : undefined}
+      aria-labelledby={id && !accessibleTitle ? `${id}-title` : undefined}
+      aria-label={accessibleTitle}
       className={cn("flex flex-col gap-3", className)}
     >
       <header className="flex flex-wrap items-end justify-between gap-2 border-b border-rule-strong pb-1.5">
