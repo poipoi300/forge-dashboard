@@ -11,11 +11,12 @@ from testing_support import wait_for
 
 from forge_dashboard.core.paths import DataPaths
 from forge_dashboard.core.runtime import Runtime
-from forge_dashboard.core.service import ActionError
+from forge_dashboard.core.service import ActionError, NoInput
 from forge_dashboard.domain import discovery as rules
 from forge_dashboard.process import tree
 from forge_dashboard.services.discovery import (
     BrowseInput,
+    Candidate,
     ChangeKind,
     CloneInput,
     DiscoveryService,
@@ -190,6 +191,93 @@ async def test_watcher_reports_manifest_and_worktree_changes(
     await wait_for(lambda: any("manifest" in kinds for _path, kinds in changes), timeout_s=10)
     seen = set().union(*(kinds for path, kinds in changes if path == gamma.resolve()))
     assert {"manifest", "worktree"} <= seen
+
+
+def _live_watchers() -> list[asyncio.Task[object]]:
+    return [task for task in asyncio.all_tasks() if task.get_name() == "discovery-watch" and not task.done()]
+
+
+async def _after_first_scan(
+    discovery_runtime: tuple[Runtime, DiscoveryService],
+) -> tuple[DiscoveryService, JobsService]:
+    runtime, discovery = discovery_runtime
+    jobs = runtime.services["jobs"]
+    assert isinstance(jobs, JobsService)
+    (first,) = [job for job in jobs.state.jobs if job.kind == "discovery.scan"]
+    await jobs.wait(first.id)
+    return discovery, jobs
+
+
+async def test_stopping_discovery_cancels_a_scan_mid_publish(
+    discovery_runtime: tuple[Runtime, DiscoveryService], make_project: Callable[..., Path]
+) -> None:
+    discovery, jobs = await _after_first_scan(discovery_runtime)
+    make_project("Gamma")
+    publishing, release = asyncio.Event(), asyncio.Event()
+    heard = 0
+
+    async def hold(_candidates: list[Candidate], _forge: Path | None) -> None:
+        publishing.set()
+        await release.wait()
+
+    async def hear(_candidates: list[Candidate], _forge: Path | None) -> None:
+        nonlocal heard
+        heard += 1
+
+    discovery.on_candidates(hold)
+    discovery.on_candidates(hear)
+    rescan = await discovery.rescan(NoInput())
+    await publishing.wait()  # the scan is inside `_publish`, between its listeners
+    await discovery.stop()
+    release.set()
+    assert (await jobs.wait(rescan.job_id)).status is JobStatus.CANCELLED
+    assert heard == 0
+    assert _live_watchers() == []
+
+
+async def test_a_config_change_after_stop_reaches_no_listener_or_watcher(
+    discovery_runtime: tuple[Runtime, DiscoveryService],
+) -> None:
+    discovery, _jobs = await _after_first_scan(discovery_runtime)
+    heard = 0
+
+    async def hear(_candidates: list[Candidate], _forge: Path | None) -> None:
+        nonlocal heard
+        heard += 1
+
+    discovery.on_candidates(hear)
+    await discovery.stop()
+    await discovery.update_config(discovery.config.model_copy(update={"ignored": ["/nowhere"]}))
+    assert heard == 0
+    assert _live_watchers() == []
+
+
+async def test_overlapping_publishes_leave_one_watcher_and_stop_ends_it(
+    discovery_runtime: tuple[Runtime, DiscoveryService], make_project: Callable[..., Path]
+) -> None:
+    discovery, jobs = await _after_first_scan(discovery_runtime)
+    make_project("Gamma")
+    await jobs.wait((await discovery.rescan(NoInput())).job_id)  # Gamma is watched, so a restart must stop it
+    arrived = 0
+    both, release = asyncio.Event(), asyncio.Event()
+
+    async def hold(_candidates: list[Candidate], _forge: Path | None) -> None:
+        nonlocal arrived
+        arrived += 1
+        if arrived == 2:
+            both.set()
+        await release.wait()
+
+    discovery.on_candidates(hold)
+    rescan = await discovery.rescan(NoInput())
+    republish = asyncio.create_task(discovery.on_config_changed(discovery.config))
+    await both.wait()  # a scan and a config change both publish, then restart the watcher together
+    release.set()
+    await jobs.wait(rescan.job_id)
+    await republish
+    assert len(_live_watchers()) == 1
+    await discovery.stop()
+    assert _live_watchers() == []
 
 
 async def test_a_failing_change_listener_does_not_end_the_watch(

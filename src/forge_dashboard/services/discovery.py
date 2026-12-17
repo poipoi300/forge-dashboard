@@ -31,7 +31,7 @@ from forge_dashboard.core.ui import ui
 from forge_dashboard.domain import discovery as rules
 from forge_dashboard.domain.discovery import CandidateKind, ForgeSignature
 from forge_dashboard.domain.gitparse import redact_url
-from forge_dashboard.services.jobs import JobContext, JobOutcome, JobsService, JobStatus
+from forge_dashboard.services.jobs import JobContext, JobIdInput, JobOutcome, JobsService, JobStatus
 
 if TYPE_CHECKING:
     from forge_dashboard.core.runtime import Runtime
@@ -257,8 +257,11 @@ class DiscoveryService(Service[DiscoveryConfig, DiscoveryState]):
         self._jobs = jobs
         self._change_listeners: list[ChangeListener] = []
         self._candidate_listeners: list[CandidatesListener] = []
-        self._watch_task: asyncio.Task[None] | None = None
-        self._watch_stop = asyncio.Event()
+        # The running watcher and the event that ends it; swapped only under `_watch_lock`.
+        self._watcher: tuple[asyncio.Task[None], asyncio.Event] | None = None
+        self._watch_lock = asyncio.Lock()
+        # A config change can still publish after `stop()`; it must not reach stopped services or start a watcher.
+        self._stopped = False
         self._background = BackgroundTasks()
         self._scan_lock = asyncio.Lock()
 
@@ -278,6 +281,7 @@ class DiscoveryService(Service[DiscoveryConfig, DiscoveryState]):
 
     @override
     async def start(self) -> None:
+        self._stopped = False
         cached = await self.runtime.db.kv_get("discovery", "cache")
         if cached is not None:
             cache = DiscoveryCache.model_validate(cached)
@@ -288,7 +292,17 @@ class DiscoveryService(Service[DiscoveryConfig, DiscoveryState]):
 
     @override
     async def stop(self) -> None:
-        await self._stop_watching()
+        self._stopped = True
+        # Runtime.stop stops discovery before JobsService cancels jobs; a scan left running would publish to
+        # services that have already stopped.
+        scans = [
+            job.id for job in self._jobs.state.jobs if job.kind == "discovery.scan" and self._jobs.is_active(job.id)
+        ]
+        for job_id in scans:
+            with contextlib.suppress(ActionError):  # it finished or is already finishing: nothing to cancel
+                await self._jobs.cancel(JobIdInput(job_id=job_id))
+        async with self._watch_lock:
+            await self._stop_watching()
 
     @override
     async def on_config_changed(self, previous: DiscoveryConfig) -> None:
@@ -383,6 +397,8 @@ class DiscoveryService(Service[DiscoveryConfig, DiscoveryState]):
                 "candidates": [c.model_dump(mode="json") for c in candidates if not c.added_by_hand],
             },
         )
+        if self._stopped:
+            return
         for listener in self._candidate_listeners:
             await listener(candidates, forge)
         await self._restart_watching([Path(c.path) for c in candidates])
@@ -390,22 +406,26 @@ class DiscoveryService(Service[DiscoveryConfig, DiscoveryState]):
     # --- watching ---
 
     async def _restart_watching(self, projects: list[Path]) -> None:
-        await self._stop_watching()
-        existing = [project for project in projects if project.is_dir()]
-        self.update_state(watching=len(existing))
-        if not existing:
-            return
-        self._watch_stop = asyncio.Event()
-        self._watch_task = self._background.spawn(self._watch(existing, self._watch_stop), name="discovery-watch")
+        async with self._watch_lock:
+            await self._stop_watching()
+            if self._stopped:
+                return
+            existing = [project for project in projects if project.is_dir()]
+            self.update_state(watching=len(existing))
+            if not existing:
+                return
+            stop = asyncio.Event()
+            self._watcher = (self._background.spawn(self._watch(existing, stop), name="discovery-watch"), stop)
 
     async def _stop_watching(self) -> None:
-        if self._watch_task is None:
+        """End the current watcher; callers hold `_watch_lock`."""
+        if self._watcher is None:
             return
-        self._watch_stop.set()
-        self._watch_task.cancel()
-        with contextlib.suppress(asyncio.CancelledError):
-            await self._watch_task
-        self._watch_task = None
+        task, stop = self._watcher
+        self._watcher = None
+        stop.set()
+        task.cancel()
+        await asyncio.wait([task])  # unlike awaiting the task, a cancellation of our caller still propagates
 
     async def _watch(self, projects: list[Path], stop: asyncio.Event) -> None:
         def relevant(_change: watchfiles.Change, path: str) -> bool:
