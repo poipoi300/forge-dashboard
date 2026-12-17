@@ -9,11 +9,14 @@ import { ApiError, getConfig, putConfig } from "@/api/client";
 import { asSchema, type ServiceDescriptor, useDescriptors } from "@/api/descriptors";
 import { useAction } from "@/api/query";
 import { useAnyServiceState, useServiceState } from "@/api/stream";
+import { useScreenshotMode } from "@/app/preferences";
 import { usePageTitle } from "@/app/title";
 import { RelativeTime } from "@/components/data";
+import { Private } from "@/components/Privacy";
 import { ErrorState, LoadingRows, QueryState, Section } from "@/components/states";
 import { StatusMark } from "@/components/status";
 import { Button } from "@/components/ui/button";
+import { Switch } from "@/components/ui/switch";
 import { bytes } from "@/lib/format";
 import { cn } from "@/lib/utils";
 import { ActionButton } from "@/schema/ActionButton";
@@ -65,7 +68,7 @@ function ServiceConfig({ descriptor }: { descriptor: ServiceDescriptor }) {
           role="alert"
           className="rounded-md border border-signal/40 bg-signal-wash px-3 py-2 text-sm text-signal-ink"
         >
-          {error}
+          <Private field="Error.detail">{error}</Private>
         </p>
       ) : null}
       <div className="flex items-center gap-2">
@@ -80,6 +83,32 @@ function ServiceConfig({ descriptor }: { descriptor: ServiceDescriptor }) {
         ) : null}
       </div>
     </form>
+  );
+}
+
+function ScreenshotSettings() {
+  const { active, fromUrl, setActive } = useScreenshotMode();
+  return (
+    <div className="flex flex-col gap-3">
+      <div className="flex items-start justify-between gap-6 py-1">
+        <div className="flex flex-col gap-0.5">
+          <label htmlFor="screenshot-mode-toggle" className="text-sm font-medium">
+            Blur identifying details
+          </label>
+          <p className="text-xs text-ink-3">
+            Blurs project names and summaries, paths, machine names, branches, remotes, session and
+            job titles, logins, and notification text while keeping layout, counts, statuses, and
+            timings readable.
+          </p>
+        </div>
+        <Switch id="screenshot-mode-toggle" checked={active} onCheckedChange={setActive} />
+      </div>
+      <p className="text-xs text-ink-3">
+        Also available from the command palette (<kbd className="font-mono text-2xs">Ctrl K</kbd>)
+        or by opening any page with <code className="font-mono text-2xs">?screenshot=1</code>.
+        {fromUrl ? " Currently enabled for this session by the URL flag." : ""}
+      </p>
+    </div>
   );
 }
 
@@ -154,7 +183,9 @@ function Backups() {
           {settings.backups.map((backup) => (
             <li key={backup.name} className="flex items-center justify-between gap-3 px-3 py-1.5">
               <span className="min-w-0">
-                <code className="block truncate font-mono text-xs">{backup.name}</code>
+                <code className="block truncate font-mono text-xs">
+                  <Private field="BackupInfo.name">{backup.name}</Private>
+                </code>
                 <span className="figures text-2xs text-ink-3">
                   {bytes(backup.size_bytes)} · <RelativeTime at={backup.created_at} />
                 </span>
@@ -191,7 +222,11 @@ function HiddenProjects() {
             const project = data.projects.find((item) => item.id === id);
             return (
               <li key={id} className="flex items-center justify-between gap-3 py-1.5">
-                <span className="text-sm">{project?.name ?? id}</span>
+                <span className="text-sm">
+                  <Private field={project?.name ? "ProjectSummary.name" : "ProjectSummary.id"}>
+                    {project?.name ?? id}
+                  </Private>
+                </span>
                 <ActionButton
                   service="projects"
                   action="save-settings"
@@ -245,6 +280,7 @@ export function SettingsPage() {
   const gallery = descriptors?.get("gallery");
   const sections = [
     ...configurable.map((descriptor) => ({ id: descriptor.id, label: descriptor.title })),
+    { id: "screenshot", label: "Screenshot mode" },
     { id: "github-auth", label: "GitHub sign-in" },
     { id: "backups", label: "Backups and reports" },
     { id: "hidden", label: "Hidden projects" },
@@ -284,7 +320,9 @@ export function SettingsPage() {
               descriptor && !SPECIAL.has(descriptor.id) ? descriptor.description : undefined
             }
           >
-            {current.id === "github-auth" ? (
+            {current.id === "screenshot" ? (
+              <ScreenshotSettings />
+            ) : current.id === "github-auth" ? (
               <GitHubAuth />
             ) : current.id === "backups" ? (
               <Backups />

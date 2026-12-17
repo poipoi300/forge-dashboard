@@ -15,6 +15,7 @@ import {
 } from "lucide-react";
 import type { Schemas } from "@/api/client";
 import { GithubMark } from "@/components/icons";
+import { usePrivacy } from "@/components/Privacy";
 import { Button } from "@/components/ui/button";
 import {
   DropdownMenu,
@@ -96,14 +97,20 @@ export function QuickActions({
   size?: "xs" | "sm";
 }) {
   const run = useActionRunner();
+  const privacy = usePrivacy();
   const context = { projectId: project.id };
   const url = openUrl(project);
+  const safeOpenUrl = url ? privacy.href("ServiceBrief.url", url) : undefined;
   const iconSize = size === "xs" ? "icon-xs" : "icon-sm";
   return (
     <div className="flex flex-wrap items-center gap-1">
       {url ? (
         <Button asChild variant="outline" size={size}>
-          <a href={url} target="_blank" rel="noreferrer">
+          <a
+            href={safeOpenUrl}
+            target={safeOpenUrl ? "_blank" : undefined}
+            rel={safeOpenUrl ? "noreferrer" : undefined}
+          >
             <ExternalLink />
             Open UI
           </a>
@@ -141,7 +148,15 @@ export function QuickActions({
       ) : null}
       <DropdownMenu>
         <DropdownMenuTrigger asChild>
-          <Button variant="ghost" size={iconSize} aria-label={`More actions for ${project.name}`}>
+          <Button
+            variant="ghost"
+            size={iconSize}
+            aria-label={privacy.label(
+              "ProjectSummary.name",
+              `More actions for ${project.name}`,
+              "More actions",
+            )}
+          >
             <MoreHorizontal />
           </Button>
         </DropdownMenuTrigger>
@@ -150,9 +165,16 @@ export function QuickActions({
             const Icon = entry.icon;
             const separator =
               entry.key === "github" && index > 0 && list[index - 1]?.key !== "github";
+            const safeEntryHref = entry.href
+              ? privacy.href("IssueFacts.html_url", entry.href)
+              : undefined;
             const item = entry.href ? (
               <DropdownMenuItem key={entry.key} asChild>
-                <a href={entry.href} target="_blank" rel="noreferrer">
+                <a
+                  href={safeEntryHref}
+                  target={safeEntryHref ? "_blank" : undefined}
+                  rel={safeEntryHref ? "noreferrer" : undefined}
+                >
                   <Icon />
                   {entry.label}
                 </a>

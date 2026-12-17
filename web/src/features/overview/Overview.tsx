@@ -16,8 +16,9 @@ import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { useLocation, useSearch } from "wouter";
 import { getConfig } from "@/api/client";
 import { useServiceState } from "@/api/stream";
-import { usePreferences } from "@/app/preferences";
+import { isScreenshotUrlFlag, usePreferences } from "@/app/preferences";
 import { usePageTitle } from "@/app/title";
+import { Private, usePrivacy } from "@/components/Privacy";
 import { EmptyState, LoadingRows } from "@/components/states";
 import { Button } from "@/components/ui/button";
 import { Checkbox } from "@/components/ui/checkbox";
@@ -90,10 +91,19 @@ const FLAGS = [
 function useView(): [ViewState, (next: ViewState) => void] {
   const search = useSearch();
   const [location, navigate] = useLocation();
+  const screenshotSession = usePreferences((preferences) => preferences.screenshotSession);
   const view = useMemo(() => parseView(search), [search]);
   const setView = useCallback(
-    (next: ViewState) => navigate(`${location}${serializeView(next)}`, { replace: true }),
-    [location, navigate],
+    (next: ViewState) => {
+      let query = serializeView(next);
+      if (isScreenshotUrlFlag(search) && screenshotSession !== false) {
+        const params = new URLSearchParams(query);
+        params.set("screenshot", "1");
+        query = `?${params.toString()}`;
+      }
+      navigate(`${location}${query}`, { replace: true });
+    },
+    [location, navigate, search, screenshotSession],
   );
   return [view, setView];
 }
@@ -111,6 +121,7 @@ function FilterMenu({
   setView: (next: ViewState) => void;
   projects: Parameters<typeof facetValues>[0];
 }) {
+  const privacy = usePrivacy();
   const active =
     FACETS.reduce((sum, facet) => sum + view[facet.key].length, 0) +
     FLAGS.filter((flag) => view[flag.key]).length;
@@ -130,18 +141,22 @@ function FilterMenu({
           {FACETS.map((facet) => {
             const values = facetValues(projects, facet.key);
             if (!values.length) return null;
+            const blurTag = facet.key === "tag" && privacy.isIdentifying("Filter.tag");
             return (
               <fieldset key={facet.key} className="flex min-w-0 flex-col gap-1">
                 <legend className="mb-1 text-2xs font-semibold text-ink-3">{facet.label}</legend>
                 {values.map((value) => (
                   <label key={value} className="flex min-w-0 items-center gap-2 text-xs">
                     <Checkbox
+                      aria-label={blurTag ? "Filter by tag" : undefined}
                       checked={view[facet.key].includes(value)}
                       onCheckedChange={() =>
                         setView({ ...view, [facet.key]: toggle(view[facet.key], value) })
                       }
                     />
-                    <span className="truncate">{value}</span>
+                    <span className="truncate">
+                      {facet.key === "tag" ? <Private field="Filter.tag">{value}</Private> : value}
+                    </span>
                   </label>
                 ))}
               </fieldset>
@@ -176,12 +191,22 @@ function FilterMenu({
 }
 
 function ActiveFilters({ view, setView }: { view: ViewState; setView: (next: ViewState) => void }) {
-  const chips: { key: string; label: string; clear: () => void }[] = [];
+  const chips: { key: string; label: React.ReactNode; clear: () => void }[] = [];
   for (const facet of FACETS) {
     for (const value of view[facet.key]) {
       chips.push({
         key: `${facet.key}:${value}`,
-        label: `${facet.label.toLowerCase()}: ${value}`,
+        label:
+          facet.key === "tag" ? (
+            <>
+              {facet.label.toLowerCase()}:{" "}
+              <Private field="Filter.tag" fallback="tag">
+                {value}
+              </Private>
+            </>
+          ) : (
+            `${facet.label.toLowerCase()}: ${value}`
+          ),
         clear: () =>
           setView({ ...view, [facet.key]: view[facet.key].filter((item) => item !== value) }),
       });
@@ -214,6 +239,7 @@ function ActiveFilters({ view, setView }: { view: ViewState; setView: (next: Vie
 }
 
 function SavedViews({ view, setView }: { view: ViewState; setView: (next: ViewState) => void }) {
+  const privacy = usePrivacy();
   const saved = usePreferences((preferences) => preferences.savedViews);
   const saveView = usePreferences((preferences) => preferences.saveView);
   const deleteView = usePreferences((preferences) => preferences.deleteView);
@@ -237,11 +263,17 @@ function SavedViews({ view, setView }: { view: ViewState; setView: (next: ViewSt
               className="group/view"
             >
               <span className={cn("flex-1 truncate", item.query === current && "font-semibold")}>
-                {item.name}
+                <Private field="SavedView.name" fallback="Saved view">
+                  {item.name}
+                </Private>
               </span>
               <button
                 type="button"
-                aria-label={`Delete view ${item.name}`}
+                aria-label={privacy.label(
+                  "SavedView.name",
+                  `Delete view ${item.name}`,
+                  "Delete saved view",
+                )}
                 onClick={(event) => {
                   event.stopPropagation();
                   deleteView(item.name);
@@ -283,7 +315,7 @@ function SavedViews({ view, setView }: { view: ViewState; setView: (next: ViewSt
               onChange={(event) => setNaming(event.target.value)}
               onKeyDown={(event) => event.stopPropagation()}
               placeholder="View name"
-              className="h-7 text-xs"
+              {...privacy.inputProps("SavedView.name", naming, "h-7 text-xs")}
             />
             <Button type="submit" size="xs">
               Save
@@ -306,6 +338,7 @@ function isTyping(target: EventTarget | null): boolean {
 
 export function Overview() {
   usePageTitle("Overview");
+  const privacy = usePrivacy();
   const projectsState = useServiceState("projects");
   const discovery = useServiceState("discovery");
   const layout = useSummarySchema();
@@ -405,7 +438,7 @@ export function Overview() {
             value={view.q}
             onChange={(event) => setView({ ...view, q: event.target.value })}
             placeholder="Search name, path, tag, language"
-            className="h-8 pl-7 text-sm"
+            {...privacy.inputProps("Search.query", view.q, "h-8 pl-7 text-sm")}
           />
           <kbd className="pointer-events-none absolute right-2 rounded-[2px] border border-rule px-1 font-sans text-2xs text-ink-3">
             /
@@ -551,9 +584,31 @@ export function Overview() {
             </div>
           }
         >
-          {discovery?.scan.running
-            ? `Scanned ${discovery.scan.directories} folders so far${discovery.scan.current ? `, now in ${discovery.scan.current}` : ""}.`
-            : `The scan covers ${rootList.join(", ") || "no folders"}. A project is a folder with a forge.project.toml, forge itself, or a repo whose AGENTS.md and gates come from forge. Add one by hand, or change the folders in Settings.`}
+          {discovery?.scan.running ? (
+            <>
+              Scanned {discovery.scan.directories} folders so far
+              {discovery.scan.current ? (
+                <>
+                  , now in <Private field="ScanProgress.current">{discovery.scan.current}</Private>
+                </>
+              ) : (
+                ""
+              )}
+              .
+            </>
+          ) : (
+            <>
+              The scan covers{" "}
+              {rootList.length ? (
+                <Private field="DiscoveryConfig.roots">{rootList.join(", ")}</Private>
+              ) : (
+                "no folders"
+              )}
+              . A project is a folder with a forge.project.toml, forge itself, or a repo whose
+              AGENTS.md and gates come from forge. Add one by hand, or change the folders in
+              Settings.
+            </>
+          )}
         </EmptyState>
       ) : !ordered.length ? (
         <EmptyState
@@ -576,18 +631,27 @@ export function Overview() {
           selectedId={selectedId}
           onSelect={setSelectedId}
           registerRow={registerItem}
+          isRootGroup={view.group === "root"}
         />
       ) : layout ? (
         <div className="flex flex-col gap-5">
           {groups.map((group) => (
             <section
               key={group.key}
-              aria-label={group.label || "Projects"}
+              aria-label={
+                view.group === "root" && group.label
+                  ? privacy.label("Group.root", group.label, "Root folder")
+                  : group.label || "Projects"
+              }
               className="flex flex-col gap-2"
             >
               {group.label ? (
                 <h2 className="flex items-baseline gap-2 border-b border-rule-strong pb-1 text-xs font-semibold text-ink-2">
-                  {group.label}
+                  {view.group === "root" ? (
+                    <Private field="Group.root">{group.label}</Private>
+                  ) : (
+                    group.label
+                  )}
                   <span className="figures font-normal text-ink-3">{group.projects.length}</span>
                 </h2>
               ) : null}

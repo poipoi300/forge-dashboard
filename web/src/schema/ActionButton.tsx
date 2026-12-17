@@ -15,6 +15,7 @@ import {
   useActionDescriptor,
   useDescriptors,
 } from "@/api/descriptors";
+import { Private, usePrivacy } from "@/components/Privacy";
 import { Button } from "@/components/ui/button";
 import {
   Dialog,
@@ -122,16 +123,21 @@ async function execute(
     );
     if (descriptor.long_running && isJobRef(output)) {
       const jobId = output.job_id;
-      toast(`Started: ${output.title}`, {
-        action: { label: "View job", onClick: () => navigate(`/jobs/${jobId}`) },
-      });
+      toast(
+        <>
+          Started: <Private field="JobRef.title">{output.title}</Private>
+        </>,
+        {
+          action: { label: "View job", onClick: () => navigate(`/jobs/${jobId}`) },
+        },
+      );
     } else if (
       output &&
       typeof output === "object" &&
       "message" in output &&
       typeof output.message === "string"
     ) {
-      toast(output.message);
+      toast(<Private field="Toast.message">{output.message}</Private>);
     } else if (!descriptor.query) {
       toast(`${descriptor.title}: done`);
     }
@@ -169,13 +175,16 @@ export function useActionRunner(): (request: ActionRequest) => void {
       newIntent(),
     ).catch((failure: unknown) => {
       const message = failure instanceof ApiError ? failure.detail : String(failure);
-      toast.error(`${descriptor.title} failed`, { description: message });
+      toast.error(`${descriptor.title} failed`, {
+        description: <Private field="Error.detail">{message}</Private>,
+      });
     });
   };
 }
 
 function ActionDialog({ pending }: { pending: Pending }) {
   const { request, descriptor } = pending;
+  const privacy = usePrivacy();
   const close = useActionStore((store) => store.close);
   const queryClient = useQueryClient();
   const [, navigate] = useLocation();
@@ -231,20 +240,39 @@ function ActionDialog({ pending }: { pending: Pending }) {
           />
         ) : null}
         {descriptor.danger ? (
-          <label className="flex flex-col gap-1.5 text-sm">
-            <span>
-              Type <code className="rounded-sm bg-hover px-1 font-mono text-xs">{expected}</code> to
-              confirm.
-            </span>
-            <Input value={typed} onChange={(event) => setTyped(event.target.value)} autoFocus />
-          </label>
+          privacy.isIdentifying("Confirm.expected") ? (
+            <div className="flex flex-col gap-1.5 text-sm">
+              <span>
+                Type{" "}
+                <code className="rounded-sm bg-hover px-1 font-mono text-xs">
+                  <Private field="Confirm.expected">{expected}</Private>
+                </code>{" "}
+                to confirm.
+              </span>
+              <Input
+                aria-label="Confirmation text"
+                {...privacy.inputProps("Confirm.expected", typed)}
+                value={typed}
+                onChange={(event) => setTyped(event.target.value)}
+                autoFocus
+              />
+            </div>
+          ) : (
+            <label className="flex flex-col gap-1.5 text-sm">
+              <span>
+                Type <code className="rounded-sm bg-hover px-1 font-mono text-xs">{expected}</code>{" "}
+                to confirm.
+              </span>
+              <Input value={typed} onChange={(event) => setTyped(event.target.value)} autoFocus />
+            </label>
+          )
         ) : null}
         {error ? (
           <p
             role="alert"
             className="rounded-md border border-signal/40 bg-signal-wash px-3 py-2 text-sm text-signal-ink"
           >
-            {error}
+            <Private field="Error.detail">{error}</Private>
           </p>
         ) : null}
         <DialogFooter>

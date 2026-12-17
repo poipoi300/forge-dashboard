@@ -5,6 +5,7 @@ import { Link } from "wouter";
 import { useServiceState } from "@/api/stream";
 import { usePageTitle } from "@/app/title";
 import { Meter, RelativeTime } from "@/components/data";
+import { Private, usePrivacy } from "@/components/Privacy";
 import { EmptyState, Section } from "@/components/states";
 import { StatusMark } from "@/components/status";
 import { bytes, percent } from "@/lib/format";
@@ -31,11 +32,13 @@ function usageTone(ratio: number): Tone {
 
 function Gauge({
   label,
+  accessibleLabel,
   used,
   total,
   text,
 }: {
-  label: string;
+  label: React.ReactNode;
+  accessibleLabel: string;
   used: number;
   total: number;
   text: string;
@@ -47,13 +50,18 @@ function Gauge({
         <span className="text-xs text-ink-3">{label}</span>
         <span className="figures text-sm font-semibold">{text}</span>
       </div>
-      <Meter value={ratio} tone={usageTone(ratio)} label={`${label} ${percent(ratio * 100)}`} />
+      <Meter
+        value={ratio}
+        tone={usageTone(ratio)}
+        label={`${accessibleLabel} ${percent(ratio * 100)}`}
+      />
     </div>
   );
 }
 
 export function ServicesPage() {
   usePageTitle("Services and machine");
+  const privacy = usePrivacy();
   const services = useServiceState("services");
   const machine = useServiceState("machine");
   const nameOf = useProjectLabel();
@@ -98,33 +106,48 @@ export function ServicesPage() {
                     key={`${service.project_id}:${service.service_id}`}
                     className="border-b border-rule last:border-b-0"
                   >
-                    <td className="px-3 py-1.5 font-medium">{service.label}</td>
+                    <td className="px-3 py-1.5 font-medium">
+                      <Private field="ProjectServiceStatus.label">{service.label}</Private>
+                    </td>
                     <td className="px-2 py-1.5">
                       <Link href={`/p/${service.project_id}/launch`} className="hover:underline">
-                        {nameOf(service.project_id)}
+                        <Private field="ProjectSummary.name" fallback="Project">
+                          {nameOf(service.project_id)}
+                        </Private>
                       </Link>
                     </td>
                     <td className="px-2 py-1.5">
                       <StatusMark
                         tone={STATE_TONE[service.state] ?? "neutral"}
                         strong={STATE_TONE[service.state] === "bad"}
-                        title={service.detail}
+                        title={privacy.attr("ProjectServiceStatus.detail", service.detail)}
                       >
                         {service.state}
                       </StatusMark>
                     </td>
                     <td className="px-2 py-1.5 font-mono text-xs">
                       {service.url ? (
-                        <a
-                          href={service.url}
-                          target="_blank"
-                          rel="noreferrer"
-                          className="text-info-ink hover:underline"
-                        >
-                          {service.host}:{service.port}
-                        </a>
+                        (() => {
+                          const safeHref = privacy.href("ProjectServiceStatus.url", service.url);
+                          return (
+                            <a
+                              href={safeHref}
+                              target={safeHref ? "_blank" : undefined}
+                              rel={safeHref ? "noreferrer" : undefined}
+                              className="text-info-ink hover:underline"
+                            >
+                              <Private field="ProjectServiceStatus.host" fallback="Service address">
+                                {service.host}
+                              </Private>
+                              :{service.port}
+                            </a>
+                          );
+                        })()
                       ) : service.port ? (
-                        `${service.host}:${service.port}`
+                        <>
+                          <Private field="ProjectServiceStatus.host">{service.host}</Private>:
+                          {service.port}
+                        </>
                       ) : (
                         <span className="text-ink-3">—</span>
                       )}
@@ -148,8 +171,18 @@ export function ServicesPage() {
       {machine ? (
         <div className="grid grid-cols-[minmax(0,1fr)] gap-8 lg:grid-cols-[minmax(0,1fr)_minmax(0,1.4fr)]">
           <Section
-            title={machine.hostname}
-            description={`${machine.operating_system}${machine.cpu_count ? ` · ${machine.cpu_count} cores` : ""}`}
+            title={
+              <Private field="MachineState.hostname" fallback="Machine">
+                {machine.hostname}
+              </Private>
+            }
+            accessibleTitle={privacy.label("MachineState.hostname", machine.hostname, "Machine")}
+            description={
+              <>
+                <Private field="MachineState.operating_system">{machine.operating_system}</Private>
+                {machine.cpu_count ? ` · ${machine.cpu_count} cores` : ""}
+              </>
+            }
             actions={
               <ActionButton
                 service="machine"
@@ -164,6 +197,7 @@ export function ServicesPage() {
               {machine.cpu_percent !== null ? (
                 <Gauge
                   label="CPU"
+                  accessibleLabel="CPU"
                   used={machine.cpu_percent}
                   total={100}
                   text={percent(machine.cpu_percent)}
@@ -172,6 +206,7 @@ export function ServicesPage() {
               {machine.ram_used !== null && machine.ram_total ? (
                 <Gauge
                   label="Memory"
+                  accessibleLabel="Memory"
                   used={machine.ram_used}
                   total={machine.ram_total}
                   text={`${bytes(machine.ram_used)} of ${bytes(machine.ram_total)}`}
@@ -181,7 +216,8 @@ export function ServicesPage() {
                 <div key={gpu.name} className="flex flex-col gap-2">
                   {gpu.load_percent !== null ? (
                     <Gauge
-                      label={gpu.name}
+                      label={<Private field="GpuState.name">{gpu.name}</Private>}
+                      accessibleLabel={privacy.label("GpuState.name", gpu.name, "GPU")}
                       used={gpu.load_percent}
                       total={100}
                       text={percent(gpu.load_percent)}
@@ -189,7 +225,16 @@ export function ServicesPage() {
                   ) : null}
                   {gpu.memory_used !== null && gpu.memory_total ? (
                     <Gauge
-                      label={`${gpu.name} memory`}
+                      label={
+                        <>
+                          <Private field="GpuState.name">{gpu.name}</Private> memory
+                        </>
+                      }
+                      accessibleLabel={privacy.label(
+                        "GpuState.name",
+                        `${gpu.name} memory`,
+                        "GPU memory",
+                      )}
                       used={gpu.memory_used}
                       total={gpu.memory_total}
                       text={`${bytes(gpu.memory_used)} of ${bytes(gpu.memory_total)}`}
@@ -198,19 +243,32 @@ export function ServicesPage() {
                 </div>
               ))}
               {machine.gpu_error ? (
-                <p className="text-2xs text-ink-3">GPU: {machine.gpu_error}</p>
+                <p className="text-2xs text-ink-3">
+                  GPU: <Private field="MachineState.gpu_error">{machine.gpu_error}</Private>
+                </p>
               ) : null}
               {machine.disks.map((disk) =>
                 disk.total ? (
                   <div key={disk.mount} className="flex flex-col gap-0.5">
                     {disk.free === null ? (
                       <p className="flex justify-between text-xs text-ink-3">
-                        <span>Disk {disk.mount}</span>
+                        <span>
+                          Disk <Private field="DiskState.mount">{disk.mount}</Private>
+                        </span>
                         <span>free space unknown</span>
                       </p>
                     ) : (
                       <Gauge
-                        label={`Disk ${disk.mount}`}
+                        label={
+                          <>
+                            Disk <Private field="DiskState.mount">{disk.mount}</Private>
+                          </>
+                        }
+                        accessibleLabel={privacy.label(
+                          "DiskState.mount",
+                          `Disk ${disk.mount}`,
+                          "Disk",
+                        )}
                         used={disk.total - disk.free}
                         total={disk.total}
                         text={`${bytes(disk.free)} free`}
@@ -239,9 +297,16 @@ export function ServicesPage() {
                 {machine.conflicts.map((conflict) => (
                   <li key={`${conflict.port}-${conflict.kind}`} className="text-xs text-signal-ink">
                     port {conflict.port}:{" "}
-                    {conflict.kind === "multiple-listeners"
-                      ? `${conflict.pids.length} processes listen (${conflict.pids.join(", ")})`
-                      : `claimed by ${conflict.project_ids.map((id) => nameOf(id)).join(" and ")}`}
+                    {conflict.kind === "multiple-listeners" ? (
+                      `${conflict.pids.length} processes listen (${conflict.pids.join(", ")})`
+                    ) : (
+                      <>
+                        claimed by{" "}
+                        <Private field="ProjectSummary.name">
+                          {conflict.project_ids.map((id) => nameOf(id)).join(" and ")}
+                        </Private>
+                      </>
+                    )}
                   </li>
                 ))}
               </ul>
@@ -263,9 +328,15 @@ export function ServicesPage() {
                       className="border-b border-rule last:border-b-0"
                     >
                       <td className="figures px-3 py-0.5 font-semibold">{entry.port}</td>
-                      <td className="px-2 py-0.5 font-mono text-2xs">{entry.address}</td>
+                      <td className="px-2 py-0.5 font-mono text-2xs">
+                        <Private field="PortEntry.address">{entry.address}</Private>
+                      </td>
                       <td className="px-2 py-0.5">
-                        {entry.process ?? "?"}
+                        {entry.process ? (
+                          <Private field="PortEntry.process">{entry.process}</Private>
+                        ) : (
+                          "?"
+                        )}
                         {entry.pid !== null ? (
                           <span className="text-ink-3"> ({entry.pid})</span>
                         ) : null}
@@ -273,7 +344,9 @@ export function ServicesPage() {
                       <td className="px-2 py-0.5">
                         {entry.project_id ? (
                           <Link href={`/p/${entry.project_id}`} className="hover:underline">
-                            {nameOf(entry.project_id)}
+                            <Private field="ProjectSummary.name" fallback="Project">
+                              {nameOf(entry.project_id)}
+                            </Private>
                           </Link>
                         ) : null}
                       </td>

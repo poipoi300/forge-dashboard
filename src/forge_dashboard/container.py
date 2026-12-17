@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+from forge_dashboard.core.host_config import HostConfig
 from forge_dashboard.core.paths import DataPaths
 from forge_dashboard.core.runtime import Runtime
 from forge_dashboard.github.bridge import GitHubBridge
@@ -29,9 +30,9 @@ from forge_dashboard.services.standards import StandardsService
 from forge_dashboard.services.vouched import VouchedPickupService
 
 
-def build_runtime(paths: DataPaths) -> Runtime:
+def build_runtime(paths: DataPaths, *, host_config: HostConfig | None = None) -> Runtime:
     """A runtime with every service registered (nothing started, no I/O)."""
-    runtime = Runtime(paths)
+    runtime = Runtime(paths, host_config=host_config)
     jobs = JobsService(runtime)
     discovery = DiscoveryService(runtime, jobs)
     manifests = ManifestsService(runtime)

@@ -3,7 +3,9 @@
 import Anser from "anser";
 import { ArrowDownToLine, Copy, Search } from "lucide-react";
 import { memo, useEffect, useMemo, useRef, useState } from "react";
+import { Private, usePrivacy } from "@/components/Privacy";
 import { Button } from "@/components/ui/button";
+import type { PrivacyField } from "@/lib/privacy";
 import { cn } from "@/lib/utils";
 
 const RENDERED_LINES = 4000;
@@ -50,15 +52,22 @@ export function LogView({
   lines,
   className,
   label,
+  labelField,
+  accessibleLabel,
   emptyText = "No output yet.",
   live = false,
 }: {
   lines: string[];
   className?: string;
   label: string;
+  labelField?: PrivacyField;
+  accessibleLabel?: string;
   emptyText?: string;
   live?: boolean;
 }) {
+  const privacy = usePrivacy();
+  const safeLabel =
+    labelField && privacy.isIdentifying(labelField) ? (accessibleLabel ?? "Log") : label;
   const scroller = useRef<HTMLDivElement>(null);
   const [follow, setFollow] = useState(true);
   const [filter, setFilter] = useState("");
@@ -93,18 +102,22 @@ export function LogView({
     >
       <div className="flex items-center gap-2 border-b border-board-rule px-2 py-1">
         <span className="truncate text-2xs text-board-ink-2">
-          {label}
+          {labelField ? <Private field={labelField}>{label}</Private> : label}
           <span className="figures"> · {lines.length} lines</span>
           {live ? <span className="text-board-ink"> · live</span> : null}
         </span>
         <label className="ml-auto flex items-center gap-1 rounded-sm border border-board-rule px-1.5">
           <Search aria-hidden className="size-3 text-board-ink-2" />
-          <span className="sr-only">Filter {label}</span>
+          <span className="sr-only">Filter {safeLabel}</span>
           <input
             value={filter}
             onChange={(event) => setFilter(event.target.value)}
             placeholder="filter"
-            className="h-6 w-28 bg-transparent text-2xs text-board-ink outline-none placeholder:text-board-ink-2"
+            {...privacy.inputProps(
+              "Search.query",
+              filter,
+              "h-6 w-28 bg-transparent text-2xs text-board-ink outline-none placeholder:text-board-ink-2",
+            )}
           />
         </label>
         <Button
@@ -134,7 +147,7 @@ export function LogView({
         ref={scroller}
         onScroll={onScroll}
         role="log"
-        aria-label={label}
+        aria-label={safeLabel}
         aria-live={live ? "polite" : "off"}
         // biome-ignore lint/a11y/noNoninteractiveTabindex: a scrollable log must be reachable to scroll by keyboard
         tabIndex={0}
@@ -146,10 +159,12 @@ export function LogView({
           </div>
         ) : null}
         {shown.lines.length ? (
-          shown.lines.map((line, index) => (
-            // biome-ignore lint/suspicious/noArrayIndexKey: append-only log, position is identity
-            <LogLine key={shown.hidden + index} line={line} />
-          ))
+          <Private field="Log.line" block>
+            {shown.lines.map((line, index) => (
+              // biome-ignore lint/suspicious/noArrayIndexKey: append-only log, position is identity
+              <LogLine key={shown.hidden + index} line={line} />
+            ))}
+          </Private>
         ) : (
           <div className="text-board-ink-2">
             {filter ? "No line matches the filter." : emptyText}

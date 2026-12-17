@@ -684,3 +684,13 @@ def test_the_committed_web_descriptor_fixture_matches_the_services() -> None:
     assert json.loads(committed.read_text(encoding="utf-8")) == json.loads(descriptors_text()), (
         "web/test/fixtures/services.json is stale: run `bun run gen:api` in web/"
     )
+
+
+def test_cli_reports_invalid_host_config_cleanly(
+    monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    from forge_dashboard.core.host_config import RESERVED_PORTS_ENV
+
+    monkeypatch.setenv(RESERVED_PORTS_ENV, "not-a-port")
+    assert main(["list"]) == 1
+    assert f"error: {RESERVED_PORTS_ENV}:" in capsys.readouterr().err

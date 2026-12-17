@@ -4,6 +4,7 @@ import { useQuery } from "@tanstack/react-query";
 import { ChevronRight, CornerLeftUp, Folder, FolderGit2, HardDrive } from "lucide-react";
 import { useEffect, useState } from "react";
 import { call } from "@/api/client";
+import { Private, usePrivacy } from "@/components/Privacy";
 import { errorText } from "@/components/states";
 import { Button } from "@/components/ui/button";
 import {
@@ -36,6 +37,7 @@ export function FolderPicker({
   start: string | null;
   onPick: (path: string) => void;
 }) {
+  const privacy = usePrivacy();
   const [path, setPath] = useState<string | null>(start);
   useEffect(() => {
     if (open) setPath(start);
@@ -51,9 +53,18 @@ export function FolderPicker({
       <DialogContent className="max-w-xl">
         <DialogHeader>
           <DialogTitle>Choose a folder</DialogTitle>
-          <DialogDescription className="font-mono text-xs">
-            {path ? homeRelative(path) : "This machine"}
-          </DialogDescription>
+          {path && privacy.isIdentifying("FolderListing.path") ? (
+            <>
+              <DialogDescription className="sr-only">Current folder</DialogDescription>
+              <p className="font-mono text-xs text-muted-foreground">
+                <Private field="FolderListing.path">{homeRelative(path)}</Private>
+              </p>
+            </>
+          ) : (
+            <DialogDescription className="font-mono text-xs">
+              {path ? homeRelative(path) : "This machine"}
+            </DialogDescription>
+          )}
         </DialogHeader>
         <div className="max-h-80 overflow-y-auto rounded-md border border-rule">
           {path !== null ? (
@@ -69,7 +80,8 @@ export function FolderPicker({
           ) : null}
           {listing.isError ? (
             <p className="px-3 py-3 text-sm text-signal-ink">
-              This folder cannot be opened: {errorText(listing.error)}
+              This folder cannot be opened:{" "}
+              <Private field="Error.detail">{errorText(listing.error)}</Private>
             </p>
           ) : listing.data?.entries.length === 0 ? (
             <p className="px-3 py-3 text-sm text-ink-3">No subfolders.</p>
@@ -84,7 +96,11 @@ export function FolderPicker({
                   onClick={() => setPath(entry.path)}
                 >
                   <Icon className={entry.is_project ? "size-4 text-info" : "size-4 text-ink-3"} />
-                  <span className="flex-1 truncate">{entry.name}</span>
+                  <span className="flex-1 truncate">
+                    <Private field="FolderEntry.name" fallback="Folder">
+                      {entry.name}
+                    </Private>
+                  </span>
                   <ChevronRight className="size-3.5 text-ink-3" />
                 </button>
               );

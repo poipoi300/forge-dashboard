@@ -6,9 +6,9 @@ import { Link, useLocation } from "wouter";
 import { useServiceState, useStream } from "@/api/stream";
 import { Sheet, SheetContent, SheetTitle } from "@/components/ui/sheet";
 import { cn } from "@/lib/utils";
-import { Departures } from "./Departures";
+import { Departures, ScreenshotBadge } from "./Departures";
 import { PAGES, type PageId } from "./pages";
-import { type ThemeChoice, usePreferences } from "./preferences";
+import { type ThemeChoice, usePreferences, useScreenshotModeSync } from "./preferences";
 
 interface NavItem {
   href: string;
@@ -195,6 +195,7 @@ function ConnectionBanner() {
 }
 
 export function Shell({ children }: { children: ReactNode }) {
+  useScreenshotModeSync();
   const [location] = useLocation();
   const [menuOpen, setMenuOpen] = useState(false);
   const overview = location === "/";
@@ -221,6 +222,7 @@ export function Shell({ children }: { children: ReactNode }) {
               <Menu className="size-5" />
             </button>
             <span className="text-sm font-semibold text-board-ink">forge dashboard</span>
+            <ScreenshotBadge className="ml-auto" />
           </div>
           <Departures compact={!overview} />
           <ConnectionBanner />

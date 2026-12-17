@@ -2,6 +2,7 @@
 import { Eye, EyeOff, FolderOpen, Plus, X } from "lucide-react";
 import { type KeyboardEvent, useId, useState } from "react";
 import { FolderPicker } from "@/components/FolderPicker";
+import { Private, usePrivacy } from "@/components/Privacy";
 import { Button } from "@/components/ui/button";
 import { Checkbox } from "@/components/ui/checkbox";
 import { Input } from "@/components/ui/input";
@@ -16,6 +17,7 @@ import {
 import { Slider } from "@/components/ui/slider";
 import { Switch } from "@/components/ui/switch";
 import { Textarea } from "@/components/ui/textarea";
+import type { PrivacyField } from "@/lib/privacy";
 import { cn } from "@/lib/utils";
 import { describeCron } from "./cron";
 import { enumLabel, type Field, hints, type JsonSchema, labelOf, resolve } from "./schema";
@@ -26,6 +28,7 @@ export interface WidgetProps {
   value: unknown;
   onChange: (value: unknown) => void;
   id: string;
+  fieldKey?: PrivacyField;
 }
 
 const asString = (value: unknown): string =>
@@ -35,27 +38,39 @@ function nullableText(field: Field, text: string): unknown {
   return text === "" && field.nullable ? null : text;
 }
 
-export function TextWidget({ field, value, onChange, id }: WidgetProps) {
+export function TextWidget({ field, root, value, onChange, id, fieldKey }: WidgetProps) {
+  const privacy = usePrivacy();
+  const text = asString(value);
   return (
     <Input
       id={id}
       data-widget="text"
-      value={asString(value)}
+      value={text}
       placeholder={field.ui.placeholder}
       maxLength={field.schema.maxLength}
+      {...privacy.inputProps(fieldKey ?? field.name, text, undefined, {
+        schema: field.schema,
+        root,
+      })}
       onChange={(event) => onChange(nullableText(field, event.target.value))}
     />
   );
 }
 
-export function TextareaWidget({ field, value, onChange, id }: WidgetProps) {
+export function TextareaWidget({ field, root, value, onChange, id, fieldKey }: WidgetProps) {
+  const privacy = usePrivacy();
+  const text = asString(value);
   return (
     <Textarea
       id={id}
       data-widget="textarea"
-      value={asString(value)}
+      value={text}
       placeholder={field.ui.placeholder}
       rows={4}
+      {...privacy.inputProps(fieldKey ?? field.name, text, undefined, {
+        schema: field.schema,
+        root,
+      })}
       onChange={(event) => onChange(nullableText(field, event.target.value))}
     />
   );
@@ -207,7 +222,9 @@ export function MultiselectWidget({ field, root, value, onChange, id }: WidgetPr
   );
 }
 
-export function TagsWidget({ field, value, onChange, id }: WidgetProps) {
+export function TagsWidget({ field, root, value, onChange, id, fieldKey }: WidgetProps) {
+  const privacy = usePrivacy();
+  const key = fieldKey ?? field.name;
   const tags = Array.isArray(value) ? value.map(String) : [];
   const [draft, setDraft] = useState("");
   const add = () => {
@@ -235,10 +252,15 @@ export function TagsWidget({ field, value, onChange, id }: WidgetProps) {
           key={index}
           className="inline-flex items-center gap-1 rounded-sm bg-hover px-1.5 py-0.5 font-mono text-xs"
         >
-          {tag}
+          <Private field={key} schema={field.schema} root={root}>
+            {tag}
+          </Private>
           <button
             type="button"
-            aria-label={`Remove ${tag}`}
+            aria-label={privacy.label(key, `Remove ${tag}`, "Remove item", {
+              schema: field.schema,
+              root,
+            })}
             className="text-ink-3 hover:text-ink"
             onClick={() => onChange(tags.filter((_, position) => position !== index))}
           >
@@ -253,21 +275,34 @@ export function TagsWidget({ field, value, onChange, id }: WidgetProps) {
         onChange={(event) => setDraft(event.target.value)}
         onKeyDown={onKey}
         onBlur={add}
-        className="min-w-24 flex-1 bg-transparent px-1 text-sm outline-none"
+        {...privacy.inputProps(
+          key,
+          draft,
+          "min-w-24 flex-1 bg-transparent px-1 text-sm outline-none",
+          {
+            schema: field.schema,
+            root,
+          },
+        )}
       />
     </div>
   );
 }
 
-export function PathWidget({ field, value, onChange, id }: WidgetProps) {
+export function PathWidget({ field, root, value, onChange, id, fieldKey }: WidgetProps) {
+  const privacy = usePrivacy();
   const [open, setOpen] = useState(false);
   const directory = field.ui.widget !== "path-file";
+  const text = asString(value);
   return (
     <div className="flex gap-2" data-widget={field.ui.widget ?? "path-dir"}>
       <Input
         id={id}
-        className="font-mono text-xs"
-        value={asString(value)}
+        {...privacy.inputProps(fieldKey ?? field.name, text, "font-mono text-xs", {
+          schema: field.schema,
+          root,
+        })}
+        value={text}
         placeholder={field.ui.placeholder ?? (directory ? "C:/path/to/folder" : "C:/path/to/file")}
         onChange={(event) => onChange(nullableText(field, event.target.value))}
       />
@@ -278,7 +313,7 @@ export function PathWidget({ field, value, onChange, id }: WidgetProps) {
       <FolderPicker
         open={open}
         onOpenChange={setOpen}
-        start={asString(value) || null}
+        start={text || null}
         onPick={(path) => {
           onChange(path);
           setOpen(false);
@@ -289,7 +324,7 @@ export function PathWidget({ field, value, onChange, id }: WidgetProps) {
 }
 
 /** A list of paths, each with its own folder picker (`widget: path-dir` on a list of strings). */
-export function PathListWidget({ field, root, value, onChange, id }: WidgetProps) {
+export function PathListWidget({ field, root, value, onChange, id, fieldKey }: WidgetProps) {
   const paths = Array.isArray(value) ? value.map(String) : [];
   const itemField: Field = {
     ...field,
@@ -306,6 +341,7 @@ export function PathListWidget({ field, root, value, onChange, id }: WidgetProps
               field={itemField}
               root={root}
               id={`${id}-${index}`}
+              fieldKey={fieldKey ?? field.name}
               value={path}
               onChange={(next) =>
                 onChange(paths.map((item, position) => (position === index ? String(next) : item)))
@@ -337,7 +373,8 @@ export function PathListWidget({ field, root, value, onChange, id }: WidgetProps
   );
 }
 
-export function ColorWidget({ value, onChange, id }: WidgetProps) {
+export function ColorWidget({ field, root, value, onChange, id, fieldKey }: WidgetProps) {
+  const privacy = usePrivacy();
   const color = asString(value) || "#000000";
   return (
     <div className="flex items-center gap-2" data-widget="color">
@@ -349,7 +386,10 @@ export function ColorWidget({ value, onChange, id }: WidgetProps) {
         className="h-8 w-10 cursor-pointer rounded-sm border border-input bg-surface"
       />
       <Input
-        className="w-28 font-mono text-xs"
+        {...privacy.inputProps(fieldKey ?? field.name, color, "w-28 font-mono text-xs", {
+          schema: field.schema,
+          root,
+        })}
         value={color}
         onChange={(event) => onChange(event.target.value)}
       />
@@ -399,14 +439,18 @@ export function DurationWidget({ field, value, onChange, id }: WidgetProps) {
   );
 }
 
-export function CronWidget({ field, value, onChange, id }: WidgetProps) {
+export function CronWidget({ field, root, value, onChange, id, fieldKey }: WidgetProps) {
+  const privacy = usePrivacy();
   const expression = asString(value);
   const description = describeCron(expression);
   return (
     <div className="flex flex-col gap-1" data-widget="cron">
       <Input
         id={id}
-        className="w-56 font-mono text-xs"
+        {...privacy.inputProps(fieldKey ?? field.name, expression, "w-56 font-mono text-xs", {
+          schema: field.schema,
+          root,
+        })}
         value={expression}
         placeholder={field.ui.placeholder ?? "m h dom mon dow"}
         onChange={(event) => onChange(event.target.value)}
@@ -419,16 +463,23 @@ export function CronWidget({ field, value, onChange, id }: WidgetProps) {
   );
 }
 
-export function SecretWidget({ field, value, onChange, id }: WidgetProps) {
+export function SecretWidget({ field, root, value, onChange, id, fieldKey }: WidgetProps) {
+  const privacy = usePrivacy();
   const [shown, setShown] = useState(false);
+  const text = asString(value);
   return (
     <div className="flex gap-2" data-widget="secret">
       <Input
         id={id}
         type={shown ? "text" : "password"}
         autoComplete="off"
-        className="font-mono text-xs"
-        value={asString(value)}
+        {...(shown
+          ? privacy.inputProps(fieldKey ?? field.name, text, "font-mono text-xs", {
+              schema: field.schema,
+              root,
+            })
+          : { className: "font-mono text-xs" })}
+        value={text}
         placeholder={field.ui.placeholder}
         onChange={(event) => onChange(nullableText(field, event.target.value))}
       />
@@ -445,22 +496,28 @@ export function SecretWidget({ field, value, onChange, id }: WidgetProps) {
   );
 }
 
-export function CodeWidget({ field, value, onChange, id }: WidgetProps) {
+export function CodeWidget({ field, root, value, onChange, id, fieldKey }: WidgetProps) {
+  const privacy = usePrivacy();
+  const text = asString(value);
   return (
     <Textarea
       id={id}
       data-widget="code"
       spellCheck={false}
       rows={6}
-      className="font-mono text-xs"
-      value={asString(value)}
+      {...privacy.inputProps(fieldKey ?? field.name, text, "font-mono text-xs", {
+        schema: field.schema,
+        root,
+      })}
+      value={text}
       placeholder={field.ui.placeholder}
       onChange={(event) => onChange(nullableText(field, event.target.value))}
     />
   );
 }
 
-export function JsonWidget({ value, onChange, id }: WidgetProps) {
+export function JsonWidget({ field, root, value, onChange, id, fieldKey }: WidgetProps) {
+  const privacy = usePrivacy();
   const [text, setText] = useState(() => JSON.stringify(value ?? {}, null, 2));
   const [error, setError] = useState<string | null>(null);
   return (
@@ -469,7 +526,10 @@ export function JsonWidget({ value, onChange, id }: WidgetProps) {
         id={id}
         spellCheck={false}
         rows={6}
-        className="font-mono text-xs"
+        {...privacy.inputProps(fieldKey ?? field.name, text, "font-mono text-xs", {
+          schema: field.schema,
+          root,
+        })}
         value={text}
         aria-invalid={error !== null}
         onChange={(event) => {
@@ -482,22 +542,31 @@ export function JsonWidget({ value, onChange, id }: WidgetProps) {
           }
         }}
       />
-      {error ? <span className="text-xs text-signal-ink">{error}</span> : null}
+      {error ? (
+        <span className="text-xs text-signal-ink">
+          <Private field="Error.detail">{error}</Private>
+        </span>
+      ) : null}
     </div>
   );
 }
 
 const KNOWN_MODELS = ["haiku", "sonnet", "opus"];
 
-export function ModelPickerWidget({ field, value, onChange, id }: WidgetProps) {
+export function ModelPickerWidget({ field, root, value, onChange, id, fieldKey }: WidgetProps) {
+  const privacy = usePrivacy();
   const listId = useId();
+  const text = asString(value);
   return (
     <div className="flex flex-col gap-1" data-widget="model-picker">
       <Input
         id={id}
         list={listId}
-        className="w-56"
-        value={asString(value)}
+        {...privacy.inputProps(fieldKey ?? field.name, text, "w-56", {
+          schema: field.schema,
+          root,
+        })}
+        value={text}
         placeholder={field.ui.placeholder ?? "CLI default"}
         onChange={(event) => onChange(nullableText(field, event.target.value))}
       />

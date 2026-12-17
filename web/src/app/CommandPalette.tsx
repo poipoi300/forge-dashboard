@@ -1,10 +1,11 @@
 // Ctrl/Cmd+K: jump to any project or page, or run any action. Actions that
 // need a project use the open project, or ask for one as a second step.
-import { ArrowRight, FolderGit2, Zap } from "lucide-react";
+import { ArrowRight, EyeOff, FolderGit2, Zap } from "lucide-react";
 import { useEffect, useMemo, useState } from "react";
 import { useLocation } from "wouter";
 import { type ActionDescriptor, asSchema, useDescriptors } from "@/api/descriptors";
 import { useServiceState } from "@/api/stream";
+import { Private, usePrivacy } from "@/components/Privacy";
 import {
   CommandDialog,
   CommandEmpty,
@@ -17,6 +18,7 @@ import {
 import { useActionRunner } from "@/schema/ActionButton";
 import { fields } from "@/schema/schema";
 import { PAGES } from "./pages";
+import { useScreenshotMode } from "./preferences";
 
 interface PaletteAction {
   service: string;
@@ -32,11 +34,14 @@ function projectFromLocation(location: string): string | null {
 
 export function CommandPalette() {
   const [open, setOpen] = useState(false);
+  const [query, setQuery] = useState("");
   const [choosingFor, setChoosingFor] = useState<PaletteAction | null>(null);
   const [location, navigate] = useLocation();
   const descriptors = useDescriptors();
   const projects = useServiceState("projects")?.projects ?? [];
   const run = useActionRunner();
+  const screenshot = useScreenshotMode();
+  const privacy = usePrivacy();
   const currentProject = projectFromLocation(location);
 
   useEffect(() => {
@@ -70,6 +75,7 @@ export function CommandPalette() {
   const close = () => {
     setOpen(false);
     setChoosingFor(null);
+    setQuery("");
   };
   const start = (action: PaletteAction, projectId: string | null) => {
     close();
@@ -89,6 +95,9 @@ export function CommandPalette() {
       className="sm:max-w-xl"
     >
       <CommandInput
+        value={query}
+        onValueChange={setQuery}
+        {...privacy.inputProps("Search.query", query)}
         placeholder={
           choosingFor
             ? `${choosingFor.descriptor.title}: which project?`
@@ -106,8 +115,12 @@ export function CommandPalette() {
                 onSelect={() => start(choosingFor, project.id)}
               >
                 <FolderGit2 />
-                {project.name}
-                <code className="font-mono text-2xs text-ink-3">{project.id}</code>
+                <Private field="ProjectSummary.name" fallback="Project">
+                  {project.name}
+                </Private>
+                <code className="font-mono text-2xs text-ink-3">
+                  <Private field="ProjectSummary.id">{project.id}</Private>
+                </code>
               </CommandItem>
             ))}
           </CommandGroup>
@@ -124,9 +137,17 @@ export function CommandPalette() {
                   }}
                 >
                   <FolderGit2 />
-                  <span className="truncate">{project.name}</span>
-                  <code className="shrink-0 font-mono text-2xs text-ink-3">{project.id}</code>
-                  <span className="truncate text-xs text-ink-3">{project.summary}</span>
+                  <span className="truncate">
+                    <Private field="ProjectSummary.name" fallback="Project">
+                      {project.name}
+                    </Private>
+                  </span>
+                  <code className="shrink-0 font-mono text-2xs text-ink-3">
+                    <Private field="ProjectSummary.id">{project.id}</Private>
+                  </code>
+                  <span className="truncate text-xs text-ink-3">
+                    <Private field="ProjectSummary.summary">{project.summary}</Private>
+                  </span>
                 </CommandItem>
               ))}
             </CommandGroup>
@@ -148,10 +169,27 @@ export function CommandPalette() {
             <CommandGroup
               heading={
                 currentProject
-                  ? `Actions (on ${currentProject} where they take a project)`
+                  ? privacy.label(
+                      "ProjectSummary.id",
+                      `Actions (on ${currentProject} where they take a project)`,
+                      "Actions (on current project where they take a project)",
+                    )
                   : "Actions"
               }
             >
+              <CommandItem
+                value="action dashboard screenshot mode blur privacy toggle"
+                onSelect={() => {
+                  screenshot.toggle();
+                  close();
+                }}
+              >
+                <EyeOff />
+                <span className="truncate">
+                  {screenshot.active ? "Turn off screenshot mode" : "Turn on screenshot mode"}
+                </span>
+                <span className="truncate text-xs text-ink-3">Dashboard</span>
+              </CommandItem>
               {actions.map((action) => (
                 <CommandItem
                   key={`${action.service}.${action.descriptor.id}`}

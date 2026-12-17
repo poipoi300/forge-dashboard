@@ -126,3 +126,19 @@ async def test_serving_tells_the_cli_only_where_to_reach_it_and_forgets_it_on_ex
         await asyncio.gather(serving, return_exceptions=True)
 
     assert not paths.server_file.exists()
+
+
+def test_invalid_host_config_exits_cleanly_without_removing_existing_server_file(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from forge_dashboard.core.host_config import RESERVED_PORTS_ENV
+
+    paths = DataPaths.default()
+    paths.root.mkdir(parents=True, exist_ok=True)
+    paths.server_file.write_text(json.dumps({"url": "http://127.0.0.1:8760"}), encoding="utf-8")
+    monkeypatch.setenv(RESERVED_PORTS_ENV, "not-a-port")
+
+    with pytest.raises(SystemExit, match=f"^error: {RESERVED_PORTS_ENV}:"):
+        server.main(["--port", "8760", "--no-static"])
+
+    assert paths.server_file.is_file()

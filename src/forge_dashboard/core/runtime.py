@@ -15,6 +15,7 @@ from pydantic import BaseModel, JsonValue, ValidationError
 
 from forge_dashboard.core.db import Database
 from forge_dashboard.core.events import Event, EventBus, EventEnvelope
+from forge_dashboard.core.host_config import HostConfig, load_host_config
 from forge_dashboard.core.paths import DataPaths
 from forge_dashboard.core.service import ActionError, BoundAction, Service
 from forge_dashboard.write_broker import WriteBroker
@@ -107,8 +108,10 @@ class StateHub:
 class Runtime:
     """What every service shares. Created once per process."""
 
-    def __init__(self, paths: DataPaths) -> None:
+    def __init__(self, paths: DataPaths, *, host_config: HostConfig | None = None) -> None:
         self.paths = paths
+        self._host_config_override = host_config
+        self._host_config: HostConfig | None = host_config
         self._db: Database | None = None
         self.bus = EventBus()
         self.states = StateHub()
@@ -119,13 +122,21 @@ class Runtime:
         self.writes = WriteBroker(self)
 
     @property
+    def host_config(self) -> HostConfig:
+        if self._host_config is None:
+            raise RuntimeError("host config is loaded at startup; it is not available yet")
+        return self._host_config
+
+    @property
     def db(self) -> Database:
         if self._db is None:
             raise RuntimeError("the database is opened at startup; it is not available yet")
         return self._db
 
     async def open(self) -> None:
-        """Create the data dir and open the database."""
+        """Load host-local configuration, create the data dir, and open the database."""
+        if self._host_config_override is None:
+            self._host_config = load_host_config(self.paths)
         self.paths.ensure()
         self._db = await Database.open(self.paths.database)
 

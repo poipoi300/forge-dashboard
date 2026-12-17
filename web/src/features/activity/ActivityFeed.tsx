@@ -5,6 +5,7 @@ import { useEffect, useState } from "react";
 import { Link } from "wouter";
 import { call, type Schemas } from "@/api/client";
 import { onEvent } from "@/api/stream";
+import { Private } from "@/components/Privacy";
 import { EmptyState, ErrorState, LoadingRows } from "@/components/states";
 import { StatusMark } from "@/components/status";
 import { Button } from "@/components/ui/button";
@@ -149,7 +150,7 @@ export function ActivityFeed({
                         tone={SEVERITY_TONE[entry.severity] ?? "neutral"}
                         strong={entry.severity === "error"}
                       >
-                        {entry.title}
+                        <Private field="ActivityEntry.title">{entry.title}</Private>
                       </StatusMark>
                       <span className="text-2xs text-ink-3">
                         {entry.service}
@@ -157,7 +158,9 @@ export function ActivityFeed({
                           <>
                             {" · "}
                             <Link href={`/p/${entry.project_id}`} className="hover:underline">
-                              {entry.project_id}
+                              <Private field="ActivityEntry.project_id" fallback="Project">
+                                {entry.project_id}
+                              </Private>
                             </Link>
                           </>
                         ) : null}

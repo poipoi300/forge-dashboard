@@ -33,6 +33,7 @@ from typing import TYPE_CHECKING, Any, Literal, Protocol, TextIO
 import httpx
 from pydantic import BaseModel, JsonValue, TypeAdapter, ValidationError
 
+from forge_dashboard.core.host_config import HostConfigError
 from forge_dashboard.core.paths import DataPaths
 from forge_dashboard.core.service import ActionError, JobRef
 from forge_dashboard.domain.summary import (
@@ -524,6 +525,9 @@ def main(argv: Sequence[str] | None = None) -> int:
     except CliError as error:
         print(f"error: {error}", file=sys.stderr)
         return error.exit_code
+    except HostConfigError as error:
+        print(f"error: {error}", file=sys.stderr)
+        return EXIT_FAILED
 
 
 if __name__ == "__main__":

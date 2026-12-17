@@ -250,6 +250,37 @@
   .condensed {
     font-stretch: 84%;
   }
+  /*
+   * Screenshot mode: blur identifying text in place so layout and wrapping
+   * stay intact while characters become illegible at every type scale.
+   */
+  .screenshot-blur {
+    filter: blur(clamp(5.5px, 0.42em, 12px));
+    user-select: none;
+    -webkit-user-select: none;
+  }
+}
+
+/* Unlayered so input text blur outranks Tailwind text utilities without !important. */
+.screenshot-blur-input {
+  color: transparent;
+  text-shadow: 0 0 0.65em var(--screenshot-blur-ink, var(--ink));
+  caret-color: transparent;
+}
+
+.screenshot-blur-input::selection {
+  color: transparent;
+  background: transparent;
+}
+
+.bg-board .screenshot-blur-input {
+  --screenshot-blur-ink: var(--board-ink);
+}
+
+.diff-board [data-blurred="true"] .diff-code {
+  filter: blur(clamp(5.5px, 0.42em, 12px));
+  user-select: none;
+  -webkit-user-select: none;
 }
 
 /* Markdown from READMEs, issues, notes, and transcripts: the interface's own type, not an article's. */

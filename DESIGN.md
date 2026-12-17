@@ -324,3 +324,39 @@ ANSI colours preserved, a filter, copy as plain text, and follow-the-tail.
   is code-led and ships no rasters.
 - **Don't** let a layout scroll sideways on a phone; give grids a shrinkable
   base column.
+
+## Screenshot Mode and Review Captures
+
+The dashboard ships a built-in screenshot mode so design reviews, issue reports,
+and committed reference captures can show real layout density without revealing
+names, paths, accounts, branches, or machine details.
+
+- **How to turn it on:**
+  1. **Settings -> Screenshot mode** (persists in `localStorage`).
+  2. **Command palette (`Ctrl+K`) -> Turn on/off screenshot mode**.
+  3. **URL query flag `?screenshot=1`** on any route (session-only; does not
+     persist to `localStorage`, survives in-app navigation, and is stripped if
+     toggled off).
+- **Visual treatment:** Identifying text stays in place and is optically blurred
+  (`.screenshot-blur` on text, `.screenshot-blur-input` on text controls so 1px
+  hairline borders and focus rings remain crisp, `.diff-code` only inside diffs
+  so gutters remain sharp). Structural labels, counts, statuses, charts, and
+  timings stay readable. While active, a board-amber `Screenshot mode` pill
+  (`EyeOff` + word) sits in the departures strip on desktop and the mobile top
+  bar on `<md`, and clicking it turns screenshot mode off.
+- **Fail-closed registry:** `web/src/lib/privacy.ts` is the single registry of
+  public structural fields. Unregistered API string fields default to blurred.
+- **Capturing review screenshots (`.impeccable/review/final/`):**
+  1. Never capture against a live dashboard instance, real machine inventory,
+     local git activity, or GitHub credentials.
+  2. Build the frontend (`bun run --cwd web build`) and serve `web/dist` with an
+     ephemeral mock server backed by `web/test/fixtures/services.json` and 100%
+     synthetic fixtures (synthetic project names, `/synth-home/...` paths,
+     `*.invalid` domains, and a frozen clock).
+  3. Run headless Playwright in a private, isolated browser context (throwaway
+     `XDG_RUNTIME_DIR`, unset host display sockets) with `?screenshot=1` across
+     `1920x1080` (light and dark), `2560x1440` (verifying the `2200px` 18px
+     scale), and `390x844` mobile.
+  4. Inspect every exported PNG before committing to confirm zero real names or
+     paths, zero unblurred identifying fixture strings, crisp borders/gutters,
+     and file sizes under the pre-commit large-file limit (500 KB).

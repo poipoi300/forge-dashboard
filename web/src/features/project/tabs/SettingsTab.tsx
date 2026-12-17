@@ -4,6 +4,7 @@ import { Pencil } from "lucide-react";
 import { asSchema, useActionDescriptor } from "@/api/descriptors";
 import { useServiceState } from "@/api/stream";
 import { Section } from "@/components/states";
+import { fieldKeyFor } from "@/lib/privacy";
 import { ActionButton } from "@/schema/ActionButton";
 import { SchemaView } from "@/schema/SchemaView";
 import { resolve } from "@/schema/schema";
@@ -37,7 +38,12 @@ function SettingRow({
       </div>
       <div className="min-w-0">
         {root && raw ? (
-          <SchemaView schema={resolve(raw, root).schema} root={root} value={value} />
+          <SchemaView
+            schema={resolve(raw, root).schema}
+            root={root}
+            value={value}
+            fieldKey={fieldKeyFor(root, field)}
+          />
         ) : null}
       </div>
       <ActionButton

@@ -7,6 +7,7 @@ import { useAction } from "@/api/query";
 import { useServiceState } from "@/api/stream";
 import { DiffView } from "@/components/DiffView";
 import { PathText, RelativeTime } from "@/components/data";
+import { Private, usePrivacy } from "@/components/Privacy";
 import { EmptyState, QueryState, Section } from "@/components/states";
 import { Chip, StatusMark } from "@/components/status";
 import { cn } from "@/lib/utils";
@@ -23,7 +24,13 @@ function DiffPanel({ projectId, target }: { projectId: string; target: DiffTarge
   );
   return (
     <div className="flex flex-col gap-2">
-      <p className="text-xs text-ink-3">{target.title}</p>
+      <p className="text-xs text-ink-3">
+        {target.path || target.commit ? (
+          <Private field="Diff.path">{target.title}</Private>
+        ) : (
+          target.title
+        )}
+      </p>
       <QueryState query={diff} rows={8}>
         {(data) => <DiffView diff={data.diff} />}
       </QueryState>
@@ -43,6 +50,7 @@ const KIND_TONE: Record<string, "good" | "bad" | "warn" | "info" | "neutral"> = 
 };
 
 function Releases({ projectId }: { projectId: string }) {
+  const privacy = usePrivacy();
   const releases = useAction(
     "/api/services/github/actions/releases",
     { project_id: projectId },
@@ -53,23 +61,28 @@ function Releases({ projectId }: { projectId: string }) {
       {(data) =>
         data.releases.length ? (
           <ul className="flex flex-col gap-0.5 border-t border-rule pt-2">
-            {data.releases.slice(0, 8).map((release) => (
-              <li key={release.id} className="flex justify-between gap-2 text-xs">
-                <a
-                  href={release.html_url}
-                  target="_blank"
-                  rel="noreferrer"
-                  className="truncate hover:underline"
-                >
-                  {release.name || release.tag}
-                  {release.prerelease ? <span className="text-ink-3"> · pre-release</span> : null}
-                  {release.draft ? <span className="text-ink-3"> · draft</span> : null}
-                </a>
-                <span className="shrink-0 text-2xs text-ink-3">
-                  <RelativeTime at={release.published_at} />
-                </span>
-              </li>
-            ))}
+            {data.releases.slice(0, 8).map((release) => {
+              const safeUrl = privacy.href("GitHubRelease.html_url", release.html_url);
+              return (
+                <li key={release.id} className="flex justify-between gap-2 text-xs">
+                  <a
+                    href={safeUrl}
+                    target={safeUrl ? "_blank" : undefined}
+                    rel={safeUrl ? "noreferrer" : undefined}
+                    className="truncate hover:underline"
+                  >
+                    <Private field="GitHubRelease.name" fallback="Release">
+                      {release.name || release.tag}
+                    </Private>
+                    {release.prerelease ? <span className="text-ink-3"> · pre-release</span> : null}
+                    {release.draft ? <span className="text-ink-3"> · draft</span> : null}
+                  </a>
+                  <span className="shrink-0 text-2xs text-ink-3">
+                    <RelativeTime at={release.published_at} />
+                  </span>
+                </li>
+              );
+            })}
           </ul>
         ) : (
           <p className="text-xs text-ink-3">No GitHub releases.</p>
@@ -119,8 +132,20 @@ export function GitTab({ project }: TabProps) {
       <div className="flex flex-wrap items-center justify-between gap-3 rounded-md border border-rule bg-surface px-3 py-2">
         <div className="flex flex-wrap items-center gap-x-4 gap-y-1 text-sm">
           <span>
-            on <code className="font-mono text-xs font-semibold">{repo?.branch ?? "detached"}</code>
-            {repo?.upstream ? <span className="text-ink-3"> tracking {repo.upstream}</span> : null}
+            on{" "}
+            <code className="font-mono text-xs font-semibold">
+              {repo?.branch ? (
+                <Private field="RepoState.branch">{repo.branch}</Private>
+              ) : (
+                "detached"
+              )}
+            </code>
+            {repo?.upstream ? (
+              <span className="text-ink-3">
+                {" "}
+                tracking <Private field="RepoState.upstream">{repo.upstream}</Private>
+              </span>
+            ) : null}
           </span>
           {repo?.ahead ? (
             <span className="figures inline-flex items-center gap-0.5 text-xs">
@@ -135,7 +160,11 @@ export function GitTab({ project }: TabProps) {
             </span>
           ) : null}
           <span className="figures text-xs text-ink-3">{repo?.dirty ?? 0} changed files</span>
-          {repo?.error ? <StatusMark tone="bad">{repo.error}</StatusMark> : null}
+          {repo?.error ? (
+            <StatusMark tone="bad">
+              <Private field="RepoState.error">{repo.error}</Private>
+            </StatusMark>
+          ) : null}
         </div>
         <div className="flex flex-wrap gap-1.5">
           <ActionButton
@@ -214,7 +243,11 @@ export function GitTab({ project }: TabProps) {
                           target?.path === file.path && "bg-select",
                         )}
                       >
-                        <span className="truncate font-mono text-2xs">{file.path}</span>
+                        <span className="truncate font-mono text-2xs">
+                          <Private field="FileChange.path" fallback="Changed file">
+                            {file.path}
+                          </Private>
+                        </span>
                         <span className="flex shrink-0 items-center gap-1">
                           {file.staged ? <Chip>staged</Chip> : null}
                           <StatusMark tone={KIND_TONE[file.kind] ?? "neutral"}>
@@ -259,11 +292,18 @@ export function GitTab({ project }: TabProps) {
                       }
                       className="grid w-full grid-cols-[4.5rem_minmax(0,1fr)_auto] items-baseline gap-2 py-1 text-left hover:bg-hover"
                     >
-                      <code className="font-mono text-2xs text-ink-3">{commit.short_sha}</code>
+                      <code className="font-mono text-2xs text-ink-3">
+                        <Private field="CommitInfo.short_sha">{commit.short_sha}</Private>
+                      </code>
                       <span className="min-w-0">
-                        <span className="block truncate text-sm">{commit.subject}</span>
+                        <span className="block truncate text-sm">
+                          <Private field="CommitInfo.subject" fallback="Commit">
+                            {commit.subject}
+                          </Private>
+                        </span>
                         <span className="block truncate text-2xs text-ink-3">
-                          {commit.author} · <RelativeTime at={commit.committed_at} />
+                          <Private field="CommitInfo.author">{commit.author}</Private> ·{" "}
+                          <RelativeTime at={commit.committed_at} />
                         </span>
                       </span>
                       <span className="figures text-2xs whitespace-nowrap">
@@ -290,10 +330,11 @@ export function GitTab({ project }: TabProps) {
                     <span className="min-w-0">
                       <code className={cn("font-mono text-xs", branch.current && "font-semibold")}>
                         {branch.current ? "● " : ""}
-                        {branch.name}
+                        <Private field="BranchInfo.name">{branch.name}</Private>
                       </code>
                       <span className="block truncate text-2xs text-ink-3">
-                        {branch.subject} · <RelativeTime at={branch.committed_at} />
+                        <Private field="BranchInfo.subject">{branch.subject}</Private> ·{" "}
+                        <RelativeTime at={branch.committed_at} />
                       </span>
                     </span>
                     <span className="figures text-2xs text-ink-2">
@@ -320,9 +361,15 @@ export function GitTab({ project }: TabProps) {
               <ul className="flex flex-col gap-1.5">
                 {data.worktrees.map((worktree) => (
                   <li key={worktree.path} className="flex flex-col">
-                    <PathText path={worktree.path} />
+                    <PathText path={worktree.path} field="WorktreeInfo.path" />
                     <span className="text-2xs text-ink-3">
-                      {worktree.branch ?? (worktree.detached ? "detached" : "")}
+                      {worktree.branch ? (
+                        <Private field="WorktreeInfo.branch">{worktree.branch}</Private>
+                      ) : worktree.detached ? (
+                        "detached"
+                      ) : (
+                        ""
+                      )}
                       {worktree.dashboard_owned ? " · dashboard run" : ""}
                       {worktree.locked ? " · locked" : ""}
                       {worktree.prunable ? " · prunable" : ""}
@@ -340,8 +387,10 @@ export function GitTab({ project }: TabProps) {
                 <ul className="flex flex-col gap-1">
                   {data.stashes.map((stash) => (
                     <li key={stash.name} className="text-xs">
-                      <code className="font-mono text-2xs text-ink-3">{stash.name}</code>{" "}
-                      {stash.message}
+                      <code className="font-mono text-2xs text-ink-3">
+                        <Private field="StashInfo.name">{stash.name}</Private>
+                      </code>{" "}
+                      <Private field="StashInfo.message">{stash.message}</Private>
                       <span className="text-2xs text-ink-3">
                         {" "}
                         · <RelativeTime at={stash.created_at} />
@@ -368,9 +417,12 @@ export function GitTab({ project }: TabProps) {
                   <ul className="flex flex-col gap-0.5">
                     {data.tags.slice(0, 12).map((tag) => (
                       <li key={tag.name} className="flex justify-between gap-2 text-xs">
-                        <code className="font-mono">{tag.name}</code>
+                        <code className="font-mono">
+                          <Private field="TagInfo.name">{tag.name}</Private>
+                        </code>
                         <span className="text-2xs text-ink-3">
-                          {tag.short_sha} · <RelativeTime at={tag.created_at} />
+                          <Private field="TagInfo.short_sha">{tag.short_sha}</Private> ·{" "}
+                          <RelativeTime at={tag.created_at} />
                         </span>
                       </li>
                     ))}

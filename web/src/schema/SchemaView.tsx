@@ -3,9 +3,11 @@ import { Check, Minus } from "lucide-react";
 import type { ReactNode } from "react";
 import { Meter, PathText, RelativeTime } from "@/components/data";
 import { Markdown } from "@/components/Markdown";
+import { Private, usePrivacy } from "@/components/Privacy";
 import { Chip, StatusMark, TONE_TEXT } from "@/components/status";
 import { Tooltip, TooltipContent, TooltipTrigger } from "@/components/ui/tooltip";
 import { bytes, count, percent } from "@/lib/format";
+import { fieldKeyFor, type PrivacyField } from "@/lib/privacy";
 import { duration } from "@/lib/time";
 import { cn } from "@/lib/utils";
 import {
@@ -27,6 +29,8 @@ export interface ViewProps {
   value: unknown;
   /** Dense rendering for cards and table cells: inline objects, short labels. */
   dense?: boolean;
+  /** Canonical privacy key (`Model.field`) for fail-closed screenshot-mode classification. */
+  fieldKey?: PrivacyField;
 }
 
 const EMPTY = <span className="text-ink-3">—</span>;
@@ -35,11 +39,23 @@ function isRecord(value: unknown): value is Record<string, unknown> {
   return typeof value === "object" && value !== null && !Array.isArray(value);
 }
 
-function Badge({ schema, value }: { schema: JsonSchema; value: unknown }) {
+function Badge({
+  schema,
+  root,
+  value,
+  fieldKey,
+}: {
+  schema: JsonSchema;
+  root: JsonSchema;
+  value: unknown;
+  fieldKey?: PrivacyField;
+}) {
   const tone: Tone = toneFor(schema, value) ?? "neutral";
   return (
     <StatusMark tone={tone} strong={tone === "bad"}>
-      {enumLabel(schema, value)}
+      <Private field={fieldKey ?? "SchemaView.badge"} schema={schema} root={root} value={value}>
+        {enumLabel(schema, value)}
+      </Private>
     </StatusMark>
   );
 }
@@ -49,14 +65,16 @@ function ObjectBadge({
   schema,
   root,
   value,
+  fieldKey,
 }: {
   schema: JsonSchema;
   root: JsonSchema;
   value: Record<string, unknown>;
+  fieldKey?: PrivacyField;
 }) {
   const all = fields(schema, root);
   const level = all.find((field) => field.name === "level");
-  if (!level) return <InlineObject schema={schema} root={root} value={value} />;
+  if (!level) return <InlineObject schema={schema} root={root} value={value} fieldKey={fieldKey} />;
   const rest = all.filter((field) => field.name !== "level" && !field.ui.hidden);
   return (
     <Tooltip>
@@ -65,7 +83,12 @@ function ObjectBadge({
           type="button"
           className="-my-1 inline-flex rounded-sm py-1 text-left focus-visible:outline-2"
         >
-          <Badge schema={level.schema} value={value.level} />
+          <Badge
+            schema={level.schema}
+            root={root}
+            value={value.level}
+            fieldKey={fieldKeyFor(schema, level.name, fieldKey)}
+          />
         </button>
       </TooltipTrigger>
       <TooltipContent side="bottom" align="start" className="max-w-sm">
@@ -76,6 +99,7 @@ function ObjectBadge({
               schema={field.schema}
               root={root}
               value={value[field.name]}
+              fieldKey={fieldKeyFor(schema, field.name, fieldKey)}
             />
           ))}
         </div>
@@ -85,24 +109,48 @@ function ObjectBadge({
 }
 
 /** An object rendered as a progress meter from `done`/`total`, captioned by `caption`. */
-function ObjectProgress({ value }: { value: Record<string, unknown> }) {
+function ObjectProgress({
+  schema,
+  root,
+  value,
+  fieldKey,
+}: {
+  schema: JsonSchema;
+  root: JsonSchema;
+  value: Record<string, unknown>;
+  fieldKey?: PrivacyField;
+}) {
   const done = Number(value.done ?? 0);
   const total = Number(value.total ?? 0);
   const caption = typeof value.caption === "string" ? value.caption : `${done}/${total}`;
   const detail = typeof value.detail === "string" ? value.detail : "";
   const ratio = total ? done / total : 0;
+  const captionKey = fieldKeyFor(schema, "caption", fieldKey);
+  const detailKey = fieldKeyFor(schema, "detail", fieldKey);
+  const captionSchema = schema.properties?.caption;
+  const detailSchema = schema.properties?.detail;
   return (
     <div className="flex min-w-24 flex-col gap-1">
       <div className="flex items-baseline justify-between gap-2">
         <span className="figures text-sm font-semibold">{percent(ratio * 100)}</span>
-        <span className="figures truncate text-2xs text-ink-3">{caption}</span>
+        <span className="figures truncate text-2xs text-ink-3">
+          <Private field={captionKey} schema={captionSchema} root={root} value={caption}>
+            {caption}
+          </Private>
+        </span>
       </div>
       <Meter
         value={ratio}
         tone={ratio >= 1 ? "good" : "info"}
         label={`Progress ${percent(ratio * 100)}`}
       />
-      {detail ? <span className="truncate text-2xs text-ink-2">{detail}</span> : null}
+      {detail ? (
+        <span className="truncate text-2xs text-ink-2">
+          <Private field={detailKey} schema={detailSchema} root={root} value={detail}>
+            {detail}
+          </Private>
+        </span>
+      ) : null}
     </div>
   );
 }
@@ -115,10 +163,12 @@ function InlineObject({
   schema,
   root,
   value,
+  fieldKey,
 }: {
   schema: JsonSchema;
   root: JsonSchema;
   value: Record<string, unknown>;
+  fieldKey?: PrivacyField;
 }) {
   const all = fields(schema, root);
   const columns = hints(schema).columns;
@@ -152,7 +202,13 @@ function InlineObject({
             {labelOf(field.name, field.schema, true) ? (
               <span className="text-2xs text-ink-3">{labelOf(field.name, field.schema, true)}</span>
             ) : null}
-            <SchemaView schema={field.schema} root={root} value={value[field.name]} dense />
+            <SchemaView
+              schema={field.schema}
+              root={root}
+              value={value[field.name]}
+              dense
+              fieldKey={fieldKeyFor(schema, field.name, fieldKey)}
+            />
           </span>
         ),
       )}
@@ -164,10 +220,12 @@ function DefinitionList({
   schema,
   root,
   value,
+  fieldKey,
 }: {
   schema: JsonSchema;
   root: JsonSchema;
   value: Record<string, unknown>;
+  fieldKey?: PrivacyField;
 }) {
   const shown = fields(schema, root).filter((field) => !field.ui.hidden);
   return (
@@ -176,7 +234,12 @@ function DefinitionList({
         <div key={field.name} className="contents">
           <dt className="text-xs text-ink-3">{labelOf(field.name, field.schema)}</dt>
           <dd className="min-w-0 text-sm">
-            <SchemaView schema={field.schema} root={root} value={value[field.name]} />
+            <SchemaView
+              schema={field.schema}
+              root={root}
+              value={value[field.name]}
+              fieldKey={fieldKeyFor(schema, field.name, fieldKey)}
+            />
           </dd>
         </div>
       ))}
@@ -191,6 +254,7 @@ export function SchemaTable({
   columns,
   empty = "Nothing here yet.",
   onRow,
+  fieldKey,
 }: {
   schema: JsonSchema;
   root: JsonSchema;
@@ -198,6 +262,7 @@ export function SchemaTable({
   columns?: string[];
   empty?: ReactNode;
   onRow?: (row: Record<string, unknown>, index: number) => void;
+  fieldKey?: PrivacyField;
 }) {
   const all = fields(schema, root);
   const chosen = (
@@ -242,6 +307,7 @@ export function SchemaTable({
                       root={root}
                       value={record[field.name]}
                       dense
+                      fieldKey={fieldKeyFor(schema, field.name, fieldKey)}
                     />
                   </td>
                 ))}
@@ -254,12 +320,14 @@ export function SchemaTable({
   );
 }
 
-export function SchemaView({ schema: raw, root, value, dense = false }: ViewProps) {
+export function SchemaView({ schema: raw, root, value, dense = false, fieldKey }: ViewProps) {
+  const privacy = usePrivacy();
   const { schema } = resolve(raw, root);
   const ui = hints(schema);
   if (value === null || value === undefined) {
     return ui.format === "relative-time" ? <RelativeTime at={null} /> : EMPTY;
   }
+  const key: PrivacyField = fieldKey ?? schema.title ?? "SchemaView.value";
   const kind = kindOf(schema, root);
   switch (ui.format) {
     case "relative-time":
@@ -267,12 +335,26 @@ export function SchemaView({ schema: raw, root, value, dense = false }: ViewProp
     case "duration":
       return (
         <span className="figures">
-          {typeof value === "number" ? duration(value) : String(value)}
+          {typeof value === "number" ? (
+            duration(value)
+          ) : (
+            <Private field={key} schema={schema} root={root} value={value}>
+              {String(value)}
+            </Private>
+          )}
         </span>
       );
     case "bytes":
       return (
-        <span className="figures">{typeof value === "number" ? bytes(value) : String(value)}</span>
+        <span className="figures">
+          {typeof value === "number" ? (
+            bytes(value)
+          ) : (
+            <Private field={key} schema={schema} root={root} value={value}>
+              {String(value)}
+            </Private>
+          )}
+        </span>
       );
     case "percent":
       return (
@@ -281,7 +363,8 @@ export function SchemaView({ schema: raw, root, value, dense = false }: ViewProp
         </span>
       );
     case "progress":
-      if (isRecord(value)) return <ObjectProgress value={value} />;
+      if (isRecord(value))
+        return <ObjectProgress schema={schema} root={root} value={value} fieldKey={key} />;
       if (typeof value === "number") {
         const ratio = value > 1 ? value / 100 : value;
         return (
@@ -290,25 +373,35 @@ export function SchemaView({ schema: raw, root, value, dense = false }: ViewProp
       }
       return EMPTY;
     case "badge":
-      if (isRecord(value)) return <ObjectBadge schema={schema} root={root} value={value} />;
-      return <Badge schema={schema} value={value} />;
+      if (isRecord(value))
+        return <ObjectBadge schema={schema} root={root} value={value} fieldKey={key} />;
+      return <Badge schema={schema} root={root} value={value} fieldKey={key} />;
     case "code":
-      return <code className="break-all font-mono text-xs text-ink-2">{String(value)}</code>;
+      return (
+        <code className="break-all font-mono text-xs text-ink-2">
+          <Private field={key} schema={schema} root={root} value={value}>
+            {String(value)}
+          </Private>
+        </code>
+      );
     case "url": {
       const url = String(value);
+      const safeHref = privacy.href(key, url, { schema, root, value });
       return (
         <a
-          href={url}
-          target="_blank"
-          rel="noreferrer"
+          href={safeHref}
+          target={safeHref ? "_blank" : undefined}
+          rel={safeHref ? "noreferrer" : undefined}
           className="truncate text-info-ink underline-offset-2 hover:underline"
         >
-          {url.replace(/^https?:\/\//, "").replace(/\/$/, "")}
+          <Private field={key} schema={schema} root={root} value={value} fallback="Link">
+            {url.replace(/^https?:\/\//, "").replace(/\/$/, "")}
+          </Private>
         </a>
       );
     }
     case "path":
-      return <PathText path={String(value)} />;
+      return <PathText path={String(value)} field={key} />;
     case "chip": {
       // A marker someone set (a lifecycle status), not a measurement: neutral unless it asks for help.
       const tone = toneFor(schema, value);
@@ -319,15 +412,21 @@ export function SchemaView({ schema: raw, root, value, dense = false }: ViewProp
             tone === "warn" && "border-amber/50 text-amber-ink",
           )}
         >
-          {enumLabel(schema, value)}
+          <Private field={key} schema={schema} root={root} value={value}>
+            {enumLabel(schema, value)}
+          </Private>
         </Chip>
       );
     }
     case "markdown":
       return dense ? (
-        <span className="truncate">{String(value)}</span>
+        <span className="truncate">
+          <Private field={key} schema={schema} root={root} value={value}>
+            {String(value)}
+          </Private>
+        </span>
       ) : (
-        <Markdown>{String(value)}</Markdown>
+        <Markdown field={key}>{String(value)}</Markdown>
       );
   }
   if (kind === "boolean") {
@@ -343,12 +442,26 @@ export function SchemaView({ schema: raw, root, value, dense = false }: ViewProp
       </span>
     );
   }
-  if (kind === "enum") return <span>{enumLabel(schema, value)}</span>;
+  if (kind === "enum") {
+    return (
+      <span>
+        <Private field={key} schema={schema} root={root} value={value}>
+          {enumLabel(schema, value)}
+        </Private>
+      </span>
+    );
+  }
   if (kind === "integer" || kind === "number") {
     const unit = ui.unit ? <span className="ml-0.5 text-2xs text-ink-3">{ui.unit}</span> : null;
     return (
       <span className="figures">
-        {typeof value === "number" ? count(value) : String(value)}
+        {typeof value === "number" ? (
+          count(value)
+        ) : (
+          <Private field={key} schema={schema} root={root} value={value}>
+            {String(value)}
+          </Private>
+        )}
         {unit}
       </span>
     );
@@ -380,6 +493,7 @@ export function SchemaView({ schema: raw, root, value, dense = false }: ViewProp
                       root={root}
                       value={record[column.name]}
                       dense
+                      fieldKey={fieldKeyFor(items, column.name, key)}
                     />
                   ))}
                 </span>
@@ -388,7 +502,15 @@ export function SchemaView({ schema: raw, root, value, dense = false }: ViewProp
           </span>
         );
       }
-      return <SchemaTable schema={items} root={root} rows={value} columns={ui.columns} />;
+      return (
+        <SchemaTable
+          schema={items}
+          root={root}
+          rows={value}
+          columns={ui.columns}
+          fieldKey={items.title ?? key}
+        />
+      );
     }
     if (!value.length) return EMPTY;
     return (
@@ -399,7 +521,7 @@ export function SchemaView({ schema: raw, root, value, dense = false }: ViewProp
             key={index}
             className="rounded-sm border border-rule px-1.5 text-2xs leading-[1.125rem] text-ink-2"
           >
-            <SchemaView schema={items} root={root} value={item} dense />
+            <SchemaView schema={items} root={root} value={item} dense fieldKey={key} />
           </span>
         ))}
       </span>
@@ -411,9 +533,9 @@ export function SchemaView({ schema: raw, root, value, dense = false }: ViewProp
     const shown =
       union?.variants.find((variant) => variant.tag === value[union.property])?.schema ?? schema;
     return dense ? (
-      <InlineObject schema={shown} root={root} value={value} />
+      <InlineObject schema={shown} root={root} value={value} fieldKey={key} />
     ) : (
-      <DefinitionList schema={shown} root={root} value={value} />
+      <DefinitionList schema={shown} root={root} value={value} fieldKey={key} />
     );
   }
   if (kind === "map" && isRecord(value)) {
@@ -421,14 +543,24 @@ export function SchemaView({ schema: raw, root, value, dense = false }: ViewProp
     if (!entries.length) return EMPTY;
     return (
       <span className="inline-flex flex-col gap-0.5">
-        {entries.map(([key, item]) => (
-          <span key={key} className="text-xs">
-            <span className="text-ink-3">{key}</span>{" "}
-            <code className="font-mono">{JSON.stringify(item)}</code>
+        {entries.map(([mapKey, item]) => (
+          <span key={mapKey} className="text-xs">
+            <span className="text-ink-3">
+              <Private field={key}>{mapKey}</Private>
+            </span>{" "}
+            <code className="font-mono">
+              <Private field={key}>{JSON.stringify(item)}</Private>
+            </code>
           </span>
         ))}
       </span>
     );
   }
-  return <span className={cn(dense && "truncate")}>{String(value)}</span>;
+  return (
+    <span className={cn(dense && "truncate")}>
+      <Private field={key} schema={schema} root={root} value={value}>
+        {String(value)}
+      </Private>
+    </span>
+  );
 }
