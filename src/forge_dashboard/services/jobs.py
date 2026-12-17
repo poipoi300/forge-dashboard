@@ -646,6 +646,14 @@ class JobsService(Service[JobsConfig, JobsState]):
             raise ActionError("the job is already finishing", status=409)
         job.task.cancel()
         await asyncio.wait([job.task])
+        if self._jobs.get(request.job_id) is job:
+            # Cancelled before its first step, the task never entered `_execute`, which records every other ending.
+            try:
+                job.finishing = True
+                await self._finish(job, JobOutcome(status=JobStatus.CANCELLED, summary="cancelled"), None)
+            finally:
+                self._jobs.pop(request.job_id, None)
+                job.finished.set()
         return Done(message="cancelled")
 
     @action(title="Job history", query=True)

@@ -128,6 +128,19 @@ async def test_cancel_stops_a_running_job_and_its_process(started_runtime: Runti
         await jobs.cancel(JobIdInput(job_id=ref.job_id))
 
 
+async def test_a_job_cancelled_before_its_first_step_still_ends_cancelled(started_runtime: Runtime) -> None:
+    jobs = _jobs(started_runtime)
+
+    async def work(_context: JobContext) -> JobOutcome:
+        raise AssertionError("a job cancelled before it starts must not run")
+
+    ref = await jobs.submit(kind="t", title="never started", work=work)
+    await jobs.cancel(JobIdInput(job_id=ref.job_id))  # the job's task has not taken its first step yet
+    final = await asyncio.wait_for(jobs.wait(ref.job_id), timeout=5)
+    assert (final.status, final.summary) == (JobStatus.CANCELLED, "cancelled")
+    assert not jobs.is_active(ref.job_id) and jobs.state.queued == 0
+
+
 async def test_history_filters_by_project_and_survives_restart(make_runtime: Callable[[], Runtime]) -> None:
     runtime = make_runtime()
     await runtime.start()
