@@ -2,7 +2,7 @@
 
 import asyncio
 import sys
-from collections.abc import Callable
+from collections.abc import Awaitable, Callable
 from pathlib import Path
 
 import pytest
@@ -148,6 +148,46 @@ async def test_history_filters_by_project_and_survives_restart(make_runtime: Cal
         assert {job.title for job in _jobs(restarted).state.jobs} == {"a", "b"}
         detail = await _jobs(restarted).get(JobIdInput(job_id=history.jobs[0].id))
         assert detail.job.summary == "ok"
+    finally:
+        await restarted.stop()
+
+
+async def test_only_a_finished_attention_job_settles_and_it_stays_settled(
+    make_runtime: Callable[[], Runtime],
+) -> None:
+    runtime = make_runtime()
+    await runtime.start()
+    try:
+        jobs = _jobs(runtime)
+        release = asyncio.Event()
+
+        def ending(status: JobStatus) -> Callable[[JobContext], Awaitable[JobOutcome]]:
+            async def work(_context: JobContext) -> JobOutcome:
+                await release.wait()
+                return JobOutcome(status=status, summary="ready")
+
+            return work
+
+        parked = await jobs.submit(kind="k", title="parked", work=ending(JobStatus.ATTENTION))
+        failed = await jobs.submit(kind="k", title="failed", work=ending(JobStatus.FAILED))
+        await jobs.settle_attention(parked.job_id, "landed")  # still running: nothing to settle yet
+        release.set()
+        assert (await jobs.wait(parked.job_id)).status is JobStatus.ATTENTION
+        await jobs.wait(failed.job_id)
+        for job_id in (parked.job_id, failed.job_id, "missing"):
+            await jobs.settle_attention(job_id, "landed")
+        await jobs.settle_attention(parked.job_id, "landed")  # settling twice changes nothing more
+        listed = {job.id: (job.status, job.summary) for job in jobs.state.jobs}
+        assert listed[parked.job_id] == (JobStatus.SUCCEEDED, "ready; landed")
+        assert listed[failed.job_id] == (JobStatus.FAILED, "ready")
+    finally:
+        await runtime.stop()
+
+    restarted = make_runtime()
+    await restarted.start()
+    try:
+        detail = await _jobs(restarted).get(JobIdInput(job_id=parked.job_id))
+        assert (detail.job.status, detail.job.summary) == (JobStatus.SUCCEEDED, "ready; landed")
     finally:
         await restarted.stop()
 

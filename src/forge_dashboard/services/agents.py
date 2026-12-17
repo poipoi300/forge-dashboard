@@ -1563,6 +1563,10 @@ class AgentsService(Service[AgentsConfig, AgentsState], ProjectListener):
 
     async def _record_issue_landing(self, record: ProjectRecord, run: BranchRun, receipt: IssueLandingReceipt) -> None:
         await self._mark_done(run)
+        if run.job_id is not None:
+            # The fix job ended asking for attention because its branch waited to land; policy landed it, so
+            # nothing is left for the maintainer. A landing that stops anywhere before this keeps the attention.
+            await self._jobs.settle_attention(run.job_id, "landed by policy")
         source = receipt.approval.source
         policy = self._issue_landing_policy(source.issue.repo)
         if (

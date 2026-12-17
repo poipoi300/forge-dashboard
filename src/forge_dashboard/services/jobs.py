@@ -393,6 +393,27 @@ class JobsService(Service[JobsConfig, JobsState]):
             await job.finished.wait()
         return await self._load_summary(job_id)
 
+    async def settle_attention(self, job_id: str, note: str) -> None:
+        """Mark a finished job that asked for attention as succeeded: automation has done what it waited for.
+
+        Running jobs, jobs that ended any other way, and unknown ids are left as they are.
+        """
+        row = await self.runtime.db.fetch_one("SELECT * FROM jobs WHERE id = ?", (job_id,))
+        if row is None or job_id in self._jobs:
+            return
+        parked = _summary_from_row(row)
+        if parked.status is not JobStatus.ATTENTION:
+            return
+        settled = parked.model_copy(
+            update={"status": JobStatus.SUCCEEDED, "summary": f"{parked.summary}; {note}" if parked.summary else note}
+        )
+        await self.runtime.db.execute(
+            "UPDATE jobs SET status = ?, summary = ? WHERE id = ? AND status = ?",
+            (settled.status, settled.summary, job_id, JobStatus.ATTENTION),
+        )
+        self._history = [settled if item.id == job_id else item for item in self._history]
+        self._refresh_state()
+
     def is_active(self, job_id: str) -> bool:
         return job_id in self._jobs
 

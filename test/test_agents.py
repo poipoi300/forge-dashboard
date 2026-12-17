@@ -2757,7 +2757,13 @@ async def batch_landing_repo(agents_env: AgentsEnv, make_project: Callable[..., 
 
 
 async def ready_issue_landing(
-    agents: AgentsService, record: ProjectRecord, git: Git, number: int, *, parent: str | None = None
+    agents: AgentsService,
+    record: ProjectRecord,
+    git: Git,
+    number: int,
+    *,
+    parent: str | None = None,
+    job_id: str | None = None,
 ) -> BranchRun:
     store = agents.issue_store
     async with store.observe(record.id, number, repo="o/r") as (tracked, _):
@@ -2769,7 +2775,7 @@ async def ready_issue_landing(
             title=f"Issue {number}",
             branch_prefix=f"forge-issue/{number}",
             base_branch="main",
-            job_id=f"job-{number}",
+            job_id=job_id if job_id is not None else f"job-{number}",
             issue_generation=ref,
         )
         if parent is not None:
@@ -2822,6 +2828,40 @@ async def fake_landing_review(
         assert (await jobs.wait(review.job_id)).status is JobStatus.SUCCEEDED
     assert fake.call_args.kwargs["expected_repo"] == "o/r"
     assert "Return a JSON object" in fake.call_args.kwargs["prompt"]
+
+
+@pytest.mark.parametrize(
+    ("target", "landed", "expected"),
+    [
+        ("detached", True, (JobStatus.SUCCEEDED, "1 files changed; checks passing; landed by policy")),
+        ("checked-out", False, (JobStatus.ATTENTION, "1 files changed; checks passing")),
+    ],
+)
+async def test_a_policy_landing_settles_the_fix_job_and_a_parked_landing_keeps_its_attention(
+    agents_env: AgentsEnv,
+    batch_landing_repo: Path,
+    git: Git,
+    monkeypatch: pytest.MonkeyPatch,
+    target: str,
+    landed: bool,
+    expected: tuple[JobStatus, str],
+) -> None:
+    agents, projects, _discovery, jobs, _github, _runtime = agents_env
+    record = projects.record("alpha")
+
+    async def ready_branch(_context: JobContext) -> JobOutcome:
+        return JobOutcome(status=JobStatus.ATTENTION, summary="1 files changed; checks passing")
+
+    fix = await jobs.submit(kind="agents.delegate", title="Issue #7", work=ready_branch)
+    await jobs.wait(fix.job_id)
+    run = await ready_issue_landing(agents, record, git, 7, job_id=fix.job_id)
+    if target == "checked-out":
+        git(batch_landing_repo, "switch", "main")  # policy may not move a branch the user has checked out
+    await fake_landing_review(agents, jobs, run, monkeypatch)
+    await agents.sync_issues(record, "o/r", _repo_snapshot(7))
+    assert (git(batch_landing_repo, "rev-parse", "main") == run.checked_sha) is landed
+    final = await jobs.wait(fix.job_id)
+    assert (final.status, final.summary) == expected
 
 
 async def test_issue_batch_landing_waits_for_review_of_advanced_target(

@@ -342,7 +342,7 @@ async def test_full_automation_takes_a_maintainer_issue_from_intake_to_a_landed_
         ]
         assert await flow.job_kinds() == [
             ("agents.investigate-issue", "succeeded"),
-            ("agents.delegate", "attention"),
+            ("agents.delegate", "succeeded"),
             ("agents.review-branch", "succeeded"),
             ("agents.review-post-merge", "succeeded"),
             ("agents.publish-post-merge-finding", "succeeded"),
@@ -465,6 +465,9 @@ async def test_without_full_automation_each_later_step_waits_for_the_maintainer(
         assert (git(widget, "rev-parse", "main") == base) is ("merge-branch" not in written)
         assert len(tracker.issues.created) == 1
         branch = (await flow.branch()).branch if keeps_branch else None
+        if parked_at is IssueStage.IN_PROGRESS:
+            # The fixed branch waits for a maintainer review or merge, so its job still asks for attention.
+            assert [status for kind, status in await flow.job_kinds() if kind == "agents.delegate"] == ["attention"]
         if withheld == "enabled":
             assert models.observations == 0
             assert await flow.job_kinds() == []
