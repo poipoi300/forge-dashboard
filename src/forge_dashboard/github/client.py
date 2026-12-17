@@ -189,6 +189,51 @@ class GitHubClient:
     ) -> ModelT:
         return validate_payload(path, model, await self.get_json(path, params, essential=essential))
 
+    async def get_bounded_json(
+        self, path: str, *, max_bytes: int, params: QueryParams | None = None, essential: bool = False
+    ) -> JsonValue:
+        """Read fresh JSON, capping the decoded body before parsing."""
+        body = await self.get_bounded(path, max_bytes=max_bytes, params=params, essential=essential)
+        try:
+            payload: JsonValue = json.loads(body)
+        except ValueError as error:
+            raise UnexpectedResponseError("GitHub returned a body that is not JSON", 200) from error
+        return payload
+
+    async def get_bounded(
+        self,
+        path: str,
+        *,
+        max_bytes: int,
+        params: QueryParams | None = None,
+        essential: bool = False,
+        accept: str = "application/vnd.github+json",
+    ) -> bytes:
+        """Read a fresh, size-limited GitHub response without redirects or cache writes."""
+        self._guard_budget(CORE, essential)
+        body = bytearray()
+        try:
+            async with self._http.stream(
+                "GET",
+                self._url(path, params),
+                headers={**self.auth.headers(), "Accept": accept, "Accept-Encoding": "identity"},
+                follow_redirects=False,
+            ) as response:
+                self._track_budget(response)
+                async for chunk in response.aiter_bytes():
+                    if len(body) + len(chunk) > max_bytes:
+                        raise UnexpectedResponseError("GitHub response exceeds the review size limit")
+                    body.extend(chunk)
+                status = response.status_code
+                headers = {key: value for key, value in response.headers.items() if key != "content-encoding"}
+        except httpx.TransportError as error:
+            raise UnavailableError(f"could not reach GitHub ({type(error).__name__})") from error
+        if status == httpx.codes.OK:
+            return bytes(body)
+        buffered = httpx.Response(status, headers=headers, content=bytes(body))
+        self._raise_for_status(buffered)
+        raise UnexpectedResponseError("GitHub did not return a fresh review response", status)
+
     async def get_models[ModelT: BaseModel](
         self, path: str, model: type[ModelT], params: QueryParams | None = None, *, essential: bool = False
     ) -> list[ModelT]:

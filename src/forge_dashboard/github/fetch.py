@@ -8,14 +8,23 @@ reads keep the rate-limit gate and failures easy to reason about.
 
 from __future__ import annotations
 
+import re
 from dataclasses import dataclass
 from itertools import pairwise
 from typing import Literal
+from urllib.parse import quote
 
-from pydantic import AwareDatetime, JsonValue
+from pydantic import AwareDatetime, BaseModel, ConfigDict, JsonValue
 
 from forge_dashboard.domain.vouch import ContentEdit, PullReview, TimelineEvent, VouchComment, VouchSubject
-from forge_dashboard.github.client import GitHubClient, GitHubError, NotFoundError, RateLimitedError
+from forge_dashboard.github.client import (
+    GitHubClient,
+    GitHubError,
+    NotFoundError,
+    RateLimitedError,
+    validate_list,
+    validate_payload,
+)
 from forge_dashboard.github.facts import (
     ChecksState,
     checks_from_check_runs,
@@ -28,11 +37,17 @@ from forge_dashboard.github.models import GitHubPull
 from forge_dashboard.github.payloads import (
     CheckRunsPayload,
     CombinedStatusPayload,
+    CommitSha,
     IssuePayload,
     MilestonePayload,
     PullPayload,
     PullQueryPayload,
+    PullReviewComparePayload,
+    PullReviewDetailPayload,
     RepoPayload,
+    ReviewBranchTipPayload,
+    ReviewFilePayload,
+    ReviewTreePayload,
     RunPayload,
     RunsPayload,
     VouchSubjectQueryPayload,
@@ -42,6 +57,257 @@ from forge_dashboard.github.payloads import (
 )
 
 PullState = Literal["open", "closed", "all"]
+
+REVIEW_DIFF_BYTES = 48_000
+_REVIEW_RESPONSE_BYTES = 768_000
+_REVIEW_MAX_FILES = 50  # Below both the PR files page size and GitHub's 300-file compare ceiling.
+_OUTSIDE_ASSOCIATIONS = frozenset({"NONE", "FIRST_TIMER", "FIRST_TIME_CONTRIBUTOR", "CONTRIBUTOR"})
+_HUNK_HEADER = re.compile(r"^@@ -(\d{1,9})(?:,(\d{1,9}))? \+(\d{1,9})(?:,(\d{1,9}))? @@(?: |$)")
+_DIFF_MEDIA_TYPE = "application/vnd.github.diff"
+_MODE_CHANGE = re.compile(r"old mode ([0-7]{6})\nnew mode (?!\1)[0-7]{6}")
+_EMPTY_FILE_CHANGE = re.compile(r"(new|deleted) file mode [0-7]{6}\nindex ([0-9a-f]{7,40})\.\.([0-9a-f]{7,40})")
+_EMPTY_BLOB_SHA = "e69de29bb2d1d6434b8b29ae775ad8c2e48c5391"
+_GIT_PATH_ESCAPES = {7: r"\a", 8: r"\b", 9: r"\t", 10: r"\n", 11: r"\v", 12: r"\f", 13: r"\r", 34: r"\"", 92: r"\\"}
+
+
+class PullReviewUnavailable(GitHubError):
+    """GitHub did not provide an eligible pull request or an exact complete diff."""
+
+
+class PullReviewRevision(BaseModel):
+    """The repository and exact commits to which an outside review applies."""
+
+    model_config = ConfigDict(frozen=True)
+
+    repo: str
+    repo_id: int
+    number: int
+    base_sha: CommitSha
+    head_sha: CommitSha
+
+
+@dataclass(frozen=True)
+class OutsidePull:
+    revision: PullReviewRevision
+    detail: PullReviewDetailPayload
+
+
+async def _review_detail(client: GitHubClient, path: str) -> PullReviewDetailPayload:
+    payload = await client.get_bounded_json(path, max_bytes=_REVIEW_RESPONSE_BYTES, essential=True)
+    return validate_payload(path, PullReviewDetailPayload, payload)
+
+
+async def fetch_outside_pull(client: GitHubClient, slug: str, number: int) -> OutsidePull:
+    """Read an eligible fork PR and verify the current tip of its target branch."""
+    path = f"/repos/{slug}/pulls/{number}"
+    detail = await _review_detail(client, path)
+    base_repo, head_repo = detail.base.repo, detail.head.repo
+    if detail.number != number or base_repo is None or base_repo.full_name.lower() != slug:
+        raise PullReviewUnavailable("GitHub did not return the requested repository and pull request")
+    if (
+        detail.state != "open"
+        or detail.user is None
+        or detail.author_association not in _OUTSIDE_ASSOCIATIONS
+        or head_repo is None
+        or head_repo.id == base_repo.id
+    ):
+        raise PullReviewUnavailable("Review requires an open pull request from an outside contributor's fork")
+    ref_path = f"/repos/{slug}/git/ref/heads/{quote(detail.base.ref, safe='/')}"
+    tip = validate_payload(
+        ref_path,
+        ReviewBranchTipPayload,
+        await client.get_bounded_json(ref_path, max_bytes=_REVIEW_RESPONSE_BYTES, essential=True),
+    )
+    if tip.ref != f"refs/heads/{detail.base.ref}" or tip.object.sha != detail.base.sha:
+        raise PullReviewUnavailable("Pull request base does not match its live target branch")
+    if await _review_detail(client, path) != detail:
+        raise PullReviewUnavailable("Pull request changed while checking its live target branch")
+    revision = PullReviewRevision(
+        repo=slug, repo_id=base_repo.id, number=number, base_sha=tip.object.sha, head_sha=detail.head.sha
+    )
+    return OutsidePull(revision, detail)
+
+
+def _complete_patch(file: ReviewFilePayload) -> bool:
+    """Account for every changed line and every old/new line declared by each hunk."""
+    if file.status in ("renamed", "copied") and not file.previous_filename:
+        return False
+    if not file.unified_diff:
+        return file.additions == file.deletions == 0
+    old = new = additions = deletions = 0
+    old_end = new_end = 0
+    in_hunk = False
+    after_content = False
+    for line in file.unified_diff.removesuffix("\n").split("\n"):
+        header = _HUNK_HEADER.match(line)
+        if header is not None:
+            if old or new:
+                return False
+            old_start, old_count, new_start, new_count = header.groups()
+            old, new = int(old_count or "1"), int(new_count or "1")
+            old_offset, new_offset = int(old_start) - bool(old), int(new_start) - bool(new)
+            if old_offset < old_end or new_offset < new_end or not (old or new):
+                return False
+            old_end, new_end = old_offset + old, new_offset + new
+            in_hunk = True
+            after_content = False
+        elif after_content and line == r"\ No newline at end of file":
+            after_content = False
+        elif in_hunk and line.startswith((" ", "+", "-")):
+            old -= line[0] != "+"
+            new -= line[0] != "-"
+            additions += line[0] == "+"
+            deletions += line[0] == "-"
+            if old < 0 or new < 0:
+                return False
+            after_content = True
+        else:
+            return False
+    return in_hunk and old == new == 0 and (additions, deletions) == (file.additions, file.deletions)
+
+
+def _diff_names(name: str) -> tuple[str, str]:
+    """The literal and Git-quoted spellings of a path in a patch header."""
+    escaped = "".join(
+        _GIT_PATH_ESCAPES.get(byte, chr(byte) if 32 <= byte < 127 else f"\\{byte:03o}") for byte in name.encode()
+    )
+    return name, f'"{escaped}"'
+
+
+def _matches_diff_block(block: str, file: ReviewFilePayload) -> bool:
+    header, _, body = block.partition("\n")
+    old_name = file.previous_filename or file.filename
+    headers = {
+        f"{left} {right}" for left in _diff_names(f"a/{old_name}") for right in _diff_names(f"b/{file.filename}")
+    }
+    if header not in headers:
+        return False
+    if file.unified_diff:
+        metadata, _, hunk = body.partition("\n@@ ")
+        lines = metadata.split("\n")
+        old_paths = ("/dev/null",) if file.status == "added" else _diff_names(f"a/{old_name}")
+        new_paths = ("/dev/null",) if file.status == "removed" else _diff_names(f"b/{file.filename}")
+        return (
+            len(lines) >= 2
+            and any(lines[-2].removesuffix("\t") == f"--- {path}" for path in old_paths)
+            and any(lines[-1].removesuffix("\t") == f"+++ {path}" for path in new_paths)
+            and "@@ " + hunk.removesuffix("\n") == file.unified_diff.removesuffix("\n")
+        )
+    if file.status in ("renamed", "copied"):
+        verb = "rename" if file.status == "renamed" else "copy"
+        mode = _MODE_CHANGE.match(body)
+        if mode is not None:
+            body = body[mode.end() :].removeprefix("\n")
+        rename_lines = set(body.split("\n"))
+        return (
+            "similarity index 100%" in rename_lines
+            and any(f"{verb} from {path}" in rename_lines for path in _diff_names(old_name))
+            and any(f"{verb} to {path}" in rename_lines for path in _diff_names(file.filename))
+            and len(rename_lines) == 3
+        )
+    if file.status == "modified":
+        return _MODE_CHANGE.fullmatch(body) is not None
+    creation = _EMPTY_FILE_CHANGE.fullmatch(body)
+    if creation is None or file.sha != _EMPTY_BLOB_SHA:
+        return False
+    verb, old, new = creation.groups()
+    empty, missing = (new, old) if file.status == "added" else (old, new)
+    return (
+        verb == ("new" if file.status == "added" else "deleted")
+        and _EMPTY_BLOB_SHA.startswith(empty)
+        and set(missing) == {"0"}
+    )
+
+
+def _matches_raw_diff(diff: str, files: list[ReviewFilePayload]) -> bool:
+    leading, *blocks = re.split(r"(?m)^diff --git ", diff.removesuffix("\n"))
+    if leading or len(blocks) != len(files):
+        return False
+    remaining = list(files)
+    for block in blocks:
+        match = next((file for file in remaining if _matches_diff_block(block.removesuffix("\n"), file)), None)
+        if match is None:
+            return False
+        remaining.remove(match)
+    return True
+
+
+async def _verify_header_only_content(client: GitHubClient, slug: str, comparison: PullReviewComparePayload) -> None:
+    unchanged_blobs = [
+        file for file in comparison.files if not file.unified_diff and file.status in ("modified", "renamed", "copied")
+    ]
+    if not unchanged_blobs:
+        return
+    commit = comparison.merge_base_commit.commit
+    if commit is None:
+        raise PullReviewUnavailable("GitHub did not verify the original tree for a header-only change")
+    path = f"/repos/{slug}/git/trees/{commit.tree.sha}"
+    tree = validate_payload(
+        path,
+        ReviewTreePayload,
+        await client.get_bounded_json(path, max_bytes=_REVIEW_RESPONSE_BYTES, params={"recursive": 1}, essential=True),
+    )
+    blobs = {item.path: item.sha for item in tree.tree if item.type == "blob"}
+    if (
+        tree.sha != commit.tree.sha
+        or tree.truncated
+        or any(blobs.get(file.previous_filename or file.filename) != file.sha for file in unchanged_blobs)
+    ):
+        raise PullReviewUnavailable("GitHub did not verify unchanged blob contents for a header-only change")
+
+
+async def fetch_outside_pull_diff(client: GitHubClient, pull: OutsidePull) -> str:
+    """Match the PR's complete textual changes against a comparison pinned to the verified commits."""
+    revision, detail = pull.revision, pull.detail
+    if not 0 < detail.changed_files <= _REVIEW_MAX_FILES or revision.base_sha == revision.head_sha:
+        raise PullReviewUnavailable("Pull request has no changes or exceeds the review file limit")
+    files_path = f"/repos/{revision.repo}/pulls/{revision.number}/files"
+    files = validate_list(
+        files_path,
+        ReviewFilePayload,
+        await client.get_bounded_json(
+            files_path, max_bytes=_REVIEW_RESPONSE_BYTES, params={"per_page": _REVIEW_MAX_FILES + 1}, essential=True
+        ),
+    )
+    compare_path = f"/repos/{revision.repo}/compare/{revision.base_sha}...{revision.head_sha}"
+    comparison = validate_payload(
+        compare_path,
+        PullReviewComparePayload,
+        await client.get_bounded_json(compare_path, max_bytes=_REVIEW_RESPONSE_BYTES, essential=True),
+    )
+    by_name = {file.filename: file for file in files}
+    if (
+        comparison.base_commit.sha != revision.base_sha
+        or not comparison.commits
+        or comparison.commits[-1].sha != revision.head_sha
+        or len(by_name) != len(files)
+        or len(files) != len(comparison.files)
+        or len(files) != detail.changed_files
+        or by_name != {file.filename: file for file in comparison.files}
+        or sum(file.additions for file in files) != detail.additions
+        or sum(file.deletions for file in files) != detail.deletions
+        or any(not _complete_patch(file) for file in files)
+    ):
+        raise PullReviewUnavailable("GitHub could not verify the complete pull request diff at these commits")
+    # Keep Git's extended headers (including file modes and rename paths) in the reviewed text.
+    raw = await client.get_bounded(compare_path, max_bytes=REVIEW_DIFF_BYTES, essential=True, accept=_DIFF_MEDIA_TYPE)
+    pr_diff = await client.get_bounded(
+        f"/repos/{revision.repo}/pulls/{revision.number}",
+        max_bytes=REVIEW_DIFF_BYTES,
+        essential=True,
+        accept=_DIFF_MEDIA_TYPE,
+    )
+    if raw != pr_diff:
+        raise PullReviewUnavailable("GitHub's pull request diff differs from the pinned comparison")
+    try:
+        diff = raw.decode()
+    except UnicodeDecodeError as error:
+        raise PullReviewUnavailable("GitHub did not return a UTF-8 pull request diff") from error
+    if not _matches_raw_diff(diff, files):
+        raise PullReviewUnavailable("GitHub's raw diff does not contain the verified pull request patches")
+    await _verify_header_only_content(client, revision.repo, comparison)
+    return f"Merge base: {comparison.merge_base_commit.sha}\n\n{diff}"
+
 
 # Open pull requests listed per poll, and how many REST pages are counted for the total.
 PULL_SAMPLE = 30

@@ -4506,6 +4506,48 @@
         }
       }
     },
+    "/api/services/agents/actions/outside-pr-review": {
+      "post": {
+        "tags": [
+          "agents"
+        ],
+        "summary": "Current outside pull request review",
+        "description": "Look up an advisory for the pull request's currently verified commits.",
+        "operationId": "agents_outside_pr_review",
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/OutsidePullReviewInput"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "description": "Successful Response",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/OutsidePullReviewState"
+                }
+              }
+            }
+          },
+          "422": {
+            "description": "Validation Error",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
     "/api/services/agents/actions/review-branch": {
       "post": {
         "tags": [
@@ -4519,6 +4561,48 @@
             "application/json": {
               "schema": {
                 "$ref": "#/components/schemas/BranchRunInput"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "description": "Successful Response",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/JobRef"
+                }
+              }
+            }
+          },
+          "422": {
+            "description": "Validation Error",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/api/services/agents/actions/review-outside-pr": {
+      "post": {
+        "tags": [
+          "agents"
+        ],
+        "summary": "Review outside pull request",
+        "description": "Request a local advisory review of the current commits for an opted-in repository.",
+        "operationId": "agents_review_outside_pr",
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/OutsidePullReviewInput"
               }
             }
           },
@@ -19395,6 +19479,80 @@
         ],
         "title": "OpenPrInput"
       },
+      "OutsidePullAdvisory": {
+        "properties": {
+          "revision": {
+            "$ref": "#/components/schemas/PullReviewRevision"
+          },
+          "advisory": {
+            "type": "string",
+            "title": "Advisory"
+          }
+        },
+        "type": "object",
+        "required": [
+          "revision",
+          "advisory"
+        ],
+        "title": "OutsidePullAdvisory"
+      },
+      "OutsidePullReviewInput": {
+        "properties": {
+          "project_id": {
+            "type": "string",
+            "title": "Project Id",
+            "x-ui": {
+              "bind": "project",
+              "hidden": true
+            }
+          },
+          "pull_number": {
+            "type": "integer",
+            "exclusiveMinimum": 0.0,
+            "title": "Pull request number"
+          }
+        },
+        "type": "object",
+        "required": [
+          "project_id",
+          "pull_number"
+        ],
+        "title": "OutsidePullReviewInput"
+      },
+      "OutsidePullReviewState": {
+        "properties": {
+          "revision": {
+            "$ref": "#/components/schemas/PullReviewRevision"
+          },
+          "job": {
+            "anyOf": [
+              {
+                "$ref": "#/components/schemas/JobSummary"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
+          "result": {
+            "anyOf": [
+              {
+                "$ref": "#/components/schemas/OutsidePullAdvisory"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          }
+        },
+        "type": "object",
+        "required": [
+          "revision",
+          "job",
+          "result"
+        ],
+        "title": "OutsidePullReviewState"
+      },
       "OverviewTotals": {
         "properties": {
           "projects": {
@@ -21350,6 +21508,42 @@
         ],
         "title": "PullListInput"
       },
+      "PullReviewRevision": {
+        "properties": {
+          "repo": {
+            "type": "string",
+            "title": "Repo"
+          },
+          "repo_id": {
+            "type": "integer",
+            "title": "Repo Id"
+          },
+          "number": {
+            "type": "integer",
+            "title": "Number"
+          },
+          "base_sha": {
+            "type": "string",
+            "pattern": "^[0-9a-f]{40}$",
+            "title": "Base Sha"
+          },
+          "head_sha": {
+            "type": "string",
+            "pattern": "^[0-9a-f]{40}$",
+            "title": "Head Sha"
+          }
+        },
+        "type": "object",
+        "required": [
+          "repo",
+          "repo_id",
+          "number",
+          "base_sha",
+          "head_sha"
+        ],
+        "title": "PullReviewRevision",
+        "description": "The repository and exact commits to which an outside review applies."
+      },
       "PushInput": {
         "properties": {
           "project_id": {
@@ -21494,6 +21688,7 @@
                 "queue-issue",
                 "dispatch-issue",
                 "review-branch",
+                "review-outside-pr",
                 "investigate-issue",
                 "apply-issue-triage",
                 "apply-high-severity"
@@ -21514,6 +21709,7 @@
                   "reopen-issue": "Reopen issue",
                   "rerun-failed-jobs": "Re-run failed jobs",
                   "review-branch": "Review agent branches",
+                  "review-outside-pr": "Review outside pull requests (sandboxed Claude)",
                   "set-labels": "Set labels"
                 }
               }

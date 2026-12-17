@@ -50,8 +50,12 @@ from forge_dashboard.github.client import (
 from forge_dashboard.github.facts import ci_facts, has_active_run, issue_facts, run_verdict
 from forge_dashboard.github.fetch import (
     IssueMirror,
+    OutsidePull,
+    PullReviewUnavailable,
     RepoSnapshot,
     fetch_issue_mirror,
+    fetch_outside_pull,
+    fetch_outside_pull_diff,
     fetch_pulls,
     fetch_vouch_subject,
     find_milestone,
@@ -356,6 +360,8 @@ def _action_status(error: GitHubError) -> int:
             return 404
         case UnauthorizedError():
             return 409
+        case PullReviewUnavailable():
+            return 409
         case GitHubError(status=422):
             return 422
         case _:
@@ -414,6 +420,17 @@ class GitHubService(Service[GitHubConfig, GitHubState], ProjectListener):
         api, slug = await self._verified_reader(project_id, expected_repo)
         with self._github_errors():
             return await fetch_vouch_subject(api, slug, number, is_pull_request=is_pull_request, essential=essential)
+
+    async def outside_pull(self, project_id: str, number: int, *, expected_repo: str | None = None) -> OutsidePull:
+        """Verify the PR and target branch against the project's live GitHub origin."""
+        api, slug = await self._verified_reader(project_id, expected_repo)
+        with self._github_errors():
+            return await fetch_outside_pull(api, slug, number)
+
+    async def outside_pull_diff(self, project_id: str, pull: OutsidePull) -> str:
+        api, _ = await self._verified_reader(project_id, pull.revision.repo)
+        with self._github_errors():
+            return await fetch_outside_pull_diff(api, pull)
 
     async def issue_snapshot(
         self, project_id: str, number: int, *, expected_repo: str | None = None, essential: bool = True

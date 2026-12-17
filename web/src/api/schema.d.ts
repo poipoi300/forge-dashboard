@@ -2123,6 +2123,26 @@ export interface paths {
         patch?: never;
         trace?: never;
     };
+    "/api/services/agents/actions/outside-pr-review": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        /**
+         * Current outside pull request review
+         * @description Look up an advisory for the pull request's currently verified commits.
+         */
+        post: operations["agents_outside_pr_review"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
     "/api/services/agents/actions/review-branch": {
         parameters: {
             query?: never;
@@ -2137,6 +2157,26 @@ export interface paths {
          * @description Run a fresh advisory review of the current committed base and head.
          */
         post: operations["agents_review_branch"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/services/agents/actions/review-outside-pr": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        /**
+         * Review outside pull request
+         * @description Request a local advisory review of the current commits for an opted-in repository.
+         */
+        post: operations["agents_review_outside_pr"];
         delete?: never;
         options?: never;
         head?: never;
@@ -6931,6 +6971,25 @@ export interface components {
             /** Body */
             body?: string | null;
         };
+        /** OutsidePullAdvisory */
+        OutsidePullAdvisory: {
+            revision: components["schemas"]["PullReviewRevision"];
+            /** Advisory */
+            advisory: string;
+        };
+        /** OutsidePullReviewInput */
+        OutsidePullReviewInput: {
+            /** Project Id */
+            project_id: string;
+            /** Pull request number */
+            pull_number: number;
+        };
+        /** OutsidePullReviewState */
+        OutsidePullReviewState: {
+            revision: components["schemas"]["PullReviewRevision"];
+            job: components["schemas"]["JobSummary"] | null;
+            result: components["schemas"]["OutsidePullAdvisory"] | null;
+        };
         /** OverviewTotals */
         OverviewTotals: {
             /**
@@ -7435,6 +7494,22 @@ export interface components {
              */
             limit: number;
         };
+        /**
+         * PullReviewRevision
+         * @description The repository and exact commits to which an outside review applies.
+         */
+        PullReviewRevision: {
+            /** Repo */
+            repo: string;
+            /** Repo Id */
+            repo_id: number;
+            /** Number */
+            number: number;
+            /** Base Sha */
+            base_sha: string;
+            /** Head Sha */
+            head_sha: string;
+        };
         /** PushInput */
         PushInput: {
             /** Project Id */
@@ -7500,7 +7575,7 @@ export interface components {
              * @description Actions allowed automatically when automation is enabled. All other actions require approval.
              * @default []
              */
-            automatic_actions: ("push" | "open-pull-request" | "merge-branch" | "create-issue" | "comment" | "close-issue" | "reopen-issue" | "set-labels" | "rerun-failed-jobs" | "queue-issue" | "dispatch-issue" | "review-branch" | "investigate-issue" | "apply-issue-triage" | "apply-high-severity")[];
+            automatic_actions: ("push" | "open-pull-request" | "merge-branch" | "create-issue" | "comment" | "close-issue" | "reopen-issue" | "set-labels" | "rerun-failed-jobs" | "queue-issue" | "dispatch-issue" | "review-branch" | "review-outside-pr" | "investigate-issue" | "apply-issue-triage" | "apply-high-severity")[];
             /**
              * Provider route
              * @description Provider account to use for this repository's automated model calls.
@@ -12481,6 +12556,39 @@ export interface operations {
             };
         };
     };
+    agents_outside_pr_review: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["OutsidePullReviewInput"];
+            };
+        };
+        responses: {
+            /** @description Successful Response */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["OutsidePullReviewState"];
+                };
+            };
+            /** @description Validation Error */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["HTTPValidationError"];
+                };
+            };
+        };
+    };
     agents_review_branch: {
         parameters: {
             query?: never;
@@ -12491,6 +12599,39 @@ export interface operations {
         requestBody: {
             content: {
                 "application/json": components["schemas"]["BranchRunInput"];
+            };
+        };
+        responses: {
+            /** @description Successful Response */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["JobRef"];
+                };
+            };
+            /** @description Validation Error */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["HTTPValidationError"];
+                };
+            };
+        };
+    };
+    agents_review_outside_pr: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["OutsidePullReviewInput"];
             };
         };
         responses: {

@@ -26030,6 +26030,317 @@
         "query": false
       },
       {
+        "id": "outside-pr-review",
+        "title": "Current outside pull request review",
+        "description": "Look up an advisory for the pull request's currently verified commits.",
+        "input_schema": {
+          "properties": {
+            "project_id": {
+              "title": "Project Id",
+              "type": "string",
+              "x-ui": {
+                "bind": "project",
+                "hidden": true
+              }
+            },
+            "pull_number": {
+              "exclusiveMinimum": 0,
+              "title": "Pull request number",
+              "type": "integer"
+            }
+          },
+          "required": [
+            "project_id",
+            "pull_number"
+          ],
+          "title": "OutsidePullReviewInput",
+          "type": "object"
+        },
+        "output_schema": {
+          "$defs": {
+            "JobStatus": {
+              "enum": [
+                "queued",
+                "running",
+                "succeeded",
+                "failed",
+                "cancelled",
+                "attention"
+              ],
+              "title": "JobStatus",
+              "type": "string"
+            },
+            "JobSummary": {
+              "properties": {
+                "id": {
+                  "title": "Id",
+                  "type": "string",
+                  "x-ui": {
+                    "hidden": true
+                  }
+                },
+                "kind": {
+                  "title": "Kind",
+                  "type": "string",
+                  "x-ui": {
+                    "format": "code",
+                    "short_label": "kind"
+                  }
+                },
+                "title": {
+                  "title": "Title",
+                  "type": "string"
+                },
+                "project_id": {
+                  "anyOf": [
+                    {
+                      "type": "string"
+                    },
+                    {
+                      "type": "null"
+                    }
+                  ],
+                  "default": null,
+                  "title": "Project Id",
+                  "x-ui": {
+                    "short_label": "project"
+                  }
+                },
+                "status": {
+                  "$ref": "#/$defs/JobStatus",
+                  "x-ui": {
+                    "enum_labels": {
+                      "attention": "needs attention",
+                      "cancelled": "cancelled",
+                      "failed": "failed",
+                      "queued": "queued",
+                      "running": "running",
+                      "succeeded": "succeeded"
+                    },
+                    "format": "badge",
+                    "tones": {
+                      "attention": "warn",
+                      "cancelled": "neutral",
+                      "failed": "bad",
+                      "queued": "neutral",
+                      "running": "info",
+                      "succeeded": "good"
+                    }
+                  }
+                },
+                "created_at": {
+                  "title": "Created At",
+                  "type": "number",
+                  "x-ui": {
+                    "format": "relative-time",
+                    "short_label": "queued"
+                  }
+                },
+                "started_at": {
+                  "anyOf": [
+                    {
+                      "type": "number"
+                    },
+                    {
+                      "type": "null"
+                    }
+                  ],
+                  "default": null,
+                  "title": "Started At",
+                  "x-ui": {
+                    "format": "relative-time",
+                    "short_label": "started"
+                  }
+                },
+                "ended_at": {
+                  "anyOf": [
+                    {
+                      "type": "number"
+                    },
+                    {
+                      "type": "null"
+                    }
+                  ],
+                  "default": null,
+                  "title": "Ended At",
+                  "x-ui": {
+                    "format": "relative-time",
+                    "short_label": "ended"
+                  }
+                },
+                "progress": {
+                  "anyOf": [
+                    {
+                      "type": "number"
+                    },
+                    {
+                      "type": "null"
+                    }
+                  ],
+                  "default": null,
+                  "title": "Progress",
+                  "x-ui": {
+                    "format": "progress"
+                  }
+                },
+                "progress_label": {
+                  "anyOf": [
+                    {
+                      "type": "string"
+                    },
+                    {
+                      "type": "null"
+                    }
+                  ],
+                  "default": null,
+                  "title": "Progress Label",
+                  "x-ui": {
+                    "hidden": true
+                  }
+                },
+                "summary": {
+                  "anyOf": [
+                    {
+                      "type": "string"
+                    },
+                    {
+                      "type": "null"
+                    }
+                  ],
+                  "default": null,
+                  "title": "Summary"
+                },
+                "error": {
+                  "anyOf": [
+                    {
+                      "type": "string"
+                    },
+                    {
+                      "type": "null"
+                    }
+                  ],
+                  "default": null,
+                  "title": "Error"
+                },
+                "waiting_for": {
+                  "anyOf": [
+                    {
+                      "type": "string"
+                    },
+                    {
+                      "type": "null"
+                    }
+                  ],
+                  "default": null,
+                  "title": "Waiting For",
+                  "x-ui": {
+                    "help": "Resource the job is queued on."
+                  }
+                }
+              },
+              "required": [
+                "id",
+                "kind",
+                "title",
+                "status",
+                "created_at"
+              ],
+              "title": "JobSummary",
+              "type": "object"
+            },
+            "OutsidePullAdvisory": {
+              "properties": {
+                "revision": {
+                  "$ref": "#/$defs/PullReviewRevision"
+                },
+                "advisory": {
+                  "title": "Advisory",
+                  "type": "string"
+                }
+              },
+              "required": [
+                "revision",
+                "advisory"
+              ],
+              "title": "OutsidePullAdvisory",
+              "type": "object"
+            },
+            "PullReviewRevision": {
+              "description": "The repository and exact commits to which an outside review applies.",
+              "properties": {
+                "repo": {
+                  "title": "Repo",
+                  "type": "string"
+                },
+                "repo_id": {
+                  "title": "Repo Id",
+                  "type": "integer"
+                },
+                "number": {
+                  "title": "Number",
+                  "type": "integer"
+                },
+                "base_sha": {
+                  "pattern": "^[0-9a-f]{40}$",
+                  "title": "Base Sha",
+                  "type": "string"
+                },
+                "head_sha": {
+                  "pattern": "^[0-9a-f]{40}$",
+                  "title": "Head Sha",
+                  "type": "string"
+                }
+              },
+              "required": [
+                "repo",
+                "repo_id",
+                "number",
+                "base_sha",
+                "head_sha"
+              ],
+              "title": "PullReviewRevision",
+              "type": "object"
+            }
+          },
+          "properties": {
+            "revision": {
+              "$ref": "#/$defs/PullReviewRevision"
+            },
+            "job": {
+              "anyOf": [
+                {
+                  "$ref": "#/$defs/JobSummary"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "default": null
+            },
+            "result": {
+              "anyOf": [
+                {
+                  "$ref": "#/$defs/OutsidePullAdvisory"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "default": null
+            }
+          },
+          "required": [
+            "revision"
+          ],
+          "title": "OutsidePullReviewState",
+          "type": "object"
+        },
+        "long_running": false,
+        "danger": false,
+        "confirm": false,
+        "query": true
+      },
+      {
         "id": "review-branch",
         "title": "Review",
         "description": "Run a fresh advisory review of the current committed base and head.",
@@ -26076,6 +26387,62 @@
         "long_running": true,
         "danger": false,
         "confirm": false,
+        "query": false
+      },
+      {
+        "id": "review-outside-pr",
+        "title": "Review outside pull request",
+        "description": "Request a local advisory review of the current commits for an opted-in repository.",
+        "input_schema": {
+          "properties": {
+            "project_id": {
+              "title": "Project Id",
+              "type": "string",
+              "x-ui": {
+                "bind": "project",
+                "hidden": true
+              }
+            },
+            "pull_number": {
+              "exclusiveMinimum": 0,
+              "title": "Pull request number",
+              "type": "integer"
+            }
+          },
+          "required": [
+            "project_id",
+            "pull_number"
+          ],
+          "title": "OutsidePullReviewInput",
+          "type": "object"
+        },
+        "output_schema": {
+          "description": "Handle to a long-running action; progress is reported by the jobs service.",
+          "properties": {
+            "job_id": {
+              "title": "Job Id",
+              "type": "string"
+            },
+            "kind": {
+              "title": "Kind",
+              "type": "string"
+            },
+            "title": {
+              "title": "Title",
+              "type": "string"
+            }
+          },
+          "required": [
+            "job_id",
+            "kind",
+            "title"
+          ],
+          "title": "JobRef",
+          "type": "object"
+        },
+        "long_running": true,
+        "danger": false,
+        "confirm": true,
         "query": false
       },
       {
@@ -35540,6 +35907,7 @@
                   "queue-issue",
                   "dispatch-issue",
                   "review-branch",
+                  "review-outside-pr",
                   "investigate-issue",
                   "apply-issue-triage",
                   "apply-high-severity"
@@ -35561,6 +35929,7 @@
                     "reopen-issue": "Reopen issue",
                     "rerun-failed-jobs": "Re-run failed jobs",
                     "review-branch": "Review agent branches",
+                    "review-outside-pr": "Review outside pull requests (sandboxed Claude)",
                     "set-labels": "Set labels"
                   }
                 }
