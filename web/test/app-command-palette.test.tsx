@@ -90,6 +90,14 @@ describe("what the palette offers", () => {
     expect(palette.queryByRole("option", { name: /Job history/ })).toBeNull();
   });
 
+  test("offers import while keeping publication on the selected finding", async () => {
+    mockApi();
+    const { user } = renderApp("/nope");
+    const palette = within(await openPalette(user));
+    expect(await palette.findByRole("option", { name: /Import scanner reports/ })).toBeTruthy();
+    expect(palette.queryByRole("option", { name: /Approve and publish summary/ })).toBeNull();
+  });
+
   test("filters as the viewer types and says so when nothing matches", async () => {
     mockApi();
     const { user } = renderApp("/nope");

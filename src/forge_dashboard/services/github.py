@@ -979,20 +979,22 @@ class GitHubService(Service[GitHubConfig, GitHubState], ProjectListener):
         run_id: str,
         sha: str,
         parent: VouchSubject | None,
-        before_write: Callable[[], Awaitable[None]],
+        before_write: Callable[[], Awaitable[None]] | None = None,
+        approved: bool = False,
     ) -> int:
         api, slug = await self._writer(project_id)
         if slug.lower() != repo:
             raise ActionError("The project's GitHub origin changed during the agent run", 409)
 
         async def confirm() -> None:
-            await before_write()
+            if before_write is not None:
+                await before_write()
             if await self.issue_repository(project_id) != repo:
                 raise ActionError("The project's GitHub origin changed during the agent run", 409)
 
         with self._github_errors():
             issue = await self.runtime.writes.submit_agent_issue(
-                api, repo, report, run_id=run_id, sha=sha, parent=parent, before_write=confirm
+                api, repo, report, run_id=run_id, sha=sha, parent=parent, before_write=confirm, approved=approved
             )
         self._wake(project_id)
         return issue.number

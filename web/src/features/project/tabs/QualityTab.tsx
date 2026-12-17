@@ -16,6 +16,7 @@ import { cn } from "@/lib/utils";
 import { ActionButton } from "@/schema/ActionButton";
 import type { Tone } from "@/schema/schema";
 import type { TabProps } from "../ProjectPage";
+import { SecurityFindingsPanel } from "./SecurityFindingsPanel";
 
 const OUTCOME_TONE: Record<string, Tone> = {
   passed: "good",
@@ -604,6 +605,7 @@ export function QualityTab({ project }: TabProps) {
           )}
         </Section>
 
+        <SecurityFindingsPanel projectId={project.id} />
         <Section title="Coverage">
           {entry?.coverage ? (
             <div className="flex flex-col gap-2">

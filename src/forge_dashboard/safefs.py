@@ -133,12 +133,13 @@ def _verified_regular(descriptor: int) -> bool:
     return regular
 
 
-def read_text(path: Path, *, errors: str = "strict") -> str | None:
+def read_text(path: Path, *, errors: str = "strict", max_bytes: int | None = None) -> str | None:
     """The file's UTF-8 text, or None when it is absent or not a regular file (a directory or FIFO, say).
 
     Raises:
         SymlinkRefused: when `path` is a symlink.
         UnicodeDecodeError: when the file is not UTF-8 and `errors="strict"`.
+        ValueError: when the file exceeds `max_bytes`.
         OSError: for any other failure to read it.
     """
     if path.is_symlink():
@@ -156,6 +157,12 @@ def read_text(path: Path, *, errors: str = "strict") -> str | None:
         return None
     if not _verified_regular(descriptor):
         return None
+    if max_bytes is not None:
+        with os.fdopen(descriptor, "rb") as handle:
+            raw = handle.read(max_bytes + 1)
+        if len(raw) > max_bytes:
+            raise ValueError("File exceeds the read limit")
+        return raw.decode("utf-8", errors)
     with os.fdopen(descriptor, encoding="utf-8", errors=errors) as handle:
         return handle.read()
 
