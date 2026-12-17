@@ -1,5 +1,5 @@
 import { describe, expect, test } from "bun:test";
-import { screen, waitFor, within } from "@testing-library/react";
+import { act, screen, waitFor, within } from "@testing-library/react";
 import type { Schemas } from "@/api/client";
 import { usePreferences } from "@/app/preferences";
 import { QualityTab } from "@/features/project/tabs/QualityTab";
@@ -103,13 +103,36 @@ test("reviews the redacted summary and destination before publishing", async () 
   const { user } = renderQuality();
   const review = await screen.findByRole("button", { name: "Review summary" });
   await user.click(review);
-  let dialog = within(await screen.findByRole("dialog"));
-  expect(dialog.getByText(summary.title)).toBeTruthy();
-  expect(dialog.getByText(summary.body)).toBeTruthy();
+  const confirmation = await screen.findByRole("dialog");
+  let dialog = within(confirmation);
+  const preview = dialog.getByRole("region", { name: "Issue summary" });
+  expect(within(preview).getByText(summary.title)).toBeTruthy();
+  expect(within(preview).getByText(summary.body)).toBeTruthy();
+  expect(preview.closest("dl")).toBeNull();
+  expect(dialog.queryByText("AgentIssueReport")).toBeNull();
   expect(dialog.getByText("acme/alpha")).toBeTruthy();
   expect(api.sent(PUBLISH_FINDING)).toEqual([]);
+  act(() => usePreferences.setState({ screenshotMode: true }));
+  const blurredFields = [...confirmation.querySelectorAll('[data-blurred="true"]')].map((element) =>
+    element.getAttribute("data-privacy-field"),
+  );
+  expect(blurredFields).toEqual(
+    expect.arrayContaining([
+      "AgentIssueReport.title",
+      "AgentIssueReport.body",
+      "SecurityFinding.repo",
+    ]),
+  );
+  act(() => usePreferences.setState({ screenshotMode: false }));
   await user.click(dialog.getByRole("button", { name: "Cancel" }));
   await waitFor(() => expect(screen.queryByRole("dialog")).toBeNull());
+  const gates = screen.getByRole("heading", { name: "Gates" }).closest("section");
+  const coverage = screen.getByRole("heading", { name: "Coverage" }).closest("section");
+  const findings = screen
+    .getByRole("heading", { name: "Private security findings" })
+    .closest("section");
+  expect(gates?.nextElementSibling === coverage).toBe(true);
+  expect(coverage?.parentElement?.contains(findings)).toBe(false);
   expect(api.sent(PUBLISH_FINDING)).toEqual([]);
   await user.click(review);
   dialog = within(await screen.findByRole("dialog"));
@@ -124,7 +147,7 @@ test("reviews the redacted summary and destination before publishing", async () 
   await waitFor(() =>
     expect(document.querySelector('a[href="https://github.com/acme/alpha/issues/27"]')).toBeNull(),
   );
-});
+}, 10_000);
 
 function seedChecks(overrides: Partial<Schemas["ProjectChecks"]>): void {
   seedStream({ checks: makeChecksState("alpha", overrides) });

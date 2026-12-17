@@ -605,7 +605,6 @@ export function QualityTab({ project }: TabProps) {
           )}
         </Section>
 
-        <SecurityFindingsPanel projectId={project.id} />
         <Section title="Coverage">
           {entry?.coverage ? (
             <div className="flex flex-col gap-2">
@@ -641,6 +640,8 @@ export function QualityTab({ project }: TabProps) {
           )}
         </Section>
       </div>
+
+      <SecurityFindingsPanel projectId={project.id} />
 
       <Section title="CI" description={onGitHub ? "GitHub Actions" : undefined}>
         {onGitHub ? (
