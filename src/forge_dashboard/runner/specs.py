@@ -9,11 +9,13 @@
 from __future__ import annotations
 
 import hashlib
+import os
 import sys
 from collections.abc import Iterable, Mapping
 from dataclasses import dataclass
 from pathlib import Path
 
+from forge_dashboard.core.host_config import SNAPSHOT_SECRET_ENV_VARS
 from forge_dashboard.supervisor.core import Endpoint, LaunchPlan, PortRequest, PreStep, Readiness, ServiceSpec
 
 REPO_ROOT = Path(__file__).resolve().parents[3]
@@ -70,11 +72,18 @@ def build_stamp(web: Path = WEB) -> Stamp:
     return Stamp(web, BUILD_INPUTS, web / "dist" / ".forge-build-stamp")
 
 
-def _api_plan(dev: bool) -> ServiceSpec:
+def _api_plan(dev: bool, *, api_env: Mapping[str, str] | None = None) -> ServiceSpec:
+    captured_env = (
+        dict(api_env)
+        if api_env is not None
+        else {name: os.environ[name] for name in SNAPSHOT_SECRET_ENV_VARS if name in os.environ}
+    )
+
     def plan(endpoint: Endpoint, _providers: Mapping[str, Endpoint]) -> LaunchPlan:
         argv = [sys.executable, "-m", "forge_dashboard.server", "--host", endpoint.host, "--port", str(endpoint.port)]
         argv += ["--no-static"] if dev else ["--static", str(DIST)]
-        return LaunchPlan(argv=tuple(argv), cwd=REPO_ROOT, env={})
+        # Forward captured snapshot token env vars only to the API server (never to web, browser, or pre-steps).
+        return LaunchPlan(argv=tuple(argv), cwd=REPO_ROOT, env=dict(captured_env))
 
     install = install_stamp()
     build = build_stamp()
@@ -117,9 +126,9 @@ def _web_plan() -> ServiceSpec:
     )
 
 
-def dashboard_specs(*, dev: bool) -> list[ServiceSpec]:
+def dashboard_specs(*, dev: bool, api_env: Mapping[str, str] | None = None) -> list[ServiceSpec]:
     """`api`, plus `web` in dev mode."""
-    specs = [_api_plan(dev)]
+    specs = [_api_plan(dev, api_env=api_env)]
     if dev:
         specs.append(_web_plan())
     return specs

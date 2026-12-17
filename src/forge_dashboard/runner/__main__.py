@@ -12,12 +12,18 @@ from __future__ import annotations
 import argparse
 import asyncio
 import contextlib
+import os
 import signal
 import sys
 import webbrowser
 from collections.abc import Callable, Iterable, Sequence
 
-from forge_dashboard.core.host_config import HostConfigError, load_host_config, validate_reserved_ports
+from forge_dashboard.core.host_config import (
+    SNAPSHOT_SECRET_ENV_VARS,
+    HostConfigError,
+    load_host_config,
+    validate_reserved_ports,
+)
 from forge_dashboard.domain.requirements import DoctorError, read_report
 from forge_dashboard.process import ports
 from forge_dashboard.runner.specs import REPO_ROOT, browser_target, dashboard_specs
@@ -49,7 +55,7 @@ def select(specs: list[ServiceSpec], only: Sequence[str] | None) -> list[Service
 
 def _resolve_reserved_ports(reserved_ports: Iterable[int] | None) -> tuple[int, ...]:
     if reserved_ports is None:
-        return load_host_config().reserved_ports
+        return load_host_config().effective_reserved_ports
     return validate_reserved_ports(reserved_ports)
 
 
@@ -141,13 +147,25 @@ async def run_plain(
     return 0
 
 
+def _capture_and_strip_snapshot_env() -> dict[str, str]:
+    """Capture snapshot token env vars for the API child and drop them from the runner's own environment."""
+    captured: dict[str, str] = {}
+    for name in SNAPSHOT_SECRET_ENV_VARS:
+        value = os.environ.pop(name, None)
+        if value is not None:
+            captured[name] = value
+    return captured
+
+
 def main(argv: Sequence[str] | None = None) -> int:
     args = build_parser().parse_args(argv)
-    specs = select(dashboard_specs(dev=args.dev), args.only)
+    # Remove snapshot secrets from runner's os.environ before any tool check, supervisor, or browser launch.
+    api_env = _capture_and_strip_snapshot_env()
+    specs = select(dashboard_specs(dev=args.dev, api_env=api_env), args.only)
     if args.check:
         problems = _tool_problems()
         try:
-            reserved = load_host_config().reserved_ports
+            reserved = load_host_config().effective_reserved_ports
         except HostConfigError as error:
             problems.append(str(error))
             problems.extend(preflight(specs, reserved_ports=()))
@@ -158,7 +176,7 @@ def main(argv: Sequence[str] | None = None) -> int:
         print("ok" if not problems else f"{len(problems)} problem(s)")
         return 0 if not problems else 1
     try:
-        reserved = load_host_config().reserved_ports
+        reserved = load_host_config().effective_reserved_ports
     except HostConfigError as error:
         raise SystemExit(f"error: {error}") from error
     target = browser_target(args.dev)

@@ -258,6 +258,7 @@ def create_app(
     route_installers: Iterable[RouteInstaller] = (),
     on_ready: Callable[[Runtime], Awaitable[None]] | None = None,
     allowed_hosts: Iterable[str] = LOOPBACK_HOSTS,
+    ready_event: asyncio.Event | None = None,
 ) -> FastAPI:
     """Mount `runtime`'s services on a FastAPI app; storage opens and services start in the lifespan.
 
@@ -268,8 +269,9 @@ def create_app(
         on_ready: Called after every service started (writes the server file).
         allowed_hosts: Host names (no ports) the API answers to, as `Host` and as the host of `Origin`; the default
             is this computer's loopback names.
+        ready_event: Optional event set once services have started and cleared on shutdown.
     """
-    ready = asyncio.Event()
+    ready = ready_event if ready_event is not None else asyncio.Event()
 
     @asynccontextmanager
     async def lifespan(_app: FastAPI) -> AsyncIterator[None]:

@@ -24,6 +24,7 @@ from forge_dashboard.core.service import ActionError, Done, JobRef, NoInput, Pro
 from forge_dashboard.core.tasks import BackgroundTasks, repeat
 from forge_dashboard.core.ui import ui
 from forge_dashboard.domain.commands import render_command
+from forge_dashboard.domain.fleet_snapshot import sanitize_snapshot_text
 from forge_dashboard.domain.summary import (
     SERVICE_STATE_UI,
     DeploymentBrief,
@@ -31,7 +32,7 @@ from forge_dashboard.domain.summary import (
     ServicesFacts,
     ServiceStateName,
 )
-from forge_dashboard.manifest.models import HttpReady, LogReady, NoReady, PinnedPort, PortReady
+from forge_dashboard.manifest.models import DeploymentHealth, HttpReady, LogReady, NoReady, PinnedPort, PortReady
 from forge_dashboard.manifest.models import Service as ManifestService
 from forge_dashboard.process import ports
 from forge_dashboard.services.discovery import ChangeKind
@@ -225,6 +226,7 @@ class ProjectServicesService(Service[ProjectServicesConfig, ProjectServicesState
         self._spec_sources: dict[str, dict[str, tuple[Path, ManifestService]]] = {}
         self._external: dict[tuple[str, str], ExternalInstance] = {}
         self._deployments: dict[tuple[str, str], DeploymentStatus] = {}
+        self._deployment_probes: dict[tuple[str, str], tuple[str, DeploymentHealth | None]] = {}
         self._background = BackgroundTasks()
         self._dirty = False
         projects.listen(self)
@@ -233,7 +235,7 @@ class ProjectServicesService(Service[ProjectServicesConfig, ProjectServicesState
 
     @override
     async def start(self) -> None:
-        reserved = self.runtime.host_config.reserved_ports
+        reserved = self.runtime.host_config.effective_reserved_ports
         for supervisor in self._supervisors.values():
             supervisor.set_reserved_ports(reserved)
         self._background.spawn(
@@ -274,7 +276,7 @@ class ProjectServicesService(Service[ProjectServicesConfig, ProjectServicesState
                 log_tag="dashboard",
                 on_change=self._changed,
                 on_event=self._event_handler(record.id),
-                reserved_ports=self.runtime.host_config.reserved_ports,
+                reserved_ports=self.runtime.host_config.effective_reserved_ports,
             )
         self._sync_specs(record.id)
         self._publish()
@@ -284,6 +286,8 @@ class ProjectServicesService(Service[ProjectServicesConfig, ProjectServicesState
         supervisor = self._supervisors.pop(project_id, None)
         self._records.pop(project_id, None)
         self._spec_sources.pop(project_id, None)
+        for key in [key for key in self._external if key[0] == project_id]:
+            self._external.pop(key, None)
         if supervisor is not None:
             await supervisor.stop_all()
         self._publish()
@@ -444,8 +448,9 @@ class ProjectServicesService(Service[ProjectServicesConfig, ProjectServicesState
                     machine=status.machine,
                 )
             )
+        deployment_statuses = self._deployment_statuses()
         deployments: dict[str, list[DeploymentBrief]] = {}
-        for deployment in self._deployments.values():
+        for deployment in deployment_statuses:
             deployments.setdefault(deployment.project_id, []).append(
                 DeploymentBrief(
                     id=deployment.deployment_id,
@@ -465,9 +470,51 @@ class ProjectServicesService(Service[ProjectServicesConfig, ProjectServicesState
         self.set_state(
             ProjectServicesState(
                 services=statuses,
-                deployments=sorted(self._deployments.values(), key=lambda d: (d.project_id, d.deployment_id)),
+                deployments=deployment_statuses,
             )
         )
+
+    def _deployment_statuses(self) -> list[DeploymentStatus]:
+        statuses: list[DeploymentStatus] = []
+        active_keys: set[tuple[str, str]] = set()
+        for record in self._projects.records():
+            if record.id not in self._records or record.manifest is None:
+                continue
+            for deployment in record.manifest.deployments:
+                key = (record.id, deployment.id)
+                active_keys.add(key)
+                cached = self._deployments.get(key)
+                base = DeploymentStatus(
+                    project_id=record.id,
+                    deployment_id=deployment.id,
+                    label=deployment.label,
+                    url=str(deployment.url),
+                    machine=deployment.machine,
+                    environment=deployment.environment,
+                )
+                probe_signature = (base.url, deployment.health)
+                if (
+                    cached is not None
+                    and deployment.health is not None
+                    and self._deployment_probes.get(key) == probe_signature
+                ):
+                    statuses.append(
+                        base.model_copy(
+                            update={
+                                "health": cached.health,
+                                "status_code": cached.status_code,
+                                "checked_at": cached.checked_at,
+                                "error": cached.error,
+                            }
+                        )
+                    )
+                else:
+                    statuses.append(base)
+        for stale in set(self._deployments) - active_keys:
+            self._deployments.pop(stale, None)
+            self._deployment_probes.pop(stale, None)
+        statuses.sort(key=lambda d: (d.project_id, d.deployment_id))
+        return statuses
 
     def url_for(self, project_id: str, service_id: str) -> str | None:
         """Base URL of a running (supervised or external) service, for HTTP metrics and actions."""
@@ -505,37 +552,50 @@ class ProjectServicesService(Service[ProjectServicesConfig, ProjectServicesState
 
     async def _check_deployments(self) -> None:
         results: dict[tuple[str, str], DeploymentStatus] = {}
-        async with httpx.AsyncClient(timeout=10.0, follow_redirects=True) as client:
+        probes: dict[tuple[str, str], tuple[str, DeploymentHealth | None]] = {}
+        async with httpx.AsyncClient(timeout=10.0, follow_redirects=False, max_redirects=5, trust_env=False) as client:
             for record in self._projects.records():
                 for deployment in record.manifest.deployments if record.manifest is not None else []:
+                    key = (record.id, deployment.id)
+                    url = str(deployment.url)
+                    probes[key] = (url, deployment.health)
                     base = DeploymentStatus(
                         project_id=record.id,
                         deployment_id=deployment.id,
                         label=deployment.label,
-                        url=str(deployment.url),
+                        url=url,
                         machine=deployment.machine,
                         environment=deployment.environment,
                     )
                     if deployment.health is None:
-                        results[(record.id, deployment.id)] = base
+                        results[key] = base
                         continue
-                    target = str(deployment.url).rstrip("/") + "/" + deployment.health.path.lstrip("/")
+                    target = url.rstrip("/") + "/" + deployment.health.path.lstrip("/")
+                    client.cookies.clear()
                     try:
-                        response = await client.get(target)
-                    except httpx.HTTPError as error:
-                        results[(record.id, deployment.id)] = base.model_copy(
-                            update={"health": "down", "checked_at": time.time(), "error": str(error)}
+                        async with client.stream(
+                            "GET", target, follow_redirects=deployment.health.follow_redirects
+                        ) as response:
+                            status_code = response.status_code
+                    except (httpx.HTTPError, httpx.InvalidURL) as error:
+                        results[key] = base.model_copy(
+                            update={
+                                "health": "down",
+                                "checked_at": time.time(),
+                                "error": sanitize_snapshot_text(str(error)),
+                            }
                         )
                         continue
-                    healthy = response.status_code == deployment.health.expect_status
-                    results[(record.id, deployment.id)] = base.model_copy(
+                    healthy = status_code == deployment.health.expect_status
+                    results[key] = base.model_copy(
                         update={
                             "health": "up" if healthy else "down",
-                            "status_code": response.status_code,
+                            "status_code": status_code,
                             "checked_at": time.time(),
                         }
                     )
         self._deployments = results
+        self._deployment_probes = probes
         self._publish()
 
     # --- actions ---

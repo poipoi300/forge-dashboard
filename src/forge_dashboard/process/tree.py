@@ -30,6 +30,8 @@ from pathlib import Path
 
 import psutil
 
+from forge_dashboard.core.host_config import SNAPSHOT_SECRET_ENV_VARS
+
 if sys.platform == "win32":
     from forge_dashboard.process.winjob import JobObject
 
@@ -88,9 +90,14 @@ def resolve_executable(executable: str, env: Mapping[str, str] | None = None) ->
     return resolved
 
 
+def inherited_env() -> dict[str, str]:
+    """Current process environment with dashboard-internal secrets stripped."""
+    return {name: value for name, value in os.environ.items() if name not in SNAPSHOT_SECRET_ENV_VARS}
+
+
 def child_env(overrides: Mapping[str, str] | None = None) -> dict[str, str]:
-    """The environment for a child: ours, unbuffered Python output, then overrides."""
-    return {**os.environ, "PYTHONUNBUFFERED": "1", **(overrides or {})}
+    """The environment for a child: ours (minus dashboard secrets), unbuffered Python output, then overrides."""
+    return {**inherited_env(), "PYTHONUNBUFFERED": "1", **(overrides or {})}
 
 
 def minimal_env(overrides: Mapping[str, str] | None = None) -> dict[str, str]:
@@ -360,7 +367,7 @@ async def _spawn_owned(
     process = await asyncio.create_subprocess_exec(
         *command,
         cwd=str(cwd),
-        env=dict(env) if env is not None else None,
+        env=dict(env) if env is not None else inherited_env(),
         stdin=asyncio.subprocess.PIPE if pipe_stdin else asyncio.subprocess.DEVNULL,
         stdout=asyncio.subprocess.PIPE,
         stderr=asyncio.subprocess.STDOUT if merge_stderr else asyncio.subprocess.PIPE,
@@ -555,11 +562,13 @@ def launch_detached(argv: Sequence[str], cwd: Path) -> int:
         ExecutableNotFoundError: when argv[0] does not resolve.
     """
     executable = resolve_executable(argv[0])
+    detached_env = inherited_env()
     if sys.platform == "win32":
         flags = subprocess.CREATE_NEW_PROCESS_GROUP | subprocess.DETACHED_PROCESS
         process = subprocess.Popen(
             [executable, *argv[1:]],
             cwd=cwd,
+            env=detached_env,
             creationflags=flags,
             stdin=subprocess.DEVNULL,
             stdout=subprocess.DEVNULL,
@@ -570,6 +579,7 @@ def launch_detached(argv: Sequence[str], cwd: Path) -> int:
         process = subprocess.Popen(
             [executable, *argv[1:]],
             cwd=cwd,
+            env=detached_env,
             start_new_session=True,
             stdin=subprocess.DEVNULL,
             stdout=subprocess.DEVNULL,

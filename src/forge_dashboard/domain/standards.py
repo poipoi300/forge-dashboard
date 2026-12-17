@@ -26,6 +26,7 @@ import yaml
 from markdown_it import MarkdownIt
 from pydantic import BaseModel, Field
 
+from forge_dashboard.core.host_config import SNAPSHOT_SECRET_ENV_VARS
 from forge_dashboard.core.ui import ui
 from forge_dashboard.domain.launch import readme_run_section
 from forge_dashboard.manifest import load_manifest
@@ -263,7 +264,10 @@ class ForgeSource:
         return _read(self.root / relative)
 
     def _git(self, *args: str) -> subprocess.CompletedProcess[str]:
-        return subprocess.run(["git", "-C", str(self.root), *args], capture_output=True, text=True, check=False)
+        git_env = {name: value for name, value in os.environ.items() if name not in SNAPSHOT_SECRET_ENV_VARS}
+        return subprocess.run(
+            ["git", "-C", str(self.root), *args], env=git_env, capture_output=True, text=True, check=False
+        )
 
     def slug(self) -> str | None:
         """forge's lower-cased `owner/repo` on GitHub, from its `origin` remote."""
@@ -307,8 +311,12 @@ class ForgeSource:
         """A UTF-8 file's text at a forge revision, or None when that revision has no such file."""
         if self.object_type(f"{revision}:{relative}") != "blob":
             return None
+        git_env = {name: value for name, value in os.environ.items() if name not in SNAPSHOT_SECRET_ENV_VARS}
         result = subprocess.run(
-            ["git", "-C", str(self.root), "show", f"{revision}:{relative}"], capture_output=True, check=False
+            ["git", "-C", str(self.root), "show", f"{revision}:{relative}"],
+            env=git_env,
+            capture_output=True,
+            check=False,
         )
         try:
             return result.stdout.decode("utf-8") if result.returncode == 0 else None

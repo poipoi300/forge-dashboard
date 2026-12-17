@@ -185,7 +185,7 @@ Endpoints that run elsewhere and are monitored, not launched.
 | `url` | URL | required | |
 | `machine` | string | none | Host name or label of the machine it runs on. |
 | `environment` | `production` \| `staging` \| `preview` \| `dev` | `"production"` | |
-| `health` | table | none | `{ path = "/health", expect_status = 200 }`, polled over HTTP(S). `path` is required in the table; `expect_status` defaults to 200. |
+| `health` | table | none | `{ path = "/health", expect_status = 200, follow_redirects = false }`, polled over HTTP(S). `path` is required in the table; `expect_status` defaults to 200; `follow_redirects` defaults to `false` so 3xx redirects (for example, to an SSO login page) are not counted as healthy unless explicitly opted in. |
 
 ## `[[metrics]]` (0..n)
 

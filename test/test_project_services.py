@@ -243,6 +243,112 @@ async def test_deployments_are_probed_over_http(
     assert next(d for d in state.deployments if d.deployment_id == "prod").error == "unreachable"
 
 
+async def test_deployments_do_not_follow_redirects_unless_explicitly_configured(
+    services_env: tuple[ProjectServicesService, ProjectsService, DiscoveryService, JobsService, Runtime],
+    make_project: Callable[..., Path],
+) -> None:
+    services, projects, discovery, _jobs, _runtime = services_env
+    extra = """
+[[deployments]]
+id = "sso"
+label = "SSO Protected"
+url = "https://sso-protected.example.com"
+health = { path = "/health" }
+
+[[deployments]]
+id = "opt-in"
+label = "Opt-In Redirect"
+url = "https://opt-in.example.com"
+health = { path = "/health", follow_redirects = true }
+
+[[deployments]]
+id = "expect-302"
+label = "Expect 302"
+url = "https://expect302.example.com"
+health = { path = "/health", expect_status = 302 }
+
+[[deployments]]
+id = "loop"
+label = "Redirect Loop"
+url = "https://loop.example.com"
+health = { path = "/health", follow_redirects = true }
+
+[[deployments]]
+id = "bad-loc"
+label = "Bad Location"
+url = "https://badloc.example.com"
+health = { path = "/health", follow_redirects = true }
+
+[[deployments]]
+id = "bad-scheme"
+label = "Bad Scheme Redirect"
+url = "https://badscheme.example.com"
+health = { path = "/health", follow_redirects = true }
+"""
+    root = _project(make_project, extra)
+    await discovery.add_project(PathInput(path=str(root)))
+
+    # Pre-probe visibility: manifest deployments appear immediately as unchecked before the first poll.
+    initial = {d.deployment_id: d for d in services.state.deployments}
+    assert set(initial) == {"sso", "opt-in", "expect-302", "loop", "bad-loc", "bad-scheme"}
+    assert all(d.health == "unchecked" for d in initial.values())
+
+    with respx.mock(assert_all_called=False) as router:
+        router.get("https://sso-protected.example.com/health").mock(
+            return_value=httpx.Response(302, headers={"Location": "https://auth.example.com/login"})
+        )
+        router.get("https://auth.example.com/login").mock(return_value=httpx.Response(200, text="login"))
+        router.get("https://opt-in.example.com/health").mock(
+            return_value=httpx.Response(302, headers={"Location": "https://opt-in.example.com/ok"})
+        )
+        router.get("https://opt-in.example.com/ok").mock(return_value=httpx.Response(200, text="ok"))
+        router.get("https://expect302.example.com/health").mock(
+            return_value=httpx.Response(302, headers={"Location": "https://expect302.example.com/next"})
+        )
+        router.get("https://loop.example.com/health").mock(
+            return_value=httpx.Response(302, headers={"Location": "https://loop.example.com/health"})
+        )
+        router.get("https://badloc.example.com/health").mock(
+            return_value=httpx.Response(
+                302, headers={"Location": "http://user:secretpw@badloc.example.com:notaport/x?token=abc"}
+            )
+        )
+        router.get("https://badscheme.example.com/health").mock(
+            return_value=httpx.Response(302, headers={"Location": "javascript:alert(1)"})
+        )
+        state = await services.check_deployments(NoInput())
+
+    by_id = {d.deployment_id: d for d in state.deployments}
+    assert (by_id["sso"].health, by_id["sso"].status_code) == ("down", 302)
+    assert (by_id["opt-in"].health, by_id["opt-in"].status_code) == ("up", 200)
+    assert (by_id["expect-302"].health, by_id["expect-302"].status_code) == ("up", 302)
+    assert by_id["loop"].health == "down" and by_id["loop"].error is not None
+    assert by_id["bad-loc"].health == "down" and by_id["bad-loc"].error is not None
+    assert "secretpw" not in by_id["bad-loc"].error and "token=abc" not in by_id["bad-loc"].error
+    assert by_id["bad-scheme"].health == "down" and by_id["bad-scheme"].error is not None
+
+    briefs = {d.id: d for d in projects.summary("svc").deployments}
+    assert briefs["sso"].health == "down" and briefs["opt-in"].health == "up"
+
+    # Changing health config (e.g. toggling follow_redirects) invalidates cached probe status immediately.
+    manifest_file = root / "forge.project.toml"
+    manifest_file.write_text(
+        manifest_file.read_text(encoding="utf-8").replace(
+            'health = { path = "/health", follow_redirects = true }',
+            'health = { path = "/health", follow_redirects = false }',
+            1,
+        ),
+        encoding="utf-8",
+    )
+    await projects.refresh("svc")
+    reloaded = {d.deployment_id: d for d in services.state.deployments}
+    assert reloaded["opt-in"].health == "unchecked"
+
+    # Removing the project prunes its deployments immediately.
+    await services.project_removed("svc")
+    assert all(d.project_id != "svc" for d in services.state.deployments)
+
+
 # --- the supervisor follows the manifest ---
 
 ServicesEnv = tuple[ProjectServicesService, ProjectsService, DiscoveryService, JobsService, Runtime]

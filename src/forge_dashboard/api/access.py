@@ -16,8 +16,6 @@ keeps working.
 
 from __future__ import annotations
 
-import ipaddress
-import re
 from collections.abc import Iterable
 from urllib.parse import urlsplit
 
@@ -27,39 +25,16 @@ from starlette.middleware.trustedhost import TrustedHostMiddleware
 from starlette.responses import PlainTextResponse
 from starlette.types import ASGIApp, Receive, Scope, Send
 
-LOOPBACK_HOSTS: frozenset[str] = frozenset({"127.0.0.1", "localhost", "::1"})
+from forge_dashboard.core.hosts import LOOPBACK_HOSTS, is_loopback_host, parse_host_name, trusted_host_patterns
 
-_DNS_LABEL = re.compile(r"(?!-)[a-z0-9-]{1,63}(?<!-)")
-
-
-def _ip_literal(name: str) -> ipaddress.IPv4Address | ipaddress.IPv6Address | None:
-    try:
-        return ipaddress.ip_address(name)
-    except ValueError:
-        return None
-
-
-def is_loopback_host(host: str) -> bool:
-    """Whether binding `host` keeps the server reachable from this computer only."""
-    literal = _ip_literal(host)
-    return host == "localhost" or (literal is not None and literal.is_loopback)
-
-
-def parse_host_name(text: str) -> str:
-    """A bare host name or IP literal in the form `Host` and `Origin` carry it: lower-case, no brackets.
-
-    Raises:
-        ValueError: for a wildcard, a port, a scheme, a path, or anything else that is not exactly one host.
-    """
-    name = text.strip().lower()
-    if name.startswith("[") and name.endswith("]"):
-        name = name[1:-1]
-    literal = _ip_literal(name)
-    if literal is not None:
-        return literal.compressed
-    if name and all(_DNS_LABEL.fullmatch(label) for label in name.split(".")):
-        return name
-    raise ValueError(f"{text!r} is not a plain host name or IP address (no wildcard, port, scheme, or path)")
+__all__ = [
+    "LOOPBACK_HOSTS",
+    "OriginGuard",
+    "is_loopback_host",
+    "origin_host",
+    "parse_host_name",
+    "restrict_access",
+]
 
 
 def origin_host(origin: str) -> str | None:
@@ -92,11 +67,9 @@ def restrict_access(app: FastAPI, allowed_hosts: Iterable[str]) -> None:
     """Serve `app` only under `allowed_hosts` and only to origins on them.
 
     Raises:
-        ValueError: when a name is not a plain host name or IP address (a wildcard would disable the check).
+        ValueError: when `allowed_hosts` is empty or a name is not a plain host name or IP address.
     """
-    hosts = frozenset(parse_host_name(name) for name in allowed_hosts)
+    hosts, patterns = trusted_host_patterns(allowed_hosts)
     app.add_middleware(OriginGuard, allowed_hosts=hosts)
-    # Starlette keeps IPv6 literals in brackets when it parses `Host`; its `www.` redirect would answer a name we
-    # never offered.
-    patterns = [f"[{host}]" if ":" in host else host for host in sorted(hosts)]
+    # Starlette's `www.` redirect would answer a name we never offered.
     app.add_middleware(TrustedHostMiddleware, allowed_hosts=patterns, www_redirect=False)
