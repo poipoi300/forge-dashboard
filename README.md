@@ -64,7 +64,13 @@ folders with a `forge.project.toml`, forge itself (the standards source), and
 repos whose `AGENTS.md` and gate config derive from forge's but have no
 manifest yet. Add any other folder by hand, and change the scanned folders,
 in Settings. State lives in the per-user data dir; set
-`FORGE_DASHBOARD_DATA_DIR` to use another.
+`FORGE_DASHBOARD_DATA_DIR` to use another. Host-local reserved ports (skipped by
+dynamic port allocation in both the runner and project services) default to
+`8000` and `8317`; override them per host in `<data_dir>/host.toml`
+(`reserved_ports = [...]`, or `[]` for none) or with
+`FORGE_DASHBOARD_RESERVED_PORTS` (comma-separated ports, or empty to clear; the
+environment variable takes precedence over `host.toml`).
+Pinned services always check live port holders independently.
 
 ## What it does
 

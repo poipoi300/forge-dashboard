@@ -63,8 +63,10 @@ development; the product only changes it through user-triggered actions.
   plus the result's cost, turns, and duration, with known secrets redacted.
   Model, permission mode, and allowed tools are configurable per agent-run
   kind; an adapter that cannot enforce a tool restriction refuses to launch.
-- Ports 8000 and 8317 on this machine belong to other software. Never use
-  them.
+- Dynamic port allocation skips a host-local set of reserved ports (defaulting
+  to 8000 and 8317), configurable per host via `<data_dir>/host.toml`
+  (`reserved_ports`) or `FORGE_DASHBOARD_RESERVED_PORTS`. Pinned services still
+  check live port holders independently of that filter.
 
 ### 2.1 Process supervision
 

@@ -341,6 +341,10 @@ class Supervisor:
             raise RuntimeError(f"service {name!r} is running; stop it before removing it")
         del self.services[name]
 
+    def set_reserved_ports(self, reserved_ports: Iterable[int]) -> None:
+        """Replace the dynamic-allocation reserved port set for subsequent starts."""
+        self._reserved = frozenset(reserved_ports)
+
     # --- queries ---
 
     def snapshot(self) -> list[ServiceStatus]:

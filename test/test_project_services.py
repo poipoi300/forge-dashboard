@@ -3,7 +3,7 @@
 import asyncio
 import socket
 import sys
-from collections.abc import AsyncIterator, Awaitable, Callable
+from collections.abc import AsyncIterator, Awaitable, Callable, Collection, Iterable
 from pathlib import Path
 
 import httpx
@@ -427,3 +427,261 @@ async def test_stop_all_names_the_services_that_would_not_stop(
     with pytest.raises(ActionError, match="could not stop: svc/backend") as failure:
         await services.stop_all(NoInput())
     assert failure.value.status == 500
+
+
+# --- host-local reserved ports (offline, no real network sockets) ---
+
+
+class _FakeProcessHandle:
+    pid = 54321
+
+    def __init__(self) -> None:
+        self._stopped = asyncio.Event()
+
+    def is_alive(self) -> bool:
+        return not self._stopped.is_set()
+
+    def tree_pids(self) -> set[int]:
+        return {self.pid}
+
+    async def lines(self) -> AsyncIterator[str]:
+        await self._stopped.wait()
+        if False:
+            yield ""
+
+    async def wait(self) -> int:
+        await self._stopped.wait()
+        return 0
+
+    async def stop(self, grace_s: float = 0.0, on_stage: Callable[[str], None] | None = None) -> None:
+        self._stopped.set()
+
+
+def _offline_ports(
+    monkeypatch: pytest.MonkeyPatch,
+    *,
+    fallback_port: int = 43210,
+    holders_by_port: dict[int, list[ports.PortHolder]] | None = None,
+) -> list[tuple[int | None, frozenset[int]]]:
+    """Stub port allocation, listener inspection, and process spawning without opening sockets."""
+    from forge_dashboard.process import tree
+    from forge_dashboard.supervisor import core as supervisor_core
+
+    allocated: list[tuple[int | None, frozenset[int]]] = []
+    holders_map = holders_by_port or {}
+
+    def fake_allocate(preferred: int | None, reserved: Collection[int] = ()) -> int:
+        res = frozenset(reserved)
+        allocated.append((preferred, res))
+        if preferred is not None and preferred not in res:
+            return preferred
+        return fallback_port
+
+    def fake_holders(checked: Iterable[int]) -> list[ports.PortHolder]:
+        found: list[ports.PortHolder] = []
+        for port in checked:
+            found.extend(holders_map.get(port, []))
+        return found
+
+    async def fake_spawn(_argv: tuple[str, ...], _cwd: Path, _env: object = None) -> _FakeProcessHandle:
+        return _FakeProcessHandle()
+
+    monkeypatch.setattr(ports, "allocate_port", fake_allocate)
+    monkeypatch.setattr(ports, "holders", fake_holders)
+    monkeypatch.setattr(ports, "port_has_listener", lambda port: bool(holders_map.get(port)))
+    monkeypatch.setattr(ports, "still_running", lambda identities: dict(identities))
+    monkeypatch.setattr(ports, "create_times", lambda _pids: {})
+    monkeypatch.setattr(tree, "spawn", fake_spawn)
+    monkeypatch.setattr(supervisor_core, "READINESS_POLL_S", 0.01)
+    return allocated
+
+
+async def _start_offline_services_env(
+    data_paths: DataPaths, tmp_path: Path, *, reserved_ports: list[int] | None = None
+) -> tuple[ProjectServicesService, DiscoveryService, Runtime]:
+    from forge_dashboard.core.host_config import HostConfig
+
+    host_config = HostConfig(reserved_ports=tuple(reserved_ports)) if reserved_ports is not None else None
+    runtime = Runtime(data_paths, host_config=host_config)
+    jobs = JobsService(runtime)
+    discovery = DiscoveryService(runtime, jobs)
+    manifests = ManifestsService(runtime)
+    projects = ProjectsService(runtime, discovery, manifests)
+    services = ProjectServicesService(runtime, projects, jobs)
+    runtime.register([jobs, manifests, projects, services, discovery])
+    await runtime.open()
+    await runtime.db.kv_put("config", "discovery", {"roots": [str(tmp_path / "none")]})
+    await runtime.db.kv_put("config", "services", {"external_scan_s": 600, "deployment_check_s": 3600})
+    await runtime.start()
+    return services, discovery, runtime
+
+
+async def test_project_services_respects_host_config_reserved_ports_and_allows_unreserved_8000(
+    data_paths: DataPaths,
+    tmp_path: Path,
+    make_project: Callable[..., Path],
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from forge_dashboard.core.host_config import RESERVED_PORTS_ENV
+
+    manifest = f"""
+[[services]]
+id = "pref-reserved"
+label = "Pref Reserved"
+argv = ["{PYTHON}", "-c", "pass"]
+port = {{ policy = "dynamic", preferred = 9100 }}
+ready = {{ kind = "none" }}
+
+[[services]]
+id = "pref-8000"
+label = "Pref 8000"
+argv = ["{PYTHON}", "-c", "pass"]
+port = {{ policy = "dynamic", preferred = 8000 }}
+ready = {{ kind = "none" }}
+"""
+    root = make_project("Svc", manifest=MANIFEST + manifest)
+
+    # 1. Default config reserves (8000, 8317): 8000 is skipped, 9100 is allowed.
+    allocated = _offline_ports(monkeypatch, fallback_port=41001)
+    services, discovery, runtime = await _start_offline_services_env(data_paths, tmp_path)
+    try:
+        await discovery.add_project(PathInput(path=str(root)))
+        await services.start_service(ServiceRef(project_id="svc", service_id="pref-8000"))
+        await wait_for(lambda: _state_of(services, "pref-8000") == "running")
+        by_id = {s.service_id: s for s in services.state.services}
+        assert by_id["pref-8000"].port == 41001
+        assert allocated == [(8000, frozenset({8000, 8317}))]
+    finally:
+        await runtime.stop()
+
+    # 2. host.toml overrides reserved ports to [9100]: 9100 is skipped, 8000 is allowed.
+    data_paths.host_config.write_text("reserved_ports = [9100]\n", encoding="utf-8")
+    allocated = _offline_ports(monkeypatch, fallback_port=41002)
+    services, discovery, runtime = await _start_offline_services_env(data_paths, tmp_path)
+    try:
+        await discovery.add_project(PathInput(path=str(root)))
+        await services.start_service(ServiceRef(project_id="svc", service_id="pref-reserved"))
+        await services.start_service(ServiceRef(project_id="svc", service_id="pref-8000"))
+        await wait_for(
+            lambda: _state_of(services, "pref-reserved") == "running" and _state_of(services, "pref-8000") == "running"
+        )
+        by_id = {s.service_id: s for s in services.state.services}
+        assert by_id["pref-reserved"].port == 41002
+        assert by_id["pref-8000"].port == 8000
+    finally:
+        await runtime.stop()
+
+    # 3. Env var overrides host.toml (empty clears all reserved ports).
+    monkeypatch.setenv(RESERVED_PORTS_ENV, "")
+    allocated = _offline_ports(monkeypatch, fallback_port=41003)
+    services, discovery, runtime = await _start_offline_services_env(data_paths, tmp_path)
+    try:
+        await discovery.add_project(PathInput(path=str(root)))
+        await services.start_service(ServiceRef(project_id="svc", service_id="pref-reserved"))
+        await wait_for(lambda: _state_of(services, "pref-reserved") == "running")
+        by_id = {s.service_id: s for s in services.state.services}
+        assert by_id["pref-reserved"].port == 9100
+        assert allocated == [(9100, frozenset())]
+    finally:
+        await runtime.stop()
+
+    # 4. Explicit Runtime host_config injection overrides host.toml and env.
+    allocated = _offline_ports(monkeypatch, fallback_port=41004)
+    services, discovery, runtime = await _start_offline_services_env(data_paths, tmp_path, reserved_ports=[9100])
+    try:
+        await discovery.add_project(PathInput(path=str(root)))
+        await services.start_service(ServiceRef(project_id="svc", service_id="pref-reserved"))
+        await wait_for(lambda: _state_of(services, "pref-reserved") == "running")
+        by_id = {s.service_id: s for s in services.state.services}
+        assert by_id["pref-reserved"].port == 41004
+    finally:
+        await runtime.stop()
+
+    # 5. Stopping and restarting the same Runtime reloads host.toml into existing supervisors.
+    monkeypatch.delenv(RESERVED_PORTS_ENV, raising=False)
+    data_paths.host_config.write_text("reserved_ports = [9100]\n", encoding="utf-8")
+    allocated = _offline_ports(monkeypatch, fallback_port=41005)
+    services, discovery, runtime = await _start_offline_services_env(data_paths, tmp_path)
+    try:
+        await discovery.add_project(PathInput(path=str(root)))
+        await runtime.stop()
+        data_paths.host_config.write_text("reserved_ports = []\n", encoding="utf-8")
+        await runtime.start()
+        await services.start_service(ServiceRef(project_id="svc", service_id="pref-reserved"))
+        await wait_for(lambda: _state_of(services, "pref-reserved") == "running")
+        by_id = {s.service_id: s for s in services.state.services}
+        assert by_id["pref-reserved"].port == 9100
+        assert allocated == [(9100, frozenset())]
+    finally:
+        await runtime.stop()
+
+
+async def test_pinned_services_check_live_holders_independently_of_reserved_ports(
+    data_paths: DataPaths,
+    tmp_path: Path,
+    make_project: Callable[..., Path],
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    manifest = f"""
+[[services]]
+id = "pinned-reserved"
+label = "Pinned Reserved"
+argv = ["{PYTHON}", "-c", "pass"]
+port = {{ policy = "pinned", port = 9100, evidence = "fixture client" }}
+ready = {{ kind = "none" }}
+
+[[services]]
+id = "pinned-unreserved"
+label = "Pinned Unreserved"
+argv = ["{PYTHON}", "-c", "pass"]
+port = {{ policy = "pinned", port = 8000, evidence = "fixture client" }}
+ready = {{ kind = "none" }}
+"""
+    root = make_project("Svc", manifest=MANIFEST + manifest)
+    data_paths.root.mkdir(parents=True, exist_ok=True)
+    data_paths.host_config.write_text("reserved_ports = [9100]\n", encoding="utf-8")
+
+    # Pinned port 9100 is in reserved_ports, but has no live holder -> starts on 9100.
+    # Pinned port 8000 is NOT in reserved_ports, but has a foreign live holder -> blocked.
+    foreign = ports.PortHolder(port=8000, pid=9999, name="foreign-app", cmdline=(), cwd=None, create_time=10.0)
+    _offline_ports(monkeypatch, holders_by_port={8000: [foreign]})
+    services, discovery, runtime = await _start_offline_services_env(data_paths, tmp_path)
+    try:
+        await discovery.add_project(PathInput(path=str(root)))
+        await services.start_service(ServiceRef(project_id="svc", service_id="pinned-reserved"))
+        await services.start_service(ServiceRef(project_id="svc", service_id="pinned-unreserved"))
+        await wait_for(
+            lambda: (
+                _state_of(services, "pinned-reserved") == "running"
+                and _state_of(services, "pinned-unreserved") == "blocked"
+            )
+        )
+        by_id = {s.service_id: s for s in services.state.services}
+        assert by_id["pinned-reserved"].port == 9100
+        assert by_id["pinned-unreserved"].blocked_by == "foreign-app (pid 9999)"
+    finally:
+        await runtime.stop()
+
+    # Pinned port 9100 IS in reserved_ports AND has a foreign live holder -> blocked by live holder.
+    foreign_reserved = ports.PortHolder(port=9100, pid=8888, name="other-app", cmdline=(), cwd=None, create_time=20.0)
+    _offline_ports(monkeypatch, holders_by_port={9100: [foreign_reserved]})
+    services, discovery, runtime = await _start_offline_services_env(data_paths, tmp_path)
+    try:
+        await discovery.add_project(PathInput(path=str(root)))
+        await services.start_service(ServiceRef(project_id="svc", service_id="pinned-reserved"))
+        await wait_for(lambda: _state_of(services, "pinned-reserved") == "blocked")
+        by_id = {s.service_id: s for s in services.state.services}
+        assert by_id["pinned-reserved"].blocked_by == "other-app (pid 8888)"
+    finally:
+        await runtime.stop()
+
+
+async def test_runtime_open_fails_on_invalid_host_config_before_opening_database(data_paths: DataPaths) -> None:
+    from forge_dashboard.core.host_config import HostConfigError
+
+    data_paths.root.mkdir(parents=True, exist_ok=True)
+    data_paths.host_config.write_text("reserved_ports = [0]\n", encoding="utf-8")
+    runtime = Runtime(data_paths)
+    with pytest.raises(HostConfigError, match=r"host\.toml"):
+        await runtime.open()
+    assert not data_paths.database.exists()

@@ -81,6 +81,15 @@ to their section.
 - **A start is active immediately.** `Supervisor.start` moves the service to
   `starting` before its task first runs, so a dependent waiting for readiness
   never mistakes a just-started provider for a stopped one.
+- **Host-local reserved ports live in one config.** `core/host_config.py` loads
+  `reserved_ports` from `<data_dir>/host.toml` with
+  `FORGE_DASHBOARD_RESERVED_PORTS` taking precedence over the file and
+  `(8000, 8317)` as the default when neither overrides it. Keeping this outside
+  SQLite lets both the runner (before any database opens) and
+  `ProjectServicesService` share one source of truth, and keeps state-backup
+  restores from overwriting another machine's port reservations. Only dynamic
+  port allocation filters against the reserved set; pinned services still check
+  live port holders directly.
 
 ## Services framework
 
