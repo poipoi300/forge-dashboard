@@ -56,7 +56,7 @@ describe("privacy registry classification", () => {
       "Notification.title",
       "PinnedMetric.unit",
       "ForkStatus.upstream_url",
-      "ClaudeSession.first_prompt",
+      "AgentSession.first_prompt",
     ];
     for (const field of identifying) {
       expect(classifyField(field)).toBe("identifying");

@@ -115,7 +115,7 @@ export const PUBLIC_FIELDS: ReadonlySet<string> = new Set<KnownPrivacyField>([
   "AgentRunRecord.outcome",
   "AgentRunRecord.provider",
   "AgentsState.harness_provider",
-  "ClaudeSession.provider",
+  "AgentSession.provider",
   "HarnessConfig.provider",
   "BranchRun.state",
   "BranchRun.kind",

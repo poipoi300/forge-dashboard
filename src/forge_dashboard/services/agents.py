@@ -47,10 +47,10 @@ from forge_dashboard.core.service import ActionError, JobRef, NoInput, ProjectRe
 from forge_dashboard.core.tasks import repeat
 from forge_dashboard.core.ui import ui
 from forge_dashboard.domain import agent_sessions, harness
-from forge_dashboard.domain.admission import AdmissionDenied, ProviderRoute
+from forge_dashboard.domain.admission import AdmissionDenied
 from forge_dashboard.domain.agent_issue import REPORT_INSTRUCTIONS, AgentIssueReport
 from forge_dashboard.domain.agent_sessions import AgentProcess, AgentSession
-from forge_dashboard.domain.harness import HarnessConfig, HarnessProvider, RunKind, RunKinds, RunResult
+from forge_dashboard.domain.harness import HarnessConfig, RunKind, RunKinds, RunResult
 from forge_dashboard.domain.issue_lifecycle import (
     CouncilProposal,
     IssueEvidence,
@@ -58,6 +58,12 @@ from forge_dashboard.domain.issue_lifecycle import (
     IssueLifecycle,
     IssueProposal,
     IssueStage,
+)
+from forge_dashboard.domain.providers import (
+    PROVIDER_ROUTE_LABELS,
+    HarnessProvider,
+    ProviderRoute,
+    is_provider_route,
 )
 from forge_dashboard.domain.vouch import VouchSubject
 from forge_dashboard.github.fetch import RepoSnapshot
@@ -183,13 +189,13 @@ class AgentRunRecord(BaseModel):
 
 class AgentsConfig(BaseModel):
     harness: HarnessConfig = Field(default_factory=HarnessConfig, json_schema_extra=ui(group="Harness"))
-    harness_route: Literal["claude", "codex", "grok"] | None = Field(
+    harness_route: ProviderRoute | None = Field(
         None,
         json_schema_extra=ui(
             group="Harness",
             advanced=True,
             widget="select",
-            enum_labels={"claude": "Claude", "codex": "Codex", "grok": "Grok"},
+            enum_labels=PROVIDER_ROUTE_LABELS,
             help="Provider served by the harness. Manual review uses this route, the executable name, or Claude.",
         ),
     )
@@ -420,26 +426,21 @@ def _git_rules() -> str:
     )
 
 
-HarnessRoute = Literal["claude", "codex", "grok"]
 # Stands in for a stored harness that no longer validates, so the rest of the saved config still loads.
 _STAND_IN_HARNESS = HarnessConfig(provider="custom", command=[])
 
 
-def provider_route_of(config: AgentsConfig) -> HarnessRoute | None:
+def provider_route_of(config: AgentsConfig) -> ProviderRoute | None:
     """The provider route served by `config`, if it matches a known automation route."""
     if config.harness_route is not None:
         return config.harness_route
     provider = harness.effective_provider(config.harness)
-    if provider in ("claude", "codex", "grok"):
+    if is_provider_route(provider):
         return provider
     executable = harness.executable_of(config.harness) if provider == "custom" else ""
     stem = Path(executable).stem.lower() if executable else ""
-    if stem == "claude":
-        return "claude"
-    if stem == "codex":
-        return "codex"
-    if stem == "grok":
-        return "grok"
+    if is_provider_route(stem):
+        return stem
     return None
 
 
@@ -479,7 +480,8 @@ class AgentsService(Service[AgentsConfig, AgentsState], ProjectListener):
         self._branch_actions: WeakValueDictionary[int, asyncio.Lock] = WeakValueDictionary()
         self._harness_error: str | None = None
         # The stored harness that failed to load while `_STAND_IN_HARNESS` takes its place in `config`.
-        self._unloadable_harness: JsonValue | None = None
+        self._has_unloadable_harness: bool = False
+        self._unloadable_harness: JsonValue = None
         projects.listen(self)
 
     def connect_github(
@@ -526,6 +528,7 @@ class AgentsService(Service[AgentsConfig, AgentsState], ProjectListener):
     async def load_config(self) -> None:
         """Preserve surrounding `kinds` and insight paths if a saved custom harness needs migration."""
         self._harness_error = None
+        self._has_unloadable_harness = False
         self._unloadable_harness = None
         stored = await self.runtime.db.kv_get("config", self.id)
         if stored is None:
@@ -541,6 +544,7 @@ class AgentsService(Service[AgentsConfig, AgentsState], ProjectListener):
                 except ValidationError:
                     pass
                 else:
+                    self._has_unloadable_harness = True
                     self._unloadable_harness = stored["harness"]
                     detail = "; ".join(item["msg"] for item in error.errors())
                     self._harness_error = (
@@ -584,12 +588,13 @@ class AgentsService(Service[AgentsConfig, AgentsState], ProjectListener):
     async def _persist_config(self, config: AgentsConfig) -> None:
         # Until the harness itself is edited, store the one that failed to load rather than its blank stand-in,
         # so a restart still reports why the harness is disabled.
-        if self._unloadable_harness is not None and config.harness == _STAND_IN_HARNESS:
+        if self._has_unloadable_harness and config.harness == _STAND_IN_HARNESS:
             stored = {**config.model_dump(mode="json"), "harness": self._unloadable_harness}
             await self.runtime.db.kv_put("config", self.id, stored)
             return
-        self._unloadable_harness = None
         await super()._persist_config(config)
+        self._has_unloadable_harness = False
+        self._unloadable_harness = None
 
     @override
     async def on_config_changed(self, previous: AgentsConfig) -> None:
@@ -602,7 +607,7 @@ class AgentsService(Service[AgentsConfig, AgentsState], ProjectListener):
     async def project_upserted(self, record: ProjectRecord) -> None:
         await self._insight_for([record], await asyncio.to_thread(agent_sessions.running_agent_processes))
 
-    def active_provider_route(self) -> HarnessRoute | None:
+    def active_provider_route(self) -> ProviderRoute | None:
         """The provider route currently served by the configured harness, if it matches a known route."""
         return provider_route_of(self.config)
 
@@ -700,7 +705,7 @@ class AgentsService(Service[AgentsConfig, AgentsState], ProjectListener):
             raise ModelAdmissionError("automated issue delegation requires a quota-backed sandbox route", status=409)
         cfg = config_snapshot if config_snapshot is not None else self.config
         settings = getattr(cfg.kinds, kind)
-        review_route: HarnessRoute | None = (provider_route_of(cfg) or "claude") if kind == "review" else None
+        review_route: ProviderRoute | None = (provider_route_of(cfg) or "claude") if kind == "review" else None
         run_id = f"{time.strftime('%Y%m%d-%H%M%S')}-{uuid.uuid4().hex[:6]}"
         transcript_path = self.runtime.paths.transcripts / f"{run_id}.jsonl"
         prompt_path = self.runtime.paths.transcripts / f"{run_id}.prompt.md"
@@ -838,29 +843,35 @@ class AgentsService(Service[AgentsConfig, AgentsState], ProjectListener):
                 await permit_stack.aclose()
                 dispatch = await permit_stack.enter_async_context(self._model_call(context, project_id, kind, run_id))
             route = dispatch.provider if dispatch is not None else review_route
+            route_argv: list[str] = []
+            route_stdin: bytes | None = None
+            if route is not None:
+                try:
+                    route_argv, route_stdin = harness.subscription_command(
+                        route,
+                        dispatch.executable if dispatch is not None else route,
+                        settings,
+                        prompt,
+                        str(prompt_path),
+                        review=kind == "review",
+                    )
+                except ValueError as error:
+                    raise ActionError(str(error), status=409) from error
 
             async def start(on_line: Callable[[str], None]) -> tree.CompletedRun:
                 if route is None:
                     return await start_manual(on_line)
-                argv, stdin = harness.subscription_command(
-                    route,
-                    dispatch.executable if dispatch is not None else route,
-                    settings,
-                    prompt,
-                    str(prompt_path),
-                    review=kind == "review",
-                )
                 if dispatch is not None:
                     await dispatch.confirm()
                 if before_spawn is not None:
                     await before_spawn()
                 return await tree.stream(
-                    argv,
+                    route_argv,
                     cwd,
                     tree.minimal_env(),
                     on_line,
                     timeout_s=settings.timeout_s,
-                    stdin=stdin,
+                    stdin=route_stdin,
                     pass_fds=dispatch.pass_fds if dispatch is not None else (),
                 )
 

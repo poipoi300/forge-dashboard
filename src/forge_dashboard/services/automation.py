@@ -14,7 +14,8 @@ from pydantic import BaseModel, ConfigDict, Field, StringConstraints, model_vali
 from forge_dashboard.core.service import ActionError, NoInput, Service
 from forge_dashboard.core.ui import ui
 from forge_dashboard.domain.admission import AdmissionDenied, QuotaLedger, QuotaPolicy
-from forge_dashboard.domain.admission import ProviderRoute as ProviderRoute
+from forge_dashboard.domain.providers import PROVIDER_ROUTE_LABELS
+from forge_dashboard.domain.providers import ProviderRoute as ProviderRoute
 from forge_dashboard.github.remote import GITHUB_OWNER_PATTERN, GITHUB_SLUG_PATTERN, origin_github_slug
 from forge_dashboard.services.admission import ModelAdmission, provider_executable, refresh_usage
 
@@ -89,7 +90,7 @@ class RepoAutomationPolicy(BaseModel):
     provider_route: ProviderRoute = Field(
         title="Provider route",
         description="Provider account to use for this repository's automated model calls.",
-        json_schema_extra=ui(enum_labels={"claude": "Claude", "codex": "Codex", "grok": "Grok"}),
+        json_schema_extra=ui(enum_labels=PROVIDER_ROUTE_LABELS),
     )
     quota_weight: int = Field(
         1,

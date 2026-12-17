@@ -10,7 +10,7 @@ import sys
 import threading
 import time
 from collections.abc import AsyncIterator, Awaitable, Callable
-from contextlib import aclosing, asynccontextmanager
+from contextlib import aclosing, asynccontextmanager, suppress
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
 from typing import Literal, cast
@@ -25,6 +25,7 @@ from test_github_service import issue_json
 from testing_support import FAKE_HARNESS, fake_harness_config, wait_for
 
 from forge_dashboard import gitops, worktrees, write_broker
+from forge_dashboard.api.app import create_app
 from forge_dashboard.branchwork import INTERRUPTED, BranchReview, BranchRun, BranchRunState
 from forge_dashboard.core.paths import DataPaths
 from forge_dashboard.core.runtime import Runtime
@@ -37,7 +38,7 @@ from forge_dashboard.domain.admission import (
     QuotaSnapshot,
     QuotaWindow,
 )
-from forge_dashboard.domain.harness import HarnessConfig, RunKindSettings
+from forge_dashboard.domain.harness import HarnessConfig, HarnessProvider, RunKinds, RunKindSettings
 from forge_dashboard.domain.issue_lifecycle import CouncilProposal, IssueGeneration, IssueProposal, IssueStage
 from forge_dashboard.domain.vouch import ContentEdit, TimelineEvent, VouchSubject
 from forge_dashboard.github.auth import AuthSource, GitHubAuth
@@ -291,6 +292,7 @@ async def agents_env(
         )
 
     monkeypatch.setattr("forge_dashboard.services.automation.refresh_usage", quota_feed)
+    monkeypatch.setattr("forge_dashboard.domain.agent_sessions.running_agent_processes", list)
     automation = AutomationService(runtime)
     agents = AgentsService(runtime, projects, jobs, checks, automation)
     github = FakeGitHub()
@@ -1880,6 +1882,37 @@ async def test_legacy_prompt_in_argv_disables_only_harness_and_preserves_other_s
     stored = await runtime.db.kv_get("config", "agents")
     assert isinstance(stored, dict) and stored["grok_sessions_dir"] == str(tmp_path / "grok")
     assert stored["harness"] == {"provider": "custom", "command": ["my-agent", "{prompt}"], "stdin": None}
+
+    # A second unrelated edit over the HTTP config endpoint also keeps the original legacy harness intact.
+    async with httpx.AsyncClient(
+        transport=httpx.ASGITransport(app=create_app(runtime)), base_url="http://127.0.0.1:8760"
+    ) as client:
+        current = (await client.get("/api/services/agents/config")).json()
+        current["t3_state_db_path"] = str(tmp_path / "t3.sqlite")
+        response = await client.put("/api/services/agents/config", json=current)
+        assert response.status_code == 200
+    stored_after_http = await runtime.db.kv_get("config", "agents")
+    assert isinstance(stored_after_http, dict)
+    assert stored_after_http["t3_state_db_path"] == str(tmp_path / "t3.sqlite")
+    assert stored_after_http["harness"] == {"provider": "custom", "command": ["my-agent", "{prompt}"], "stdin": None}
+
+    await agents.load_config()
+    agents._refresh_harness()
+    assert "incompatible" in ((await agents.harness_status(NoInput())).error or "")
+
+    # Stored `"harness": null` is also preserved across unrelated edits rather than overwritten with a blank stand-in.
+    await runtime.db.kv_put(
+        "config",
+        "agents",
+        {"harness": None, "codex_sessions_dir": custom_codex_dir},
+    )
+    await agents.load_config()
+    agents._refresh_harness()
+    assert "incompatible" in ((await agents.harness_status(NoInput())).error or "")
+    await agents.update_config(agents.config.model_copy(update={"grok_sessions_dir": str(tmp_path / "grok-null")}))
+    stored_null = await runtime.db.kv_get("config", "agents")
+    assert isinstance(stored_null, dict) and stored_null["harness"] is None
+    assert stored_null["grok_sessions_dir"] == str(tmp_path / "grok-null")
     await agents.load_config()
     agents._refresh_harness()
     assert "incompatible" in ((await agents.harness_status(NoInput())).error or "")
@@ -1894,6 +1927,139 @@ async def test_legacy_prompt_in_argv_disables_only_harness_and_preserves_other_s
     # Updating to a valid harness clears the migration error cleanly.
     await agents.update_config(agents.config.model_copy(update={"harness": fake_harness_config()}))
     assert (await agents.harness_status(NoInput())).error is None
+
+
+async def test_subscription_command_rejection_fails_before_recording_agent_run(
+    agents_env: AgentsEnv,
+    make_project: Callable[..., Path],
+    git: Git,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    agents, _projects, discovery, jobs, _github, runtime = agents_env
+    alpha = make_project("Alpha")
+    git(alpha, "remote", "add", "origin", "https://github.com/team/widget.git")
+    await discovery.add_project(PathInput(path=str(alpha)))
+    automation = cast(AutomationService, runtime.services["automation"])
+    policy = RepoAutomationPolicy(repo="team/widget", owner="maintainer", enabled=True, provider_route="claude")
+    await automation.update_config(AutomationConfig(repositories=(policy,)))
+    monkeypatch.setattr("forge_dashboard.services.automation.provider_executable", lambda _route: "claude-fixture")
+    await agents.update_config(
+        agents.config.model_copy(
+            update={
+                "kinds": RunKinds(
+                    update_deps=RunKindSettings(
+                        permission_mode="bypassPermissions",
+                        allowed_tools=["Read", "Bash(uv run:*)"],
+                    )
+                )
+            }
+        )
+    )
+    cwd = runtime.paths.worktrees / "sub-reject"
+    cwd.mkdir()
+
+    async def body(context: JobContext) -> JobOutcome:
+        await agents.run_agent(context, kind="update_deps", project_id="alpha", prompt="fix", cwd=cwd)
+        return JobOutcome()
+
+    job = await jobs.submit(
+        kind="agents.test-sub-reject",
+        title="Test subscription refusal",
+        work=body,
+        project_id="alpha",
+        automated=True,
+    )
+    final = await jobs.wait(job.job_id)
+    assert final.status is JobStatus.FAILED and final.error is not None and "bypassPermissions" in final.error
+    assert (await agents.runs(RunsInput(project_id="alpha"))).runs == []
+
+
+def _process_is_dead(proc: psutil.Process) -> bool:
+    try:
+        return not proc.is_running() or proc.status() == psutil.STATUS_ZOMBIE
+    except (psutil.NoSuchProcess, psutil.AccessDenied):
+        return True
+
+
+def _write_adapter_shim(bin_dir: Path, name: str, script: Path) -> None:
+    if sys.platform == "win32":
+        shim = bin_dir / f"{name}.cmd"
+        shim.write_text(f'@"{sys.executable}" "{script}" %*\r\n', encoding="utf-8", newline="")
+        return
+    shim = bin_dir / name
+    shim.write_text(f'#!/bin/sh\nexec "{sys.executable}" "{script}" "$@"\n', encoding="utf-8")
+    shim.chmod(0o755)
+
+
+@pytest.mark.parametrize("adapter", ["claude", "codex", "grok", "opencode", "custom"])
+async def test_cancelling_running_agent_kills_process_tree_across_all_adapters(
+    agents_env: AgentsEnv,
+    make_project: Callable[..., Path],
+    git: Git,
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    adapter: HarnessProvider,
+) -> None:
+    agents, _projects, discovery, jobs, _github, _runtime = agents_env
+    alpha = make_project("Alpha")
+    await discovery.add_project(PathInput(path=str(alpha)))
+
+    pid_marker = tmp_path / f"{adapter}-pids.json"
+    stub_py = tmp_path / f"{adapter}_tree_stub.py"
+    stub_py.write_text(
+        "import json, os, pathlib, subprocess, sys, time\n"
+        "child = subprocess.Popen([sys.executable, '-c', 'import time; time.sleep(120)'])\n"
+        f"marker = pathlib.Path({str(pid_marker)!r})\n"
+        "tmp = marker.with_suffix('.tmp')\n"
+        "tmp.write_text(json.dumps([os.getpid(), child.pid]), encoding='utf-8')\n"
+        "tmp.replace(marker)\n"
+        "time.sleep(120)\n",
+        encoding="utf-8",
+    )
+    if adapter == "custom":
+        harness_cfg = HarnessConfig(provider="custom", command=[sys.executable, str(stub_py)], stdin=None)
+    else:
+        bin_dir = tmp_path / f"bin-{adapter}"
+        bin_dir.mkdir()
+        _write_adapter_shim(bin_dir, adapter, stub_py)
+        monkeypatch.setenv("PATH", f"{bin_dir}{os.pathsep}{os.environ.get('PATH', '')}")
+        harness_cfg = HarnessConfig(provider=adapter)
+
+    await agents.update_config(
+        agents.config.model_copy(
+            update={
+                "harness": harness_cfg,
+                "kinds": RunKinds(update_deps=RunKindSettings()),
+            }
+        )
+    )
+
+    processes: list[psutil.Process] = []
+    try:
+        ref = await agents.update_dependencies(UpdateDepsInput(project_id="alpha"))
+        await wait_for(pid_marker.is_file, timeout_s=10)
+        pids = json.loads(pid_marker.read_text(encoding="utf-8"))
+        assert len(pids) == 2
+        for pid in pids:
+            with suppress(psutil.NoSuchProcess):
+                processes.append(psutil.Process(pid))
+        assert len(processes) == 2
+
+        await jobs.cancel(JobIdInput(job_id=ref.job_id))
+        assert (await jobs.wait(ref.job_id)).status is JobStatus.CANCELLED
+
+        await wait_for(lambda: all(_process_is_dead(proc) for proc in processes), timeout_s=10)
+        [agent_run] = (await agents.runs(RunsInput(project_id="alpha"))).runs
+        assert (agent_run.provider, agent_run.outcome) == (adapter, "cancelled")
+        assert agent_run.ended_at is not None
+        [branch_run] = (await agents.branch_runs(BranchRunsInput(project_id="alpha"))).runs
+        assert branch_run.state is BranchRunState.DISCARDED
+        assert not Path(branch_run.worktree).exists() and git(alpha, "branch", "--list", "forge-deps/*") == ""
+    finally:
+        for proc in processes:
+            with suppress(psutil.NoSuchProcess, psutil.AccessDenied):
+                if proc.is_running():
+                    proc.kill()
 
 
 async def test_stream_callback_failure_kills_child_and_finalizes_run_as_failed(

@@ -8242,6 +8242,113 @@
         ],
         "title": "AgentRunRecord"
       },
+      "AgentSession": {
+        "properties": {
+          "id": {
+            "type": "string",
+            "title": "Id",
+            "x-ui": {
+              "format": "code"
+            }
+          },
+          "provider": {
+            "type": "string",
+            "enum": [
+              "claude",
+              "codex",
+              "grok",
+              "opencode",
+              "t3"
+            ],
+            "title": "Provider",
+            "default": "claude",
+            "x-ui": {
+              "format": "badge"
+            }
+          },
+          "start": {
+            "type": "number",
+            "title": "Start",
+            "x-ui": {
+              "format": "relative-time"
+            }
+          },
+          "end": {
+            "type": "number",
+            "title": "End",
+            "x-ui": {
+              "format": "relative-time",
+              "help": "The last recorded activity."
+            }
+          },
+          "duration_s": {
+            "type": "number",
+            "title": "Duration S",
+            "x-ui": {
+              "format": "duration",
+              "short_label": "duration"
+            }
+          },
+          "first_prompt": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "First Prompt",
+            "x-ui": {
+              "help": "First line of the first prompt typed."
+            }
+          },
+          "cwd": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Cwd",
+            "x-ui": {
+              "format": "path",
+              "help": "Where the session started."
+            }
+          },
+          "message_count": {
+            "type": "integer",
+            "title": "Message Count",
+            "x-ui": {
+              "help": "User and assistant records.",
+              "short_label": "messages"
+            }
+          },
+          "transcript_path": {
+            "type": "string",
+            "title": "Transcript Path",
+            "x-ui": {
+              "format": "path"
+            }
+          }
+        },
+        "type": "object",
+        "required": [
+          "id",
+          "provider",
+          "start",
+          "end",
+          "duration_s",
+          "first_prompt",
+          "cwd",
+          "message_count",
+          "transcript_path"
+        ],
+        "title": "AgentSession",
+        "description": "One agent session recorded in a transcript or session store."
+      },
       "AgentsConfig": {
         "properties": {
           "harness": {
@@ -10194,113 +10301,6 @@
           "last_run_url",
           "open_pr_checks"
         ]
-      },
-      "ClaudeSession": {
-        "properties": {
-          "id": {
-            "type": "string",
-            "title": "Id",
-            "x-ui": {
-              "format": "code"
-            }
-          },
-          "provider": {
-            "type": "string",
-            "enum": [
-              "claude",
-              "codex",
-              "grok",
-              "opencode",
-              "t3"
-            ],
-            "title": "Provider",
-            "default": "claude",
-            "x-ui": {
-              "format": "badge"
-            }
-          },
-          "start": {
-            "type": "number",
-            "title": "Start",
-            "x-ui": {
-              "format": "relative-time"
-            }
-          },
-          "end": {
-            "type": "number",
-            "title": "End",
-            "x-ui": {
-              "format": "relative-time",
-              "help": "The last recorded activity."
-            }
-          },
-          "duration_s": {
-            "type": "number",
-            "title": "Duration S",
-            "x-ui": {
-              "format": "duration",
-              "short_label": "duration"
-            }
-          },
-          "first_prompt": {
-            "anyOf": [
-              {
-                "type": "string"
-              },
-              {
-                "type": "null"
-              }
-            ],
-            "title": "First Prompt",
-            "x-ui": {
-              "help": "First line of the first prompt typed."
-            }
-          },
-          "cwd": {
-            "anyOf": [
-              {
-                "type": "string"
-              },
-              {
-                "type": "null"
-              }
-            ],
-            "title": "Cwd",
-            "x-ui": {
-              "format": "path",
-              "help": "Where the session started."
-            }
-          },
-          "message_count": {
-            "type": "integer",
-            "title": "Message Count",
-            "x-ui": {
-              "help": "User and assistant records.",
-              "short_label": "messages"
-            }
-          },
-          "transcript_path": {
-            "type": "string",
-            "title": "Transcript Path",
-            "x-ui": {
-              "format": "path"
-            }
-          }
-        },
-        "type": "object",
-        "required": [
-          "id",
-          "provider",
-          "start",
-          "end",
-          "duration_s",
-          "first_prompt",
-          "cwd",
-          "message_count",
-          "transcript_path"
-        ],
-        "title": "ClaudeSession",
-        "description": "One agent session recorded in a transcript or session store."
       },
       "CleanInput": {
         "properties": {
@@ -22802,7 +22802,7 @@
         "properties": {
           "sessions": {
             "items": {
-              "$ref": "#/components/schemas/ClaudeSession"
+              "$ref": "#/components/schemas/AgentSession"
             },
             "type": "array",
             "title": "Sessions",

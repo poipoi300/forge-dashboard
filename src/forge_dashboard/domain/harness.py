@@ -22,10 +22,10 @@ from urllib.parse import urlsplit
 from pydantic import BaseModel, Field, JsonValue, field_validator, model_validator
 
 from forge_dashboard.core.ui import ui
-from forge_dashboard.domain.admission import ProviderRoute
+from forge_dashboard.domain.providers import HarnessProvider as HarnessProvider
+from forge_dashboard.domain.providers import ProviderRoute as ProviderRoute
 
 PermissionMode = Literal["default", "acceptEdits", "bypassPermissions", "plan"]
-HarnessProvider = Literal["claude", "codex", "grok", "opencode", "custom"]
 
 LEGACY_CLAUDE_COMMAND: tuple[str, ...] = ("claude", "-p", "--output-format", "stream-json", "--verbose")
 DEFAULT_MODEL_ARGS: tuple[str, ...] = ("--model", "{model}")
@@ -403,12 +403,19 @@ def _claude_tool_base(rule: str) -> str:
     return rule.split("(", 1)[0].strip()
 
 
-def _claude_isolation_args(settings: RunKindSettings) -> list[str]:
+def _claude_isolation_args(
+    settings: RunKindSettings,
+    *,
+    setting_sources: str = "",
+    disable_tools: bool = False,
+) -> list[str]:
     """Flags that confine a restricted Claude run to its listed tools; empty for an unrestricted run."""
-    if not (settings.allowed_tools or settings.disallowed_tools):
+    if not disable_tools and not (settings.allowed_tools or settings.disallowed_tools):
         return []
     # Isolate restricted runs from user/project settings and MCP servers so unlisted tools cannot slip through.
-    argv = ["--setting-sources", "", "--strict-mcp-config", "--permission-prompts", "none"]
+    argv = ["--setting-sources", setting_sources, "--strict-mcp-config", "--permission-prompts", "none"]
+    if disable_tools:
+        return [*argv, "--tools", ""]
     if settings.allowed_tools:
         whole_denies = {rule.strip() for rule in settings.disallowed_tools if "(" not in rule}
         enabled_tools: list[str] = []
@@ -430,12 +437,20 @@ def _claude_isolation_args(settings: RunKindSettings) -> list[str]:
     return argv
 
 
-def _render_claude_argv(settings: RunKindSettings) -> list[str]:
-    argv = list(LEGACY_CLAUDE_COMMAND)
+def _render_claude_argv(
+    settings: RunKindSettings,
+    *,
+    executable: str = LEGACY_CLAUDE_COMMAND[0],
+    setting_sources: str = "",
+    disable_tools: bool = False,
+    extra_args: Iterable[str] = (),
+) -> list[str]:
+    argv = [executable, *LEGACY_CLAUDE_COMMAND[1:]]
     if settings.model:
         argv += ["--model", settings.model]
     argv += ["--permission-mode", settings.permission_mode]
-    argv += _claude_isolation_args(settings)
+    argv += _claude_isolation_args(settings, setting_sources=setting_sources, disable_tools=disable_tools)
+    argv.extend(extra_args)
     if settings.allowed_tools:
         argv += ["--allowedTools", ",".join(settings.allowed_tools)]
     if settings.disallowed_tools:
@@ -737,36 +752,32 @@ def subscription_command(
 ) -> tuple[list[str], bytes | None]:
     """Launch a native account without custom profiles or provider endpoint overrides."""
     if provider == "claude":
-        command = [
-            executable,
-            "-p",
-            "--output-format",
-            "stream-json",
-            "--verbose",
-            "--setting-sources",
-            "" if review else "user",
-            "--strict-mcp-config",
-            "--mcp-config",
-            '{"mcpServers":{}}',
-        ]
         if review:
-            config = HarnessConfig(
-                provider="custom",
-                command=[*command, "--safe-mode", "--no-session-persistence", "--tools", ""],
+            review_settings = RunKindSettings(
+                model=settings.model, permission_mode="plan", max_turns=settings.max_turns
             )
-            return render_argv(
-                config,
-                RunKindSettings(model=settings.model, permission_mode="plan", max_turns=settings.max_turns),
-                prompt,
-                prompt_path,
-            ), prompt.encode()
-        config = HarnessConfig(provider="custom", command=command)
-        settings = settings.model_copy(
-            update={
-                "disallowed_tools": [*settings.disallowed_tools, "Agent", "Task"],
-            }
+            return (
+                _render_claude_argv(
+                    review_settings,
+                    executable=executable,
+                    setting_sources="",
+                    disable_tools=True,
+                    extra_args=("--mcp-config", '{"mcpServers":{}}', "--safe-mode", "--no-session-persistence"),
+                ),
+                prompt.encode(),
+            )
+        sub_settings = settings.model_copy(
+            update={"disallowed_tools": list(dict.fromkeys([*settings.disallowed_tools, "Agent", "Task"]))}
         )
-        return render_argv(config, settings, prompt, prompt_path), prompt.encode()
+        return (
+            _render_claude_argv(
+                sub_settings,
+                executable=executable,
+                setting_sources="user",
+                extra_args=("--mcp-config", '{"mcpServers":{}}'),
+            ),
+            prompt.encode(),
+        )
     if provider == "codex":
         return [
             executable,
