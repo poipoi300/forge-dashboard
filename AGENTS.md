@@ -143,7 +143,7 @@ languages. Forge's reusable workflow runs both stages in CI.
 
 ## Working rules from forge
 
-- [A note from the maintainer](https://github.com/poipoi300/forge/blob/361ab791b99ee0db5aad66bcdeea8667320a2d4d/AGENTS.md#a-note-from-the-maintainer)
-- [Verifying](https://github.com/poipoi300/forge/blob/361ab791b99ee0db5aad66bcdeea8667320a2d4d/AGENTS.md#verifying)
-- [Commits](https://github.com/poipoi300/forge/blob/361ab791b99ee0db5aad66bcdeea8667320a2d4d/AGENTS.md#commits)
-- [Taste](https://github.com/poipoi300/forge/blob/361ab791b99ee0db5aad66bcdeea8667320a2d4d/AGENTS.md#taste)
+- [A note from the maintainer](https://github.com/poipoi300/forge/blob/dd0750e59fa14f8566ff53741161346a1a9ad554/AGENTS.md#a-note-from-the-maintainer)
+- [Verifying](https://github.com/poipoi300/forge/blob/dd0750e59fa14f8566ff53741161346a1a9ad554/AGENTS.md#verifying)
+- [Commits](https://github.com/poipoi300/forge/blob/dd0750e59fa14f8566ff53741161346a1a9ad554/AGENTS.md#commits)
+- [Taste](https://github.com/poipoi300/forge/blob/dd0750e59fa14f8566ff53741161346a1a9ad554/AGENTS.md#taste)
