@@ -373,3 +373,23 @@ def test_metric_reading_accepts_numbers_strings_and_booleans(payload: str, value
     reading = MetricReading.model_validate_json(payload)
     assert reading.value == value
     assert type(reading.value) is type(value)
+
+
+def test_deployment_health_follow_redirects_defaults_false_and_accepts_opt_in() -> None:
+    default_manifest = parse_manifest_text(
+        MINIMAL
+        + '\n[[deployments]]\nid = "prod"\nlabel = "Prod"\nurl = "https://demo.example.com"\n'
+        + 'health = { path = "/health" }\n'
+    ).manifest
+    assert default_manifest is not None
+    assert default_manifest.deployments[0].health is not None
+    assert default_manifest.deployments[0].health.follow_redirects is False
+
+    opt_in = parse_manifest_text(
+        MINIMAL
+        + '\n[[deployments]]\nid = "prod"\nlabel = "Prod"\nurl = "https://demo.example.com"\n'
+        + 'health = { path = "/health", follow_redirects = true }\n'
+    ).manifest
+    assert opt_in is not None
+    assert opt_in.deployments[0].health is not None
+    assert opt_in.deployments[0].health.follow_redirects is True

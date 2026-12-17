@@ -371,6 +371,7 @@ class DeploymentHealth(ManifestModel):
 
     path: UrlPath
     expect_status: Annotated[int, Field(ge=100, le=599)] = 200
+    follow_redirects: bool = Field(False, description="Follow HTTP 3xx redirects when probing this deployment.")
 
 
 class Deployment(ManifestModel):

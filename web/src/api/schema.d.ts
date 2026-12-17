@@ -4566,6 +4566,12 @@ export interface components {
              * @default 200
              */
             expect_status: number;
+            /**
+             * Follow Redirects
+             * @description Follow HTTP 3xx redirects when probing this deployment.
+             * @default false
+             */
+            follow_redirects: boolean;
         };
         /** DeploymentStatus */
         DeploymentStatus: {

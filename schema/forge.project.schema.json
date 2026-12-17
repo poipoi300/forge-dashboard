@@ -298,6 +298,12 @@
           "title": "Expect Status",
           "type": "integer"
         },
+        "follow_redirects": {
+          "default": false,
+          "description": "Follow HTTP 3xx redirects when probing this deployment.",
+          "title": "Follow Redirects",
+          "type": "boolean"
+        },
         "path": {
           "title": "Path",
           "type": "string"

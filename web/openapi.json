@@ -11222,13 +11222,20 @@
             "minimum": 100.0,
             "title": "Expect Status",
             "default": 200
+          },
+          "follow_redirects": {
+            "type": "boolean",
+            "title": "Follow Redirects",
+            "description": "Follow HTTP 3xx redirects when probing this deployment.",
+            "default": false
           }
         },
         "additionalProperties": false,
         "type": "object",
         "required": [
           "path",
-          "expect_status"
+          "expect_status",
+          "follow_redirects"
         ],
         "title": "DeploymentHealth",
         "description": "HTTP(S) health probe for a deployment."

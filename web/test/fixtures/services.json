@@ -2771,6 +2771,12 @@
                   "minimum": 100,
                   "title": "Expect Status",
                   "type": "integer"
+                },
+                "follow_redirects": {
+                  "default": false,
+                  "description": "Follow HTTP 3xx redirects when probing this deployment.",
+                  "title": "Follow Redirects",
+                  "type": "boolean"
                 }
               },
               "required": [
@@ -4133,6 +4139,12 @@
                   "minimum": 100,
                   "title": "Expect Status",
                   "type": "integer"
+                },
+                "follow_redirects": {
+                  "default": false,
+                  "description": "Follow HTTP 3xx redirects when probing this deployment.",
+                  "title": "Follow Redirects",
+                  "type": "boolean"
                 }
               },
               "required": [
@@ -7790,6 +7802,12 @@
                   "minimum": 100,
                   "title": "Expect Status",
                   "type": "integer"
+                },
+                "follow_redirects": {
+                  "default": false,
+                  "description": "Follow HTTP 3xx redirects when probing this deployment.",
+                  "title": "Follow Redirects",
+                  "type": "boolean"
                 }
               },
               "required": [
