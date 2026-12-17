@@ -1,9 +1,12 @@
 """Symlink-refusing file access: what is refused, what is skipped, and that no descriptor is ever left open."""
 
+import ctypes
+import errno
 import os
 import sys
 from collections.abc import Callable
 from pathlib import Path
+from types import SimpleNamespace
 
 import pytest
 from testing_support import open_files_under
@@ -106,15 +109,15 @@ def test_without_o_nofollow_a_swapped_dangling_symlink_creates_no_external_file(
     outside.mkdir()
     created = outside / "created.txt"
     target = tmp_path / "target"
-    real_open = os.open
+    real_create = safefs._create_new_no_follow
 
-    def swap_then_open(path: str | Path, flags: int, mode: int = 0o777) -> int:
-        if Path(path) == target and not os.path.lexists(target):
+    def swap_then_create(path: Path) -> int:
+        if path == target and not os.path.lexists(target):
             _symlink(target, created)
-        return real_open(path, flags, mode)
+        return real_create(path)
 
     monkeypatch.setattr(safefs, "NOFOLLOW", 0)
-    monkeypatch.setattr(os, "open", swap_then_open)
+    monkeypatch.setattr(safefs, "_create_new_no_follow", swap_then_create)
     with pytest.raises(SymlinkRefused):
         write_text(target, "changed\n")
     assert not created.exists()
@@ -217,3 +220,189 @@ def test_no_descriptor_leaks_on_any_outcome(tmp_path: Path, external: Path) -> N
             write_text(folder, "x\n")
         write_text(plain, "text\n")
     assert open_files_under(tmp_path) == []
+
+
+def test_win32_create_new_no_follow_uses_reparse_safe_flags_and_handles_errors(tmp_path: Path) -> None:
+    calls: list[tuple[object, ...]] = []
+    closed: list[int] = []
+    osf_calls: list[tuple[int, int]] = []
+    last_error = 0
+    next_handle: int | None = 0x1234
+
+    def fake_create_file(
+        name: str,
+        access: int,
+        share: int,
+        security: None,
+        disposition: int,
+        flags: int,
+        template: None,
+    ) -> int | None:
+        calls.append((name, access, share, security, disposition, flags, template))
+        return next_handle
+
+    def fake_close_handle(handle: int) -> int:
+        closed.append(handle)
+        return 1
+
+    def fake_open_osfhandle(handle: int, flags: int) -> int:
+        osf_calls.append((handle, flags))
+        if handle == 0x5678:
+            raise OSError(errno.EMFILE, "too many open files")
+        return 99
+
+    def fake_win_error(code: int) -> OSError:
+        if code == 80:
+            return FileExistsError(errno.EEXIST, "The file exists.")
+        return PermissionError(errno.EACCES, "Access is denied.")
+
+    kernel32 = SimpleNamespace(CreateFileW=fake_create_file, CloseHandle=fake_close_handle)
+    api = safefs._bind_win32_create_api(kernel32, fake_open_osfhandle, lambda: last_error, fake_win_error)
+    assert kernel32.CreateFileW.argtypes == (
+        ctypes.c_wchar_p,
+        ctypes.c_uint32,
+        ctypes.c_uint32,
+        ctypes.c_void_p,
+        ctypes.c_uint32,
+        ctypes.c_uint32,
+        ctypes.c_void_p,
+    )
+    assert kernel32.CreateFileW.restype is ctypes.c_void_p
+    assert kernel32.CloseHandle.argtypes == (ctypes.c_void_p,)
+    assert kernel32.CloseHandle.restype is ctypes.c_int
+
+    target = tmp_path / "fresh.txt"
+    assert safefs._win32_create_new_no_follow(target, api=api) == 99
+    assert calls[-1] == (
+        os.fspath(target),
+        safefs._WIN_GENERIC_WRITE | safefs._WIN_FILE_READ_ATTRIBUTES,
+        safefs._WIN_FILE_SHARE_ALL,
+        None,
+        safefs._WIN_CREATE_NEW,
+        safefs._WIN_FILE_ATTRIBUTE_NORMAL | safefs._WIN_FILE_FLAG_OPEN_REPARSE_POINT,
+        None,
+    )
+    assert osf_calls[-1] == (0x1234, safefs._WIN_O_BINARY | safefs._WIN_O_NOINHERIT)
+    assert closed == []
+
+    # If wrapping the handle into a CRT descriptor fails, the raw handle is closed immediately.
+    next_handle = 0x5678
+    with pytest.raises(OSError, match="too many open files"):
+        safefs._win32_create_new_no_follow(target, api=api)
+    assert closed == [0x5678]
+
+    # INVALID_HANDLE_VALUE and NULL both translate the captured Win32 last error.
+    next_handle = safefs._WIN_INVALID_HANDLE_VALUE
+    last_error = 80
+    with pytest.raises(FileExistsError):
+        safefs._win32_create_new_no_follow(target, api=api)
+    next_handle = None
+    last_error = 5
+    with pytest.raises(PermissionError):
+        safefs._win32_create_new_no_follow(target, api=api)
+
+    if sys.platform != "win32":
+        with pytest.raises(RuntimeError, match="Windows"):
+            safefs._win32_create_api()
+
+
+def test_win32_exclusive_create_refuses_swapped_dangling_and_directory_symlinks(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    outside = tmp_path / "outside"
+    outside.mkdir()
+    created = outside / "created.txt"
+    ext_dir = tmp_path / "ext_dir"
+    ext_dir.mkdir()
+    real_open = os.open
+    last_error = 0
+    swap_kind: str | None = None
+    target = tmp_path / "target"
+
+    def fake_create_file(
+        name: str,
+        access: int,
+        share: int,
+        security: None,
+        disposition: int,
+        flags: int,
+        template: None,
+    ) -> int | None:
+        nonlocal last_error
+        path = Path(name)
+        assert disposition == safefs._WIN_CREATE_NEW
+        assert flags & safefs._WIN_FILE_FLAG_OPEN_REPARSE_POINT
+        if path == target and swap_kind == "dangling" and not os.path.lexists(target):
+            _symlink(target, created)
+        elif path == target and swap_kind == "dir-link" and not os.path.lexists(target):
+            _symlink(target, ext_dir, directory=True)
+        if swap_kind == "denied":
+            last_error = 5
+            return safefs._WIN_INVALID_HANDLE_VALUE
+        if os.path.lexists(path):
+            # Windows returns ERROR_ACCESS_DENIED on some directory reparse points and ERROR_FILE_EXISTS otherwise.
+            last_error = 5 if swap_kind == "dir-link" else 80
+            return safefs._WIN_INVALID_HANDLE_VALUE
+        return real_open(path, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o666)
+
+    def fake_win_error(code: int) -> OSError:
+        if code == 80:
+            return FileExistsError(errno.EEXIST, "The file exists.")
+        return PermissionError(errno.EACCES, "Access is denied.")
+
+    def fake_close_handle(handle: int) -> int:
+        os.close(handle)
+        return 1
+
+    api = safefs._Win32CreateAPI(
+        create_file=fake_create_file,
+        open_osfhandle=lambda handle, _flags: handle,
+        close_handle=fake_close_handle,
+        get_last_error=lambda: last_error,
+        win_error=fake_win_error,
+    )
+    monkeypatch.setattr(safefs, "NOFOLLOW", 0)
+    monkeypatch.setattr(safefs, "_create_new_no_follow", lambda path: safefs._win32_create_new_no_follow(path, api=api))
+
+    # Dangling symlink swapped in during CREATE_NEW never creates the external target.
+    swap_kind = "dangling"
+    with pytest.raises(SymlinkRefused):
+        write_text(target, "changed\n")
+    assert not created.exists()
+    target.unlink()
+
+    # Directory symlink returning ERROR_ACCESS_DENIED from CREATE_NEW still raises SymlinkRefused.
+    swap_kind = "dir-link"
+    with pytest.raises(SymlinkRefused):
+        write_text(target, "changed\n")
+    target.unlink()
+
+    # Genuine PermissionError on a non-symlink path is not masked as SymlinkRefused.
+    swap_kind = "denied"
+    with pytest.raises(PermissionError):
+        write_text(target, "changed\n")
+
+    # Fresh regular target and subsequent shorter overwrite both succeed with LF newlines.
+    swap_kind = None
+    write_text(target, "hello\nworld\n")
+    assert target.read_bytes() == b"hello\nworld\n"
+    write_text(target, "short\n")
+    assert target.read_bytes() == b"short\n"
+
+
+def test_without_o_nofollow_permission_error_on_regular_file_propagates(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    target = tmp_path / "locked.txt"
+    target.write_text("secret\n", encoding="utf-8", newline="\n")
+    real_open = os.open
+
+    def deny_target(path: str | Path, flags: int, mode: int = 0o777) -> int:
+        if Path(path) == target:
+            raise PermissionError(errno.EACCES, "Permission denied", str(path))
+        return real_open(path, flags, mode)
+
+    monkeypatch.setattr(safefs, "NOFOLLOW", 0)
+    monkeypatch.setattr(os, "open", deny_target)
+    with pytest.raises(PermissionError):
+        read_text(target)
