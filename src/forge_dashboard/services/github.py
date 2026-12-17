@@ -114,6 +114,7 @@ from forge_dashboard.github.payloads import (
     WorkflowsPayload,
 )
 from forge_dashboard.github.remote import origin_github_slug
+from forge_dashboard.landing import IssueLandingReceipt
 from forge_dashboard.services.discovery import ChangeKind
 from forge_dashboard.services.jobs import JobsService
 from forge_dashboard.services.projects import ProjectListener, ProjectRecord, ProjectsService
@@ -1028,6 +1029,35 @@ class GitHubService(Service[GitHubConfig, GitHubState], ProjectListener):
                 api, repo, report, run_id=run_id, sha=sha, parent=parent, before_write=confirm, approved=approved
             )
         self._wake(project_id)
+        return issue.number
+
+    async def submit_landed_issue(
+        self,
+        receipt: IssueLandingReceipt,
+        report: AgentIssueReport,
+        *,
+        before_write: Callable[[], Awaitable[None]],
+    ) -> int:
+        """Publish a confirmed landing's report through the agent issue broker."""
+        source = receipt.approval.source
+        repo = source.issue.repo
+        api, slug = await self._writer(source.project_id)
+        if slug.lower() != repo:
+            raise ActionError("The project's GitHub origin changed since issue landing", 409)
+
+        async def load_parent() -> VouchSubject:
+            return await fetch_vouch_subject(api, slug, source.issue.number, essential=True)
+
+        async def confirm() -> None:
+            if await self.issue_repository(source.project_id) != repo:
+                raise ActionError("The project's GitHub origin changed since issue landing", 409)
+            await before_write()
+
+        with self._github_errors():
+            issue = await self.runtime.writes.submit_landed_issue(
+                api, receipt, report, load_parent=load_parent, before_write=confirm
+            )
+        self._wake(source.project_id)
         return issue.number
 
     @action(title="Comment")

@@ -22,7 +22,12 @@ from pydantic import BaseModel, JsonValue
 
 from forge_dashboard import gitops, landing
 from forge_dashboard.core.service import ActionError
-from forge_dashboard.domain.agent_issue import MAX_AGENT_ISSUE_DEPTH, AgentIssueOrigin, AgentIssueReport
+from forge_dashboard.domain.agent_issue import (
+    MAX_AGENT_ISSUE_DEPTH,
+    AgentIssueOrigin,
+    AgentIssueReport,
+    LandedIssueProvenance,
+)
 from forge_dashboard.github.client import (
     REQUEST_TIMEOUT_S,
     GitHubClient,
@@ -108,6 +113,12 @@ class _AgentIssueWrite(BaseModel, frozen=True):
 
 
 def _agent_provenance(origin: AgentIssueOrigin) -> str:
+    if origin.landing is not None:
+        return (
+            f"Reported by Forge Dashboard post-merge review `{origin.run_id}` for "
+            f"#{origin.parent_number} (generation {origin.landing.parent_generation}), "
+            f"landed commits `{origin.landing.base_sha}` to `{origin.sha}`.\n\n"
+        )
     report = f"Reported by Forge Dashboard run `{origin.run_id}` at commit `{origin.sha}`."
     if origin.parent_number is not None:
         report += f" Found while working on #{origin.parent_number}."
@@ -118,6 +129,10 @@ def _agent_provenance(origin: AgentIssueOrigin) -> str:
 class _IssueRecovery:
     issue: IssuePayload | None
     candidates: set[int]
+
+
+class AgentIssueDepthLimit(ActionError):
+    """A confirmed lineage cannot generate another report."""
 
 
 @dataclass(frozen=True)
@@ -166,6 +181,16 @@ class WriteBroker:
             (_digest(["issue-landing", run_id]),),
         )
         return landing.IssueLandingReceipt.model_validate_json(row["evidence"]) if row is not None else None
+
+    async def issue_landings(self, project_id: str, repo: str) -> list[landing.IssueLandingReceipt]:
+        """List confirmed landings for the repository and the checkout that landed them."""
+        rows = await self._runtime.db.fetch_all(
+            "SELECT evidence FROM remote_write_audit "
+            "WHERE action = 'merge-branch' AND phase = 'done' AND destination = ? "
+            "AND json_extract(evidence, '$.approval.source.project_id') = ? ORDER BY id",
+            (repo, project_id),
+        )
+        return [landing.IssueLandingReceipt.model_validate_json(row["evidence"]) for row in rows]
 
     async def has_issue_landing_attempt(self, run_id: int) -> bool:
         row = await self._runtime.db.fetch_one(
@@ -390,28 +415,81 @@ class WriteBroker:
         if approved and automatic_invocation.get():
             raise ActionError("An automated call cannot approve its own issue report", 403)
         repo = repo.lower()
-        path = f"/repos/{repo}/issues"
-        parent_origin = None
         if parent is not None:
             await self.recover_agent_issues(api, repo, essential=True)
-            unresolved = await self.may_be_pending_agent_issue(repo, parent)
-            parent_origin = await self.agent_issue_origin(repo, parent.number)
-            if parent_origin is None and unresolved:
-                raise ActionError("The parent issue's agent origin is still being reconciled", 409)
-        depth = parent_origin.depth + 1 if parent_origin is not None else int(parent is not None)
-        if depth > MAX_AGENT_ISSUE_DEPTH:
-            raise ActionError("Agent issue lineage reached the depth limit", 409)
+        depth = await self._agent_issue_depth(repo, parent) if parent is not None else 0
         origin = AgentIssueOrigin(run_id=run_id, sha=sha, parent_number=parent.number if parent else None, depth=depth)
+        return await self._submit_agent_issue(api, repo, report, origin, before_write=before_write, approved=approved)
+
+    async def _agent_issue_depth(self, repo: str, parent: VouchSubject) -> int:
+        unresolved = await self.may_be_pending_agent_issue(repo, parent)
+        parent_origin = await self.agent_issue_origin(repo, parent.number)
+        if parent_origin is None and unresolved:
+            raise ActionError("The parent issue's agent origin is still being reconciled", 409)
+        depth = parent_origin.depth + 1 if parent_origin is not None else 1
+        if depth > MAX_AGENT_ISSUE_DEPTH:
+            raise AgentIssueDepthLimit("Agent issue lineage reached the depth limit", 409)
+        return depth
+
+    async def submit_landed_issue(
+        self,
+        api: GitHubClient,
+        receipt: landing.IssueLandingReceipt,
+        report: AgentIssueReport,
+        *,
+        load_parent: Callable[[], Awaitable[VouchSubject]],
+        before_write: Callable[[], Awaitable[None]],
+    ) -> IssuePayload:
+        """Use the landing's identity even if the original issue job has ended."""
+        approval = receipt.approval
+        source = approval.source
+        if await self.issue_landing_receipt(source.run_id) != receipt:
+            raise ActionError("The issue landing receipt is unconfirmed", 409)
+        issue = source.issue
+        origin = AgentIssueOrigin(
+            run_id=f"post-merge:{receipt.id}",
+            sha=approval.head_sha,
+            parent_number=issue.number,
+            depth=1,
+            landing=LandedIssueProvenance(
+                receipt_id=receipt.id, base_sha=approval.base_sha, parent_generation=issue.generation
+            ),
+        )
+
+        async def resolve_origin() -> AgentIssueOrigin:
+            parent = await load_parent()
+            if parent.number != issue.number or parent.is_pull_request:
+                raise ActionError("GitHub did not confirm the landed issue's parent", 409)
+            return origin.model_copy(update={"depth": await self._agent_issue_depth(issue.repo, parent)})
+
+        return await self._submit_agent_issue(
+            api, issue.repo, report, origin, before_write=before_write, resolve_origin=resolve_origin
+        )
+
+    async def _submit_agent_issue(
+        self,
+        api: GitHubClient,
+        repo: str,
+        report: AgentIssueReport,
+        origin: AgentIssueOrigin,
+        *,
+        before_write: Callable[[], Awaitable[None]],
+        approved: bool = False,
+        resolve_origin: Callable[[], Awaitable[AgentIssueOrigin]] | None = None,
+    ) -> IssuePayload:
+        path = f"/repos/{repo}/issues"
         draft: dict[str, JsonValue] = {"title": report.title, "body": report.body}
         body = {**draft, "body": f"{_agent_provenance(origin)}{report.body}"}
-        with write_scope(f"agent-report:{run_id}", automatic=not approved):
+        require_exact_reply = approved or origin.landing is not None
+        with write_scope(f"agent-report:{origin.run_id}", automatic=not approved):
             # Re-reviewing an unchanged source entry can advance its SHA while approving the same issue draft.
             intent = _Intent.make("create-issue", repo, "/issues", draft if approved else body, repo)
             credential = api.auth
 
             async def prepare() -> str:
+                current_origin = await resolve_origin() if resolve_origin is not None else origin
                 creator = await api.get_model("/user", _IssueCreator, essential=True)
-                return _AgentIssueWrite(origin=origin, creator_id=creator.id).model_dump_json()
+                return _AgentIssueWrite(origin=current_origin, creator_id=creator.id).model_dump_json()
 
             async def reconcile(previous: Row) -> tuple[IssuePayload, int | None] | None:
                 if previous["failure"] == "rejected":
@@ -428,7 +506,7 @@ class WriteBroker:
                     if (
                         issue.number != number
                         or issue.is_pull_request
-                        or (approved and not issue.matches_link(repo, number))
+                        or (require_exact_reply and not issue.matches_link(repo, number))
                     ):
                         raise ActionError("GitHub did not confirm the journaled issue receipt", 409)
                 else:
@@ -459,7 +537,7 @@ class WriteBroker:
                 outgoing = {**body, "body": f"{body['body']}\n\n{intent.marker}"}
                 response = await api.post(path, outgoing)
                 issue = validate_payload(path, IssuePayload, response)
-                if approved and (
+                if require_exact_reply and (
                     not issue.matches_link(repo, issue.number)
                     or not isinstance(response, dict)
                     or response.get("body") != outgoing["body"]
@@ -935,9 +1013,11 @@ async def _find_agent_issue(api: GitHubClient, intent: _Intent, row: Row, *, ess
             if not isinstance(body, str) or not body.endswith(suffix):
                 continue
             submitted_body = body.removesuffix(suffix)
+            if (row["approval"] == "explicit" or write.origin.landing is not None) and not issue.matches_link(
+                intent.destination, issue.number
+            ):
+                continue
             if row["approval"] == "explicit":
-                if not issue.matches_link(intent.destination, issue.number):
-                    continue
                 provenance = _agent_provenance(write.origin)
                 if not submitted_body.startswith(provenance):
                     continue

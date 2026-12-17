@@ -37,6 +37,7 @@ AutomationAction = Annotated[
         "dispatch-issue",
         "review-branch",
         "review-outside-pr",
+        "review-post-merge",
         "investigate-issue",
         "apply-issue-triage",
         "apply-high-severity",
@@ -57,6 +58,7 @@ AutomationAction = Annotated[
                 "dispatch-issue": "Start queued issue fixes",
                 "review-branch": "Review agent branches",
                 "review-outside-pr": "Review outside pull requests (sandboxed Claude)",
+                "review-post-merge": "Review landed issue changes (sandboxed Claude)",
                 "investigate-issue": "Investigate issues with Council",
                 "apply-issue-triage": "Apply Council triage for maintainer-authored issues",
                 "apply-high-severity": "Allow high-severity Council triage for maintainer-authored issues",
@@ -73,6 +75,7 @@ GitHubVoucherLogin = Annotated[
 GitHubActorId = Annotated[int, Field(ge=1)]
 GitHubLabel = Annotated[str, StringConstraints(strip_whitespace=True, min_length=1, max_length=64)]
 OUTSIDE_PR_REVIEW = "outside_pr_review"
+POST_MERGE_REVIEW = "post_merge_review"
 
 
 class RepoAutomationPolicy(BaseModel):
@@ -154,6 +157,10 @@ class RepoAutomationPolicy(BaseModel):
     def allows_outside_pr_review(self) -> bool:
         """The tool-free review sandbox uses a quota-backed Claude subscription."""
         return self.allows_automatic("review-outside-pr") and self.provider_route == "claude" and self.quota_weight > 0
+
+    def allows_post_merge_review(self) -> bool:
+        """Review confirmed landings only under their own quota-backed opt-in."""
+        return self.allows_automatic("review-post-merge") and self.provider_route == "claude" and self.quota_weight > 0
 
     def allows_issue_batch_landing(self) -> bool:
         return self.issue_batch_landing and self.allows_automatic("merge-branch")
@@ -263,6 +270,25 @@ class AutomationService(Service[AutomationConfig, NoInput]):
         except AdmissionDenied as error:
             raise ModelQuotaUnavailable(f"model admission denied: {error}", 409) from error
 
+    async def quota_admits(self, policy: RepoAutomationPolicy, kind: str) -> bool:
+        """Whether quota admission would accept a call now, without reserving one."""
+        provider = policy.provider_route
+        config = self.config
+        try:
+            ledger = await self.quota_ledger(provider)
+            demand = set(await self._queued_repos(provider)) if self._queued_repos is not None else set()
+            ledger.quote(
+                policy.repo,
+                kind,
+                config.quota_for(provider),
+                config.shares_for(provider),
+                demand | {policy.repo},
+                time.time(),
+            )
+        except (ModelQuotaUnavailable, AdmissionDenied):
+            return False
+        return True
+
     @asynccontextmanager
     async def model_call(
         self, record: ProjectRecord, *, call_id: str, job_id: str, kind: str, expected_repo: str | None = None
@@ -279,6 +305,8 @@ class AutomationService(Service[AutomationConfig, NoInput]):
             raise ModelAdmissionError("model admission denied: automatic branch review is disabled", status=409)
         if kind == OUTSIDE_PR_REVIEW and not policy.allows_outside_pr_review():
             raise ModelAdmissionError("outside PR review requires its own opt-in and a Claude quota allocation", 409)
+        if kind == POST_MERGE_REVIEW and not policy.allows_post_merge_review():
+            raise ModelAdmissionError("post-merge review requires its own opt-in and a Claude quota allocation", 409)
         if kind in ("council", "composer") and not policy.allows_automatic("investigate-issue"):
             raise ModelAdmissionError("model admission denied: Council investigation is disabled", status=409)
         if policy.quota_weight == 0:

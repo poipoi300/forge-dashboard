@@ -253,6 +253,17 @@ to their section.
   Ambiguous attempts keep their worktrees for inspection. The confirmed
   receipt is available by branch run ID after cleanup. Automatic cleanup
   removes an unchanged, clean worktree and retains its source branch.
+- **Landed issue reviews have their own opt-in.** Repository polling
+  requests a quota-backed, tool-free Claude review of the exact commits in
+  a confirmed landing receipt when **Review landed issue changes** is enabled,
+  including landings confirmed before the opt-in. A quota denial
+  defers the review without counting an attempt; a review or publication that
+  fails three times for one landing stops. The review stores only an explicitly public follow-up in its durable job
+  result. Publication also requires **Create issue**. The issue broker
+  journals the landing receipt identity, commits, original parent generation,
+  and resolved lineage before dispatch, so polling can recover an accepted
+  issue even after permissions change. Private scanner findings continue to
+  require manual approval in Quality.
 - **Agent reports enter the same issue ledger.** When the repository enables
   automatic `create-issue`, issue implementation and dependency-update runs
   can end their successful harness response with a single `forge-issue`
