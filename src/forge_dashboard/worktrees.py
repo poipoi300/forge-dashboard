@@ -66,7 +66,7 @@ async def create(
         else:
             await gitops.run(repo, "worktree", "add", *checkout, "-b", branch, str(path), base, env=env)
         if env is not None:
-            await gitops.run(path, "reset", "--hard", base, env=await gitops.without_project_code(path))
+            await gitops.run(path, "reset", "--hard", base, env={**env, **await gitops.without_project_code(path)})
     except BaseException:
         delete_branch = branch is not None and not branch_existed
         if not path_existed:
@@ -136,13 +136,15 @@ async def _discard_stray(directory: Path) -> None:
 
 
 @asynccontextmanager
-async def temporary(repo: Path, path: Path, *, base: str) -> AsyncIterator[Worktree]:
+async def temporary(
+    repo: Path, path: Path, *, base: str, env: Mapping[str, str] | None = None
+) -> AsyncIterator[Worktree]:
     """A detached worktree that is removed afterwards, whatever happens inside."""
-    worktree = await create(repo, path, base=base, branch=None)
+    worktree = await create(repo, path, base=base, branch=None, env=env)
     try:
         yield worktree
     finally:
-        await remove(worktree, delete_branch=False)
+        await remove(worktree, delete_branch=False, env=env)
 
 
 DASHBOARD_IDENTITY = {"GIT_AUTHOR_NAME": "forge dashboard", "GIT_AUTHOR_EMAIL": "forge-dashboard@localhost"}

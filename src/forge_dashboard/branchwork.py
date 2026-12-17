@@ -9,27 +9,37 @@ branch, open a PR, or discard. This module stores those runs and lands them.
 from __future__ import annotations
 
 import asyncio
+import hashlib
+import json
 import time
-from collections.abc import AsyncIterator, Awaitable, Callable
+from collections.abc import AsyncIterator, Awaitable, Callable, Sequence
 from contextlib import asynccontextmanager
 from enum import StrEnum
 from pathlib import Path
 from sqlite3 import Row
 from typing import Literal
 
-from pydantic import BaseModel, Field
+from pydantic import BaseModel, ConfigDict, Field, PrivateAttr
+from pydantic.json_schema import SkipJsonSchema
 
 from forge_dashboard import gitops, landing, worktrees
 from forge_dashboard.core.db import Database
 from forge_dashboard.core.service import ActionError
 from forge_dashboard.core.ui import ui
 from forge_dashboard.domain.issue_lifecycle import IssueGeneration
+from forge_dashboard.landing import REVIEW_GIT_ENV as REVIEW_GIT_ENV
+from forge_dashboard.landing import IssueLandingApproval, IssueLandingReceipt, IssueLandingSource
+from forge_dashboard.manifest.models import Check
 from forge_dashboard.process.tree import minimal_env
 
 BranchRunKind = Literal["standards", "adopt", "delegate", "update-deps"]
 INTERRUPTED = "interrupted by a dashboard restart"
 MAX_REVIEW_DIFF_CHARS = 100_000
-REVIEW_GIT_ENV = {"GIT_NO_REPLACE_OBJECTS": "1", "GIT_NO_LAZY_FETCH": "1"}
+
+
+def check_suite_digest(checks: Sequence[Check]) -> str:
+    payload = json.dumps([check.model_dump(mode="json") for check in checks], sort_keys=True)
+    return hashlib.sha256(payload.encode()).hexdigest()
 
 
 class BranchRunState(StrEnum):
@@ -99,12 +109,38 @@ class ReviewCommits(BaseModel):
         return diff
 
 
+class BranchReviewDecision(BaseModel):
+    model_config = ConfigDict(extra="forbid", strict=True)
+
+    decision: Literal["approve", "request-changes"]
+    findings: list[str]
+
+    @classmethod
+    def parse(cls, verdict: str) -> BranchReviewDecision:
+        def unique_fields(entries: list[tuple[str, object]]) -> dict[str, object]:
+            value = dict(entries)
+            if len(value) != len(entries):
+                raise ValueError("The review contains duplicate fields")
+            return value
+
+        return cls.model_validate(json.loads(verdict, object_pairs_hook=unique_fields))
+
+
 class BranchReview(ReviewCommits):
     status: Literal["running", "completed", "stale", "failed"] = Field(
         json_schema_extra=ui(format="badge", tones={"running": "info", "stale": "warn", "failed": "bad"})
     )
     verdict: str | None = None
     error: str | None = None
+    _landing_approval: IssueLandingApproval | None = PrivateAttr(None)
+
+    @property
+    def landing_approval(self) -> IssueLandingApproval | None:
+        return self._landing_approval
+
+    @landing_approval.setter
+    def landing_approval(self, approval: IssueLandingApproval | None) -> None:
+        self._landing_approval = approval
 
     def check_tips(self, commits: ReviewCommits | None) -> BranchReview:
         if self.status == "completed" and (
@@ -129,6 +165,7 @@ class BranchRun(BaseModel):
     job_id: str | None = Field(None, json_schema_extra=ui(hidden=True))
     issue_generation: IssueGeneration | None = Field(None, json_schema_extra=ui(hidden=True))
     checked_sha: str | None = Field(None, json_schema_extra=ui(hidden=True))
+    checked_suite: SkipJsonSchema[str | None] = Field(None, exclude=True)
     agent_run_ids: list[str] = Field(default_factory=list, json_schema_extra=ui(hidden=True))
     summary: str | None = None
     checks: list[CheckOutcomeBrief] = Field(default_factory=list, json_schema_extra=ui(columns=["label", "outcome"]))
@@ -152,7 +189,10 @@ class BranchRun(BaseModel):
     def from_row(cls, row: Row) -> BranchRun:
         run = cls.model_validate_json(row["record"])
         if row["review"] is not None:
-            run.review = BranchReview.model_validate_json(row["review"])
+            data = json.loads(row["review"])
+            run.review = BranchReview.model_validate(data)
+            if (approval := data.get("landing_approval")) is not None:
+                run.review.landing_approval = IssueLandingApproval.model_validate(approval)
         return run
 
 
@@ -279,15 +319,20 @@ class BranchWork:
 
     async def save(self, run: BranchRun) -> BranchRun:
         stamped = run.model_copy(update={"updated_at": time.time()})
+        record = stamped.model_dump(mode="json", exclude={"review"})
+        record["checked_suite"] = stamped.checked_suite
         await self._db.execute(
             "UPDATE branch_runs SET state = ?, record = ? WHERE id = ?",
-            (stamped.state, stamped.model_dump_json(exclude={"review"}), run.id),
+            (stamped.state, json.dumps(record), run.id),
         )
         return await self.get(run.id)
 
     async def save_review(self, run_id: int, review: BranchReview) -> None:
         """Update the review independently of landing, which writes the branch record."""
-        await self._db.execute("UPDATE branch_runs SET review = ? WHERE id = ?", (review.model_dump_json(), run_id))
+        record = review.model_dump(mode="json")
+        if review.landing_approval is not None:
+            record["landing_approval"] = review.landing_approval.model_dump(mode="json")
+        await self._db.execute("UPDATE branch_runs SET review = ? WHERE id = ?", (json.dumps(record), run_id))
 
     @staticmethod
     async def review_tips(repo: Path) -> dict[str, str]:
@@ -354,6 +399,52 @@ class BranchWork:
                 repo, "--no-textconv", f"{run.base_sha}...{run.branch}", env=await gitops.without_project_code(repo)
             )
         return await gitops.diff(repo, f"{run.base_sha}...{run.branch}")
+
+    @staticmethod
+    async def issue_landing_source(run: BranchRun, repo: Path, ref: IssueGeneration) -> IssueLandingSource:
+        return IssueLandingSource(
+            issue=ref,
+            run_id=run.id,
+            project_id=run.project_id,
+            git_dir=await landing.git_dir(repo),
+            branch=run.branch,
+            target=run.base_branch,
+        )
+
+    async def finish_issue_landing(self, run: BranchRun, repo: Path, receipt: IssueLandingReceipt) -> BranchRun:
+        """Clean up a confirmed run if its source still matches the receipt."""
+        approval = receipt.approval
+        source = approval.source
+        path = Path(run.worktree)
+        tip = await landing.ref_tip(repo, f"refs/heads/{source.target}")
+        source_tip = await landing.ref_tip(repo, f"refs/heads/{source.branch}")
+        preserved = "Landing confirmed. The worktree needs manual cleanup."
+        if (
+            source != await self.issue_landing_source(run, repo, source.issue)
+            or self._worktree_root.resolve() not in path.resolve().parents
+            or source_tip != approval.head_sha
+            or tip is None
+            or (tip != approval.head_sha and not await landing.is_fast_forward(repo, approval.head_sha, tip))
+        ):
+            return await self.save(run.model_copy(update={"error": preserved}))
+        if path.exists():
+            checkout = await landing.checkout_of(repo, source.branch)
+            if checkout is None or checkout.resolve() != path.resolve():
+                return await self.save(run.model_copy(update={"error": preserved}))
+            env = await gitops.without_project_code(path)
+            status = await gitops.output(path, "status", "--porcelain", "--ignored=matching", env=env)
+            # Sparse or assume-unchanged index entries can hide edits from Git's cleanliness checks.
+            indexed = await gitops.output(path, "ls-files", "-v", "-z", env=env)
+            flags = [entry[0] for entry in indexed.split("\0") if entry]
+            if status or any(flag == "S" or flag.islower() for flag in flags):
+                return await self.save(run.model_copy(update={"error": preserved}))
+            result = await gitops.run(
+                repo, "worktree", "remove", "--", str(path), env=await gitops.without_project_code(repo), check=False
+            )
+            if not result.ok:
+                return await self.save(run.model_copy(update={"error": preserved}))
+        # Preserve the source ref after worktree removal. Other local worktrees may use it.
+        return await self.save(run.model_copy(update={"state": BranchRunState.MERGED, "error": None}))
 
     async def merge(
         self, run: BranchRun, repo: Path, *, before_write: Callable[[], Awaitable[None]] | None = None
